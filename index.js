@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v35";
+const BOT_VERSION="v36";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10169,17 +10169,203 @@ async function coinLogo(coin,q){
   _logos[sym]={url,ts:Date.now()};
   return url;
 }
-// The card shown for $XMR and /price XMR
+// ── v36: the card shown for $XMR and /price XMR is a picture ────────────────────────────────────────────────────────
+// A dark card with the coin's logo, the price, and the 24 hour change, high and low. The change is green when the coin is up and red when it is down.
+// What the picture says is worked out by priceStats, and the embed (sent whenever a picture cannot be made or posted: no @napi-rs/canvas or font, no permission to attach files in that
+// channel, PRICE_IMAGE=0, a drawing error, a slow logo) uses it too, so the two always agree. The dollar change is the price minus the price 24 hours ago, the one the percentage belongs to.
+const PRICE_W=760,PRICE_H=372,PRICE_SCALE=2,PRICE_IMG_MS=8000,PRICE_TZ=process.env.PRICE_TZ||MM_LG_TZ,PRICE_MINUS="−",PRICE_UP=0x2fd47b,PRICE_DOWN=0xff5b5f;
+const PRICE_COL={bg:"#0c0e14",top:"#1c1f2c",bottom:"#141720",line:"rgba(255,255,255,0.10)",text:"#f6f7fb",dim:"#9aa1b5",foot:"#8890a5",up:"#2fd47b",down:"#ff5b5f",flat:"#c9cedb",warn:"#f5b942",disc:"#2b2f3e",pale:"#eef0f6"};
+let _cvLib,_cvTried=false;
+// The drawing library and the font (assets/fonts), loaded the first time a card is asked for. Each weight has a name of its own, so no font on the server can get in the way.
+function priceLib(){
+  if(_cvTried)return _cvLib;
+  _cvTried=true;
+  try{
+    const lib=require("@napi-rs/canvas");
+    for(const [f,w] of [["Inter-Regular.ttf",400],["Inter-SemiBold.ttf",600],["Inter-Bold.ttf",700]])if(!lib.GlobalFonts.registerFromPath(path.join(__dirname,"assets","fonts",f),`KxInter${w}`))throw new Error(`the font ${f} did not load`);
+    _cvLib=lib;
+  }catch(e){console.log("[price] picture cards are off, the embed is used:",String(e&&e.message||e).slice(0,160));}
+  return _cvLib;
+}
+function priceStats(q){
+  const usd=q.usd,pct=typeof q.change==="number"&&Number.isFinite(q.change)&&q.change>-100?q.change:null;
+  const open=pct===null?null:usd/(1+pct/100);
+  let hi=_pos(q.high),lo=_pos(q.low);
+  if(hi!==null&&hi<usd)hi=usd;
+  if(lo!==null&&lo>usd)lo=usd;
+  return {usd,pct,amt:open===null?null:Math.abs(usd-open),dir:pct===null||Math.abs(pct)<0.005?0:pct>0?1:-1,hi,lo};
+}
+const priceSigned=s=>s.dir===0?"0.00%":`${s.dir>0?"+":PRICE_MINUS}${Math.abs(s.pct).toFixed(2)}%`;
+const priceClock=(ts,tz)=>{try{return new Intl.DateTimeFormat("en-US",{timeZone:tz||"America/Toronto",hour:"numeric",minute:"2-digit",timeZoneName:"short"}).format(new Date(ts));}catch{return "";}};
+const priceName=q=>{const n=q&&typeof q.name==="string"?q.name.trim():"";return n&&n.length<=40&&/^[\x20-\x7E -ɏ]+$/.test(n)?n:null;};     // (only names the font can write)
+// The same card in words, for people who cannot see the picture
+function priceAlt(coin,q){
+  const s=priceStats(q),f=n=>n===null?"not available":`$${fmtPrice(n)}`;
+  return `${coin} price: $${fmtPrice(s.usd)} USD. 24 hour change: ${s.pct===null?"not available":s.dir===0?"unchanged":`${s.dir>0?"up":"down"} $${fmtPrice(s.amt)} (${priceSigned(s)})`}. 24 hour high ${f(s.hi)}, low ${f(s.lo)}.`.slice(0,1000);
+}
+// The coin's picture: the ones in the repository, else the (https) address a price service gave, fetched once and kept for a day
+const _pImg=new Map(),PRICE_LOCAL={BTC:"btc",ETH:"eth",SOL:"sol",LTC:"ltc",BNB:"bnb"};
+async function priceLogoBuf(coin,url){
+  const k=PRICE_LOCAL[coin];
+  if(k){const b=mmEmoPng(k);if(b)return b;}
+  if(typeof url!=="string"||!/^https:\/\//i.test(url))return null;
+  const hit=_pImg.get(url);
+  if(hit&&Date.now()-hit.ts<(hit.buf?24*3600*1000:10*60*1000))return hit.buf;
+  let buf=null;
+  try{
+    const r=await fetch(url,{headers:{"user-agent":PRICE_UA,accept:"image/*"},signal:AbortSignal.timeout(4000)});
+    if(r&&r.ok&&/^image\//i.test((r.headers&&r.headers.get&&r.headers.get("content-type"))||"")){
+      const ab=await r.arrayBuffer();
+      if(ab.byteLength>200&&ab.byteLength<=2*1024*1024)buf=Buffer.from(ab);
+    }else _drop(r);
+  }catch{}
+  if(_pImg.size>=150)_pImg.delete(_pImg.keys().next().value);
+  _pImg.set(url,{buf,ts:Date.now()});
+  return buf;
+}
+// The picture ready to draw, and how: "full" (it brings its own round background), or a transparent one that sits on a light disc (a dark logo) or a dark disc (the rest). null = draw initials instead.
+async function priceLogo(lib,coin,url){
+  try{
+    const buf=await priceLogoBuf(coin,url);
+    if(!buf)return null;
+    const img=await lib.loadImage(buf);
+    if(!(img.width>=8&&img.height>=8))return null;
+    const n=32,c=lib.createCanvas(n,n),g=c.getContext("2d");g.drawImage(img,0,0,n,n);
+    const px=g.getImageData(0,0,n,n).data;let inside=0,solid=0,lum=0,seen=0;
+    for(let y=0;y<n;y++)for(let x=0;x<n;x++){
+      const i=(y*n+x)*4,a=px[i+3],dx=x+0.5-n/2,dy=y+0.5-n/2;
+      if(dx*dx+dy*dy<=n*n/4*0.8){inside++;if(a>200)solid++;}
+      if(a>128){lum+=(0.2126*px[i]+0.7152*px[i+1]+0.0722*px[i+2])/255;seen++;}
+    }
+    const own=inside>0&&solid/inside>0.9;
+    return {img,mode:own?"full":seen&&lum/seen<0.3?"light":"dark"};
+  }catch{return null;}
+}
+// Draws the card; null when a number is too long to fit
+function priceRender(lib,d){
+  const S=PRICE_SCALE,W=PRICE_W,H=PRICE_H,C=PRICE_COL,cv=lib.createCanvas(W*S,H*S),ctx=cv.getContext("2d");
+  ctx.scale(S,S);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
+  const st=d.stats,tone=st.dir>0?C.up:st.dir<0?C.down:C.flat,boxes={};
+  const font=(w,px)=>`${px}px KxInter${w}`;
+  const width=(txt,wt,px)=>{ctx.font=font(wt,px);return ctx.measureText(txt).width;};
+  const fit=(txt,maxW,wt,from,to)=>{for(let px=from;px>=to;px-=0.5){if(width(txt,wt,px)<=maxW)return px;}return to;};
+  const clip=(txt,maxW,wt,px)=>{if(width(txt,wt,px)<=maxW)return txt;let t=txt;while(t.length>1&&width(t+"…",wt,px)>maxW)t=t.slice(0,-1);return t.trimEnd()+"…";};
+  const text=(txt,x,y,wt,px,col,align)=>{ctx.font=font(wt,px);ctx.fillStyle=col;ctx.textAlign=align||"left";ctx.textBaseline="alphabetic";ctx.fillText(txt,x,y);};
+  const rr=(x,y,w,h,r)=>{ctx.beginPath();ctx.roundRect(x,y,w,h,r);};
+  // the whole picture is one dark rounded block, so it reads the same on a light or a dark Discord; the card sits in it and the footer under the card
+  rr(0,0,W,H,30);ctx.fillStyle=C.bg;ctx.fill();
+  const cx=16,cy=16,cw=W-32,ch=300;
+  rr(cx,cy,cw,ch,24);
+  const g=ctx.createLinearGradient(0,cy,0,cy+ch);g.addColorStop(0,C.top);g.addColorStop(1,C.bottom);ctx.fillStyle=g;ctx.fill();
+  ctx.save();rr(cx,cy,cw,ch,24);ctx.clip();
+  const gl=ctx.createRadialGradient(cx+98,cy+ch/2,10,cx+98,cy+ch/2,260);gl.addColorStop(0,tone+"26");gl.addColorStop(1,tone+"00");ctx.fillStyle=gl;ctx.fillRect(cx,cy,cw,ch);   // (a soft glow of the colour of the move behind the logo)
+  ctx.restore();
+  rr(cx+.5,cy+.5,cw-1,ch-1,23.5);ctx.lineWidth=1;ctx.strokeStyle=st.dir===0?"rgba(255,255,255,0.08)":tone+"55";ctx.stroke();
+
+  // the logo, in a circle with a ring of the colour of the move
+  const D=136,lx=cx+30,ly=cy+(ch-D)/2,mx=lx+D/2,my=ly+D/2;
+  ctx.save();ctx.beginPath();ctx.arc(mx,my,D/2,0,Math.PI*2);ctx.closePath();ctx.clip();
+  if(d.logo){
+    const im=d.logo.img,full=d.logo.mode==="full",pad=full?0:D*0.15,box=D-2*pad,k=Math.min(box/im.width,box/im.height);
+    if(!full){ctx.fillStyle=d.logo.mode==="light"?C.pale:C.disc;ctx.fillRect(lx,ly,D,D);}
+    ctx.drawImage(im,mx-im.width*k/2,my-im.height*k/2,im.width*k,im.height*k);
+  }else{                                                                       // (no picture of the coin: its first letters on a colour that belongs to the ticker)
+    const hue=[...d.coin].reduce((a,c)=>(a*31+c.charCodeAt(0))%360,7),mg=ctx.createLinearGradient(lx,ly,lx+D,ly+D);
+    mg.addColorStop(0,`hsl(${hue},68%,56%)`);mg.addColorStop(1,`hsl(${(hue+40)%360},70%,38%)`);ctx.fillStyle=mg;ctx.fillRect(lx,ly,D,D);
+    const t=d.coin.slice(0,d.coin.length>4?3:4);let px=64;while(px>20&&width(t,700,px)>D*0.74)px-=2;
+    text(t,mx,my+px*0.35,700,px,"#ffffff","center");
+  }
+  ctx.restore();
+  ctx.beginPath();ctx.arc(mx,my,D/2+0.5,0,Math.PI*2);ctx.lineWidth=2;ctx.strokeStyle=st.dir===0?"rgba(255,255,255,0.14)":tone+"88";ctx.stroke();
+
+  const dx=lx+D+28;                                        // the vertical line, and the right side
+  ctx.fillStyle=C.line;ctx.fillRect(dx,cy+40,1,ch-80);
+  const x0=dx+28,x1=cx+cw-30,rw=x1-x0;
+
+  // the ticker, the coin's name, "Price", the price
+  const sp=fit(d.coin,rw,700,40,24);text(d.coin,x0,cy+62,700,sp,C.text);
+  if(d.name&&d.name.toLowerCase()!==d.coin.toLowerCase()){const nx=x0+width(d.coin,700,sp)+14,room=x1-nx;if(room>60){const np=fit(d.name,room,400,22,16);text(clip(d.name,room,400,np),nx,cy+62,400,np,C.dim);}}
+  text("Price",x0,cy+98,400,20,C.dim);
+  const ptxt=`$${fmtPrice(st.usd)}`,usdW=px=>width("USD",600,px*0.44)+px*0.2;
+  let pp=64;while(pp>30&&width(ptxt,700,pp)+usdW(pp)>rw)pp-=1;
+  if(width(ptxt,700,pp)+usdW(pp)>rw)return null;                          // (a number too long for the card: the embed is used)
+  text(ptxt,x0,cy+166,700,pp,C.text);text("USD",x0+width(ptxt,700,pp)+pp*0.2,cy+166,600,Math.round(pp*0.44),C.dim);
+  ctx.fillStyle=C.line;ctx.fillRect(x0,cy+190,rw,1);
+
+  // the three figures: a small label over a value. The change is in the colour of the move: amount, arrow, (percent).
+  const labs=["24H Change","24H High","24H Low"],LP=17,gap=24;
+  const hiT=st.hi===null?"—":`$${fmtPrice(st.hi)}`,loT=st.lo===null?"—":`$${fmtPrice(st.lo)}`;
+  const chPct=st.pct===null?"—":`(${priceSigned(st)})`,arrow=st.pct!==null&&st.dir!==0;
+  let chAmt=st.pct===null?"":st.dir===0?"$0.00":`$${fmtPrice(st.amt)}`;
+  const chW=px=>(chAmt?width(chAmt,600,px)+px*0.3:0)+(arrow?px*0.5+px*0.3:0)+width(chPct,600,px);
+  const cols=px=>[Math.max(chW(px),width(labs[0],400,LP)),Math.max(width(hiT,600,px),width(labs[1],400,LP)),Math.max(width(loT,600,px),width(labs[2],400,LP))];
+  const need=px=>cols(px).reduce((a,b)=>a+b,0)+gap*2;
+  let vp=25;while(vp>17&&need(vp)>rw)vp-=0.5;
+  if(need(vp)>rw&&chAmt){chAmt="";vp=25;while(vp>17&&need(vp)>rw)vp-=0.5;}      // (a very long number: the dollar amount goes, the percent stays)
+  if(need(vp)>rw)return null;
+  const cw3=cols(vp),c1=x0,c2=c1+cw3[0]+gap,c3=c2+cw3[1]+gap,ly1=cy+222,ly2=cy+258;
+  text(labs[0],c1,ly1,400,LP,C.dim);text(labs[1],c2,ly1,400,LP,C.dim);text(labs[2],c3,ly1,400,LP,C.dim);
+  text(hiT,c2,ly2,600,vp,st.hi===null?C.dim:C.text);text(loT,c3,ly2,600,vp,st.lo===null?C.dim:C.text);
+  let x=c1;
+  if(chAmt){text(chAmt,x,ly2,600,vp,tone);x+=width(chAmt,600,vp)+vp*0.3;}
+  if(arrow){
+    const aw=vp*0.5,ah=vp*0.42,ay=ly2-vp*0.36-ah/2;
+    ctx.beginPath();if(st.dir>0){ctx.moveTo(x,ay+ah);ctx.lineTo(x+aw,ay+ah);ctx.lineTo(x+aw/2,ay);}else{ctx.moveTo(x,ay);ctx.lineTo(x+aw,ay);ctx.lineTo(x+aw/2,ay+ah);}
+    ctx.closePath();ctx.fillStyle=tone;ctx.fill();x+=aw+vp*0.3;
+  }
+  text(chPct,x,ly2,600,vp,st.pct===null?C.dim:tone);
+  boxes.change={x:c1,y:ly2-vp,w:chW(vp),h:vp*1.2};boxes.high={x:c2,y:ly2-vp,w:cw3[1],h:vp*1.2};boxes.low={x:c3,y:ly2-vp,w:cw3[2],h:vp*1.2};
+
+  // under the card: a clock, who it is from, what to type, when the price was taken (amber when it is the last known one)
+  const fy=cy+ch+34,fp=17,fcol=d.stale?C.warn:C.foot;
+  ctx.save();ctx.translate(cx+10,fy-fp*0.36);ctx.strokeStyle=fcol;ctx.lineWidth=1.7;ctx.lineCap="round";
+  ctx.beginPath();ctx.arc(0,0,7,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(0,-3.6);ctx.lineTo(0,0);ctx.lineTo(3.2,2);ctx.stroke();ctx.restore();
+  const foot=["Konvert Exchange",d.stale?`Last known price, ${d.age} min old`:`Type /price ${d.coin} for more details`,d.time].filter(Boolean).join("  •  ");
+  text(foot,cx+28,fy,400,fit(foot,cw-34,400,fp,11),fcol);
+  return {png:cv.toBuffer("image/png"),w:W*S,h:H*S,boxes,info:{valueSize:vp,priceSize:pp,amount:!!chAmt,right:x1}};
+}
+// The finished picture for a quote ({png, alt, boxes}), or null when no picture can be made (no library, or the numbers are too long for the card). The same quote is drawn once (kept for five minutes).
+const _pCard=new Map();
+async function priceImage(coin,q,logoUrl){
+  const lib=priceLib();
+  if(!lib)return null;
+  const st=priceStats(q);
+  if(!(st.usd>0)||!Number.isFinite(st.usd))return null;
+  const ts=q.ts||Date.now(),stale=!!q.stale,age=Math.max(1,Math.round((Date.now()-ts)/60000));
+  const key=[coin,st.usd,st.pct,st.hi,st.lo,priceName(q)||"",logoUrl||"",stale?age:0,Math.floor(ts/60000)].join("|"),hit=_pCard.get(key);
+  if(hit&&Date.now()-hit.at<5*60*1000)return hit.v;
+  const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age,time:priceClock(ts,PRICE_TZ)});
+  if(!out)return null;
+  const v={png:out.png,alt:priceAlt(coin,q),boxes:out.boxes,info:out.info};
+  if(_pCard.size>=40)_pCard.delete(_pCard.keys().next().value);
+  _pCard.set(key,{v,at:Date.now()});
+  return v;
+}
+// The embed: used whenever the picture cannot be (same numbers as the picture, same colours)
 function priceEmbed(coin,q,logo){
-  const known=q.change!==null&&q.change!==undefined,ch=known?q.change:0,isUp=ch>=0,sign=isUp?"+":"",dir=isUp?"▲":"▼";
-  const hi=q.high?`$${fmtPrice(q.high)}`:"—",lo=q.low?`$${fmtPrice(q.low)}`:"—";
+  const s=priceStats(q),arrow=s.dir>0?"▲":"▼";
+  const hi=s.hi===null?"—":`$${fmtPrice(s.hi)}`,lo=s.lo===null?"—":`$${fmtPrice(s.lo)}`;
   const age=Math.max(1,Math.round((Date.now()-(q.ts||Date.now()))/60000));
-  return new EmbedBuilder().setColor(isUp?0x7C4DFF:0xef4444).setTitle(`${coin}`).setThumbnail(logo||IMG.LOGO).addFields(
-    {name:"Price",value:`$${fmtPrice(q.usd)} USD`,inline:false},
-    {name:"24H Change",value:known?`${sign}$${fmtPrice(Math.abs(ch/100*q.usd))} ${dir} (${sign}${ch.toFixed(2)}%)`:"—",inline:false},
+  return new EmbedBuilder().setColor(s.dir>0?PRICE_UP:s.dir<0?PRICE_DOWN:0x7C4DFF).setTitle(`${coin}`).setThumbnail(logo||IMG.LOGO).addFields(
+    {name:"Price",value:`$${fmtPrice(s.usd)} USD`,inline:false},
+    {name:"24H Change",value:s.pct===null?"—":s.dir===0?"$0.00 (0.00%)":`$${fmtPrice(s.amt)} ${arrow} (${priceSigned(s)})`,inline:false},
     {name:"24H High",value:hi,inline:true},
     {name:"24H Low",value:lo,inline:true},
   ).setFooter({text:q.stale?`Konvert Exchange  ·  Last known price, ${age} min old (live sources are slow right now)`:`Konvert Exchange  ·  Type /price ${coin} for more details`}).setTimestamp();
+}
+// Whether this channel lets the bot attach files (true / false), or undefined when that cannot be told
+const priceCanAttach=ch=>{try{const me=ch&&ch.guild&&ch.guild.members&&ch.guild.members.me,p=me&&typeof ch.permissionsFor==="function"?ch.permissionsFor(me):null;return p?p.has(PermissionFlagsBits.AttachFiles):undefined;}catch{return undefined;}};
+// Sends the price card with `send` (a reply to the message, or the answer to the slash command): the picture, else the embed
+async function priceSend(send,coin,q,logoUrl,canFiles){
+  if(canFiles!==false&&process.env.PRICE_IMAGE!=="0"){
+    let t;
+    try{
+      const img=await Promise.race([priceImage(coin,q,logoUrl),new Promise(r=>{t=setTimeout(()=>r(null),PRICE_IMG_MS);})]);
+      if(img)return await send({files:[new AttachmentBuilder(img.png,{name:`${coin.toLowerCase()}-price.png`,description:img.alt})]});
+    }catch(e){console.log("[price] the picture card was not sent, the embed is:",String(e&&e.message||e).slice(0,160));}
+    finally{clearTimeout(t);}
+  }
+  return send({embeds:[priceEmbed(coin,q,logoUrl)]});
 }
 // For /pricecheck and the startup log: asks every source about a coin on its own, without the cache, and says how each one answered
 async function priceDiagnose(coin){
@@ -11681,7 +11867,7 @@ client.on(Events.MessageCreate,async message=>{
   if(!isKnownCoin(coin))return;
   const q=await quoteCoin(coin);
   if(!q){await message.reply(`Could not fetch **${coin}** price right now. Try again in a moment.`).catch(()=>{});return;}
-  await message.reply({embeds:[priceEmbed(coin,q,await coinLogo(coin,q))]}).catch(()=>{});
+  await priceSend(p=>message.reply(p),coin,q,await coinLogo(coin,q),priceCanAttach(message.channel)).catch(()=>{});
  }catch(e){console.error("[MessageCreate error]",e.message);}
 });
 
@@ -11874,7 +12060,7 @@ client.on(Events.InteractionCreate,async interaction=>{
         if(!coin)return note(`**${rawIn.toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,20)||"That"}** is not a coin ticker. Try BTC, ETH, XMR, SOL, LTC, BNB, XRP, DOGE and more.`);
         const q=await Promise.race([quoteCoin(coin),new Promise(r=>setTimeout(()=>r(null),9000))]).catch(()=>null);
         if(!q)return isKnownCoin(coin)?interaction.editReply(`Could not fetch **${coin}** price right now. Try again in a moment.`):note(`**${coin}** is not supported. Try BTC, ETH, XMR, SOL, LTC, BNB, XRP, DOGE and more.`);
-        return interaction.editReply({embeds:[priceEmbed(coin,q,await coinLogo(coin,q))]});
+        return priceSend(p=>interaction.editReply(p),coin,q,await coinLogo(coin,q),interaction.appPermissions?interaction.appPermissions.has(PermissionFlagsBits.AttachFiles):undefined);
       }
 
       if(cmd==="convert"){
@@ -13677,6 +13863,8 @@ client.once(Events.ClientReady,async()=>{
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
+    // Says in the logs whether the price card can be drawn as a picture (if not, $COIN and /price answer with the embed, and priceLib has logged why)
+    setTimeout(()=>{if(priceLib())console.log("[price] picture cards: on");},3000);
     // Shows in the logs which price services answer from this server (so a blocked one is easy to spot)
     setTimeout(()=>priceSelfCheck().catch(()=>{}),40*1000);
     // Safety system: settles unanswered worries, notices silent exchangers (quietly), retires old holds (every 30 seconds)
