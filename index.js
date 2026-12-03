@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v36";
+const BOT_VERSION="v37";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10170,11 +10170,18 @@ async function coinLogo(coin,q){
   return url;
 }
 // ── v36: the card shown for $XMR and /price XMR is a picture ────────────────────────────────────────────────────────
-// A dark card with the coin's logo, the price, and the 24 hour change, high and low. The change is green when the coin is up and red when it is down.
+// A card with the coin's logo, the price, and the 24 hour change, high and low. The change is green when the coin is up and red when it is down. (v37: on the Konvert background, see priceBackdrop.)
 // What the picture says is worked out by priceStats, and the embed (sent whenever a picture cannot be made or posted: no @napi-rs/canvas or font, no permission to attach files in that
 // channel, PRICE_IMAGE=0, a drawing error, a slow logo) uses it too, so the two always agree. The dollar change is the price minus the price 24 hours ago, the one the percentage belongs to.
 const PRICE_W=760,PRICE_H=372,PRICE_SCALE=2,PRICE_IMG_MS=8000,PRICE_TZ=process.env.PRICE_TZ||MM_LG_TZ,PRICE_MINUS="−",PRICE_UP=0x2fd47b,PRICE_DOWN=0xff5b5f;
-const PRICE_COL={bg:"#0c0e14",top:"#1c1f2c",bottom:"#141720",line:"rgba(255,255,255,0.10)",text:"#f6f7fb",dim:"#9aa1b5",foot:"#8890a5",up:"#2fd47b",down:"#ff5b5f",flat:"#c9cedb",warn:"#f5b942",disc:"#2b2f3e",pale:"#eef0f6"};
+const PRICE_COL={text:"#f6f7fb",dim:"#9aa1b5",foot:"#8890a5",up:"#2fd47b",down:"#ff5b5f",flat:"#c9cedb",warn:"#f5b942",disc:"#201f2b",pale:"#eef0f6"};
+// v37: the colours of the background (see priceBackdrop). The curves are the purple of the Konvert banner on every card; the gradient behind them, the glow behind the logo and the ring round it follow the move: green when the coin is up, red when it is down, purple when it is flat or unknown.
+const PRICE_BRAND={core:"#f4eaff",line:"#b68cff",glow:"#8a3ce2"};
+const PRICE_PNG={compressionLevel:6,filters:0x08};          // (how the picture is packed: no row filters, which is 4 times quicker and 15% smaller than the default for a smooth background)
+const PRICE_MOOD={
+  up:{line:"#4ff0a0",glow:"#14c864",wash:"#0a7a3f"},
+  down:{line:"#ff7a80",glow:"#ff3d4d",wash:"#8c1022"},
+  flat:{line:"#b68cff",glow:"#8a3ce2",wash:"#5320b0"}};
 let _cvLib,_cvTried=false;
 // The drawing library and the font (assets/fonts), loaded the first time a card is asked for. Each weight has a name of its own, so no font on the server can get in the way.
 function priceLib(){
@@ -10241,26 +10248,41 @@ async function priceLogo(lib,coin,url){
     return {img,mode:own?"full":seen&&lum/seen<0.3?"light":"dark"};
   }catch{return null;}
 }
-// Draws the card; null when a number is too long to fit
-function priceRender(lib,d){
+// The background, like the Konvert banner: black, a gradient of the colour of the move in two corners, and a purple line that sweeps round each corner (a bright core, the line, a soft light round it). The whole picture is one rounded block, so it reads the same on a light or a dark Discord.
+function priceBackdrop(ctx,W,H,S,M){
+  const al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
+  ctx.save();ctx.beginPath();ctx.roundRect(0,0,W,H,30);ctx.clip();
+  ctx.fillStyle="#030208";ctx.fillRect(0,0,W,H);
+  const haze=(x,y,r,c,a)=>{const g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,al(c,a));g.addColorStop(0.55,al(c,a*0.3));g.addColorStop(1,al(c,0));ctx.fillStyle=g;ctx.fillRect(0,0,W,H);};
+  haze(0,0,420,M.wash,0.95);haze(W,H,380,M.wash,0.8);haze(114,166,210,M.glow,0.16);
+  // a sweep is a curve [x0,y0, x1,y1, x2,y2, x3,y3]; a = how bright; it fades towards both ends
+  const sweep=(c,a)=>{
+    const line=(w,col,k,blur)=>{
+      const g=ctx.createLinearGradient(c[0],c[1],c[6],c[7]);
+      g.addColorStop(0,al(col,0));g.addColorStop(0.3,al(col,0.75*k));g.addColorStop(0.62,al(col,k));g.addColorStop(1,al(col,0.35*k));
+      ctx.save();ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.bezierCurveTo(c[2],c[3],c[4],c[5],c[6],c[7]);
+      ctx.lineWidth=w;ctx.lineCap="round";ctx.strokeStyle=g;
+      if(blur){ctx.shadowColor=al(PRICE_BRAND.glow,0.95);ctx.shadowBlur=blur*S;}
+      ctx.stroke();ctx.restore();
+    };
+    line(8,PRICE_BRAND.glow,0.5*a,26);line(2,PRICE_BRAND.line,a);line(0.9,PRICE_BRAND.core,a);
+  };
+  sweep([-6,117,76,88,152,47,222,-4],1);sweep([-15,100,67,71,143,30,213,-21],0.3);
+  sweep([660,382,689,341,725,308,768,282],1);sweep([668,398,697,357,733,324,776,298],0.3);
+  ctx.restore();
+}
+// Draws the card; null when a number is too long to fit. With later=true the picture is left on the canvas (cv) to be packed as a PNG without holding the bot up (packing is most of the time).
+function priceRender(lib,d,later){
   const S=PRICE_SCALE,W=PRICE_W,H=PRICE_H,C=PRICE_COL,cv=lib.createCanvas(W*S,H*S),ctx=cv.getContext("2d");
   ctx.scale(S,S);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
-  const st=d.stats,tone=st.dir>0?C.up:st.dir<0?C.down:C.flat,boxes={};
+  const st=d.stats,tone=st.dir>0?C.up:st.dir<0?C.down:C.flat,mood=PRICE_MOOD[st.dir>0?"up":st.dir<0?"down":"flat"],boxes={};
   const font=(w,px)=>`${px}px KxInter${w}`;
   const width=(txt,wt,px)=>{ctx.font=font(wt,px);return ctx.measureText(txt).width;};
   const fit=(txt,maxW,wt,from,to)=>{for(let px=from;px>=to;px-=0.5){if(width(txt,wt,px)<=maxW)return px;}return to;};
   const clip=(txt,maxW,wt,px)=>{if(width(txt,wt,px)<=maxW)return txt;let t=txt;while(t.length>1&&width(t+"…",wt,px)>maxW)t=t.slice(0,-1);return t.trimEnd()+"…";};
   const text=(txt,x,y,wt,px,col,align)=>{ctx.font=font(wt,px);ctx.fillStyle=col;ctx.textAlign=align||"left";ctx.textBaseline="alphabetic";ctx.fillText(txt,x,y);};
-  const rr=(x,y,w,h,r)=>{ctx.beginPath();ctx.roundRect(x,y,w,h,r);};
-  // the whole picture is one dark rounded block, so it reads the same on a light or a dark Discord; the card sits in it and the footer under the card
-  rr(0,0,W,H,30);ctx.fillStyle=C.bg;ctx.fill();
-  const cx=16,cy=16,cw=W-32,ch=300;
-  rr(cx,cy,cw,ch,24);
-  const g=ctx.createLinearGradient(0,cy,0,cy+ch);g.addColorStop(0,C.top);g.addColorStop(1,C.bottom);ctx.fillStyle=g;ctx.fill();
-  ctx.save();rr(cx,cy,cw,ch,24);ctx.clip();
-  const gl=ctx.createRadialGradient(cx+98,cy+ch/2,10,cx+98,cy+ch/2,260);gl.addColorStop(0,tone+"26");gl.addColorStop(1,tone+"00");ctx.fillStyle=gl;ctx.fillRect(cx,cy,cw,ch);   // (a soft glow of the colour of the move behind the logo)
-  ctx.restore();
-  rr(cx+.5,cy+.5,cw-1,ch-1,23.5);ctx.lineWidth=1;ctx.strokeStyle=st.dir===0?"rgba(255,255,255,0.08)":tone+"55";ctx.stroke();
+  priceBackdrop(ctx,W,H,S,mood);
+  const cx=16,cy=16,cw=W-32,ch=300;                          // (the part above the footer: 16 in from the edges, 300 high)
 
   // the logo, in a circle with a ring of the colour of the move
   const D=136,lx=cx+30,ly=cy+(ch-D)/2,mx=lx+D/2,my=ly+D/2;
@@ -10276,10 +10298,10 @@ function priceRender(lib,d){
     text(t,mx,my+px*0.35,700,px,"#ffffff","center");
   }
   ctx.restore();
-  ctx.beginPath();ctx.arc(mx,my,D/2+0.5,0,Math.PI*2);ctx.lineWidth=2;ctx.strokeStyle=st.dir===0?"rgba(255,255,255,0.14)":tone+"88";ctx.stroke();
+  ctx.save();ctx.shadowColor=mood.glow+"e6";ctx.shadowBlur=14*S;ctx.beginPath();ctx.arc(mx,my,D/2+0.5,0,Math.PI*2);ctx.lineWidth=1.6;ctx.strokeStyle=mood.line+"c0";ctx.stroke();ctx.restore();
 
-  const dx=lx+D+28;                                        // the vertical line, and the right side
-  ctx.fillStyle=C.line;ctx.fillRect(dx,cy+40,1,ch-80);
+  const dx=lx+D+28;                                        // the vertical line (it fades at both ends), and the right side
+  const vl=ctx.createLinearGradient(0,cy+30,0,cy+ch-30);vl.addColorStop(0,"rgba(255,255,255,0)");vl.addColorStop(0.5,"rgba(255,255,255,0.22)");vl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=vl;ctx.fillRect(dx,cy+30,1,ch-60);
   const x0=dx+28,x1=cx+cw-30,rw=x1-x0;
 
   // the ticker, the coin's name, "Price", the price
@@ -10290,7 +10312,7 @@ function priceRender(lib,d){
   let pp=64;while(pp>30&&width(ptxt,700,pp)+usdW(pp)>rw)pp-=1;
   if(width(ptxt,700,pp)+usdW(pp)>rw)return null;                          // (a number too long for the card: the embed is used)
   text(ptxt,x0,cy+166,700,pp,C.text);text("USD",x0+width(ptxt,700,pp)+pp*0.2,cy+166,600,Math.round(pp*0.44),C.dim);
-  ctx.fillStyle=C.line;ctx.fillRect(x0,cy+190,rw,1);
+  const hl=ctx.createLinearGradient(x0,0,x1,0);hl.addColorStop(0,"rgba(255,255,255,0.22)");hl.addColorStop(1,"rgba(255,255,255,0.04)");ctx.fillStyle=hl;ctx.fillRect(x0,cy+190,rw,1);
 
   // the three figures: a small label over a value. The change is in the colour of the move: amount, arrow, (percent).
   const labs=["24H Change","24H High","24H Low"],LP=17,gap=24;
@@ -10316,13 +10338,14 @@ function priceRender(lib,d){
   text(chPct,x,ly2,600,vp,st.pct===null?C.dim:tone);
   boxes.change={x:c1,y:ly2-vp,w:chW(vp),h:vp*1.2};boxes.high={x:c2,y:ly2-vp,w:cw3[1],h:vp*1.2};boxes.low={x:c3,y:ly2-vp,w:cw3[2],h:vp*1.2};
 
-  // under the card: a clock, who it is from, what to type, when the price was taken (amber when it is the last known one)
-  const fy=cy+ch+34,fp=17,fcol=d.stale?C.warn:C.foot;
-  ctx.save();ctx.translate(cx+10,fy-fp*0.36);ctx.strokeStyle=fcol;ctx.lineWidth=1.7;ctx.lineCap="round";
+  // the footer, under a thin line: a clock, who it is from, what to type, when the price was taken (amber when it is the last known one). It starts where the logo starts.
+  const fy=cy+ch+34,fp=17,fcol=d.stale?C.warn:C.foot,fx=lx;
+  const fl=ctx.createLinearGradient(fx,0,x1,0);fl.addColorStop(0,"rgba(255,255,255,0.14)");fl.addColorStop(1,"rgba(255,255,255,0.03)");ctx.fillStyle=fl;ctx.fillRect(fx,cy+ch+8,x1-fx,1);
+  ctx.save();ctx.translate(fx+8,fy-fp*0.36);ctx.strokeStyle=fcol;ctx.lineWidth=1.7;ctx.lineCap="round";
   ctx.beginPath();ctx.arc(0,0,7,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(0,-3.6);ctx.lineTo(0,0);ctx.lineTo(3.2,2);ctx.stroke();ctx.restore();
   const foot=["Konvert Exchange",d.stale?`Last known price, ${d.age} min old`:`Type /price ${d.coin} for more details`,d.time].filter(Boolean).join("  •  ");
-  text(foot,cx+28,fy,400,fit(foot,cw-34,400,fp,11),fcol);
-  return {png:cv.toBuffer("image/png"),w:W*S,h:H*S,boxes,info:{valueSize:vp,priceSize:pp,amount:!!chAmt,right:x1}};
+  text(foot,fx+26,fy,400,fit(foot,x1-fx-26,400,fp,11),fcol);
+  return {png:later?null:cv.toBuffer("image/png",PRICE_PNG),cv,w:W*S,h:H*S,boxes,info:{valueSize:vp,priceSize:pp,amount:!!chAmt,right:x1}};
 }
 // The finished picture for a quote ({png, alt, boxes}), or null when no picture can be made (no library, or the numbers are too long for the card). The same quote is drawn once (kept for five minutes).
 const _pCard=new Map();
@@ -10334,9 +10357,9 @@ async function priceImage(coin,q,logoUrl){
   const ts=q.ts||Date.now(),stale=!!q.stale,age=Math.max(1,Math.round((Date.now()-ts)/60000));
   const key=[coin,st.usd,st.pct,st.hi,st.lo,priceName(q)||"",logoUrl||"",stale?age:0,Math.floor(ts/60000)].join("|"),hit=_pCard.get(key);
   if(hit&&Date.now()-hit.at<5*60*1000)return hit.v;
-  const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age,time:priceClock(ts,PRICE_TZ)});
+  const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age,time:priceClock(ts,PRICE_TZ)},true);
   if(!out)return null;
-  const v={png:out.png,alt:priceAlt(coin,q),boxes:out.boxes,info:out.info};
+  const v={png:await out.cv.encode("png",PRICE_PNG),alt:priceAlt(coin,q),boxes:out.boxes,info:out.info};
   if(_pCard.size>=40)_pCard.delete(_pCard.keys().next().value);
   _pCard.set(key,{v,at:Date.now()});
   return v;
