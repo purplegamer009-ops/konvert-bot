@@ -14610,7 +14610,7 @@ pickBotToken()
       if(CONFIG.CLIENT_ID&&CONFIG.CLIENT_ID!==pick.id)console.log(`[startup] CLIENT_ID in the variables (${CONFIG.CLIENT_ID}) is not this app: using ${pick.id}`);
       CONFIG.CLIENT_ID=pick.id;
     }
-    if(CONFIG.CLIENT_ID)console.log(`[invite] ${botInviteUrl()}`);
+    if(CONFIG.CLIENT_ID&&!pick.refused)console.log(`[invite] ${botInviteUrl()}`);          // (no link for an app Discord has just refused: it does not exist any more)
   })
   .catch(e=>console.error("[startup] token check failed:",e&&e.message))
   .then(()=>registerCommands())
