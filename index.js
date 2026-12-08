@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v38";
+const BOT_VERSION="v39";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -1251,6 +1251,7 @@ const _mmDep=new Map(),_mmDepSigners=new Map();                      // "evm:0xa
 const mmDepKey=(fam,addr)=>fam+":"+(fam==="evm"?String(addr).toLowerCase():String(addr));
 const mmDepFam=chainKey=>{const c=MM_CHAINS[chainKey];return c&&(c.family==="evm"||c.family==="sol")?c.family:null;};
 const mmDepKnown=(chainKey,address)=>{const f=mmDepFam(chainKey);return !!f&&!!address&&_mmDep.has(mmDepKey(f,address));};
+const mmDepDealOf=(chainKey,address)=>{const f=mmDepFam(chainKey),r=f&&address?_mmDep.get(mmDepKey(f,address)):null;return r&&r.d?r.d:null;};      // (v39: which deal a deal wallet was made for)
 const mmDepOn=()=>process.env.MM_DEAL_WALLETS!=="0"&&_mmMeta.dealWallets!==false;
 function mmDepSecret(fam,root){                                       // the bytes a deal wallet is worked out from: the middleman wallet's private key (the seed, for Solana)
   if(fam==="evm")return Buffer.from(String(root.wallet.privateKey).replace(/^0x/i,""),"hex");
@@ -1757,8 +1758,11 @@ async function mmSolSubmit(signed,bh,sentRaw,feeRaw,onSigned){
 // they have none yet. The network fee comes out of the wallet's SOL, never out of the tokens.
 async function mmSendSolToken(job,onSigned){
   // v35: from a deal's own wallet the tokens are signed for by that wallet, and the network fee (and the receiver's new token account) is paid and signed by the middleman wallet (job.feeFrom)
-  const wallet=job.signer,payer=job.feeFrom||wallet,owed=job.owed||{native:0n,token:0n},mint=job.contract,amount=BigInt(job.amountRaw),owedTok=owed.token||0n,owedSol=(job.feeFrom?(job.feeOwed&&job.feeOwed.native):owed.native)||0n;
-  return MMDB.lock("send:sol:"+payer.address,async()=>{
+  // v39: when the middleman wallet has no SOL but the deal's own wallet has enough (above what other deals hold on it), the deal wallet pays its own fee. When neither can, the error says
+  // exactly how much SOL goes to which address, so "needs gas" is never a guess. (SOL that deals hold on a wallet is never spent on a fee.)
+  const wallet=job.signer,root=job.feeFrom||null,owed=job.owed||{native:0n,token:0n},mint=job.contract,amount=BigInt(job.amountRaw),owedTok=owed.token||0n;
+  const owedOf=w=>((w===root)?(job.feeOwed&&job.feeOwed.native):owed.native)||0n;
+  return MMDB.lock("send:sol:"+(root||wallet).address,async()=>{
     const mine=await mmSolTokenAccounts(wallet.address,mint),have=mine.reduce((s,a)=>s+a.amount,0n);
     if(have<amount+owedTok)throw mmShortError(job,have,amount,owedTok);
     const src=mine.find(a=>a.amount>=amount);
@@ -1766,16 +1770,22 @@ async function mmSendSolToken(job,onSigned){
     const destAta=mmSolAta(job.to,mint);
     const info=await mmRpc("sol","getAccountInfo",[destAta,{encoding:"base64",commitment:"confirmed"}]),exists=!!(info&&info.value);
     if(exists&&info.value.owner!==MM_SPL_PROGRAM)throw new MmError("bad_recipient","the receiver's token account is not a normal token account");
-    const [balRes,rentMin,rentAta]=await Promise.all([mmRpc("sol","getBalance",[payer.address,{commitment:"confirmed"}]),mmSolRentMin(0),exists?0n:mmSolRentMin(165)]);
-    const balance=BigInt(balRes.value),cost=MM_SOL_FEE+rentAta,floor=owedSol>rentMin?owedSol:rentMin,left=balance-cost;
-    if(left<0n||(left<floor&&!(left===0n&&owedSol===0n)))
-      throw new MmError("no_gas",exists?"the Solana wallet needs SOL to pay the network fee":"the Solana wallet needs SOL to pay the network fee and to open the receiver's token account",{needRaw:left<0n?cost-balance+floor:floor-left});
+    const cands=root?[root,wallet]:[wallet];
+    const [rentMin,rentAta,...bals]=await Promise.all([mmSolRentMin(0),exists?0n:mmSolRentMin(165),...cands.map(w=>mmRpc("sol","getBalance",[w.address,{commitment:"confirmed"}]).then(r=>BigInt(r.value)))]);
+    const cost=MM_SOL_FEE+rentAta;
+    const gap=(w,bal)=>{const o=owedOf(w),floor=o>rentMin?o:rentMin,left=bal-cost;return (left>=0n&&(left>=floor||(left===0n&&o===0n)))?0n:floor-left;};      // 0 = this wallet can pay; else how much SOL it is short
+    let payer=null,short=null;
+    for(let i=0;i<cands.length;i++){const g=gap(cands[i],bals[i]);if(g===0n){payer=cands[i];break;}if(short==null)short=g;}
+    if(!payer){
+      const at=(root||wallet).address,plenty=short>MM_SOL_TOKEN_GAS?short:MM_SOL_TOKEN_GAS;
+      throw new MmError("no_gas",`needs SOL for the network fee${exists?"":" and to open the receiver's token account"}: send at least ${mmFmtUnits(short,9)} SOL (about ${mmFmtUnits(plenty,9)} is plenty) to ${at}`,{needRaw:short,gasAddr:at});
+    }
     const bh=(await mmRpc("sol","getLatestBlockhash",[{commitment:"confirmed"}])).value,bhBytes=mmB58Dec(bh.blockhash);
     if(bhBytes.length!==32)throw new MmError("rpc","the network sent an unusable blockhash");
     const ixs=[];
     if(!exists)ixs.push(mmSolIxCreateAta(payer,job.to,mint,destAta));
     ixs.push(mmSolIxTransferChecked(wallet,src.pubkey,mint,destAta,amount,job.decimals));
-    return mmSolSubmit(mmSolBuild(wallet,ixs,bhBytes,job.feeFrom||null),bh,amount,cost,onSigned);
+    return mmSolSubmit(mmSolBuild(wallet,ixs,bhBytes,payer),bh,amount,cost,onSigned);
   });
 }
 
@@ -4949,7 +4959,7 @@ async function mmDrive(id,opts){
         // A signed transaction exists, so from here the deal only moves forward: it is followed (and sent again as the same transaction) until it lands
         if(code==="reverted"){e=await mmUpdate(id,x=>{if(x.state==="sending"){x.state="stuck";x.out.problem="The network refused the transfer.";}});await mmAnnounceStuck(e);return e;}
         e=await mmUpdate(id,x=>{x.out.lastError=`${code}: ${msg}`;});
-        if(code==="no_gas")mmGasAlert(e,err);
+        if(code==="no_gas")mmGasNag(e,err);
         return e;
       }
       const retryable=code!=="bad_recipient"&&code!=="dust";
@@ -4964,6 +4974,7 @@ async function mmDrive(id,opts){
           mmNote(x,`could not send (${code})`);
         }
       });
+      if(code==="no_gas")mmGasNag(e,err);                         // (v39: reminded again every 6 hours while it waits for gas, so a missed message can't leave money waiting for days)
       if(e.state==="stuck"){await mmAnnounceStuck(e);return e;}
       if(e.state==="funded")await mmAnnounceSendFailed(e,code,err);
       else if(e.state==="sending"){const ch=await mmChannelOf(e);if(ch)await mmRefreshCard(ch,e).catch(()=>{});}      // the card says the try did not go through, how many tries are left, and that the funds are safe
@@ -4973,9 +4984,17 @@ async function mmDrive(id,opts){
 }
 const mmFeeAddr=e=>{const sg=e&&e.address&&e.chain?mmSigner(e.chain,e.address):null;return sg&&sg.child?sg.root:(e&&e.address);};      // (v35: a deal wallet's fees are paid by the middleman wallet it was made from: that is the one to top up)
 function mmGasAlert(e,err){
-  const chain=MM_CHAINS[e.chain];
+  const chain=MM_CHAINS[e.chain],gp=MM_GAS_PLAN.find(p=>p.chain===e.chain),held=e.gotRaw&&e.gotRaw!=="0"?` (${mmAmt(e,e.gotRaw)})`:"";
   mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Wallet Needs Gas")
-    .setDescription(`A payout on **${chain.name}** is waiting because the middleman wallet is out of ${chain.native} for network fees.\n\nSend a little ${chain.native}${err&&err.needRaw?` (at least ${mmFmtUnits(err.needRaw,chain.decimals)} more)`:""} to:\n\`\`\`${(err&&err.gasAddr)||mmFeeAddr(e)}\`\`\`\nThe payout continues by itself once it arrives, or press Retry Payout once it has.`).setTimestamp()],components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
+    .setDescription(`**${e.id}**${held} is waiting on **${chain.name}** because the wallet that pays the network fee has too little ${chain.native}.\n\nSend ${err&&err.needRaw?`at least ${mmFmtUnits(err.needRaw,chain.decimals)}`:"a little"} ${chain.native}${gp?` (about ${gp.send} ${chain.native} covers many payouts)`:""} to:\n\`\`\`${(err&&err.gasAddr)||mmFeeAddr(e)}\`\`\`\nThe payout continues by itself within a couple of minutes of it arriving, or press Retry Payout. \`$wallets\` shows every wallet and what it needs.`).setTimestamp()],components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
+}
+// v39: told once, and again every 6 hours while the payout still waits for gas (per network and wallet)
+const _mmGasNagAt=new Map();
+function mmGasNag(e,err){
+  const k=`${e.chain}:${(err&&err.gasAddr)||mmFeeAddr(e)}`,now=Date.now();
+  if(now-(_mmGasNagAt.get(k)||0)<6*60*60*1000)return;
+  _mmGasNagAt.set(k,now);
+  mmGasAlert(e,err);
 }
 const MM_SEND_FAIL_TEXT={
   no_gas:"The middleman wallet is out of gas for the network fee. The owners have been told, and it is tried again by itself once they have topped it up.",
@@ -5003,7 +5022,7 @@ async function mmAnnounceSendFailed(e,code,err){
   if(first){
     mmAlertOwners({embeds:[mmKE("bad").setTitle("Middleman Payout Did Not Send").setDescription(`**${e.id}** · the ${lo.kind||"release"} of ${mmAmt(e,lo.amountRaw||e.gotRaw)} to \`${lo.to||"?"}\` failed ${lo.attempts||MM_PAY_TRIES} times in a row.\n**Reason:** ${String(pf.msg||lo.lastError||code).slice(0,400)}\n\nThe funds are safe in the wallet. The bot tries again every ${Math.round(MM_RETRY_MS/60000)} minutes by itself; press **Retry Payout** to try right now.`).setTimestamp()],
       components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
-    if(code==="no_gas")mmGasAlert(e,err);
+    if(code==="no_gas")mmGasNag(e,err);
   }
 }
 
@@ -5317,18 +5336,57 @@ function mmFirstBlock(chainKey,head,sinceMs){
 }
 // Token payments to the address, newest range of blocks: [{txid, raw}] (several transfers inside one transaction are added up)
 async function mmFindEvmToken(chainKey,asset,address,from,to){
-  const pad="0x"+"0".repeat(24)+String(address).toLowerCase().slice(2),sums=new Map(),range=_mmRange.get(chainKey)||MM_LOG_RANGE;
-  for(let a=from;a<=to;a+=range){
-    const b=Math.min(to,a+range-1);
-    const logs=await mmRpc(chainKey,"eth_getLogs",[{address:asset.contract,fromBlock:mmHex(a),toBlock:mmHex(b),topics:[MM_TRANSFER_TOPIC,null,pad]}]);
-    for(const l of Array.isArray(logs)?logs:[]){
-      const t=(l&&l.topics)||[];
-      if(!l||l.removed||!l.transactionHash||t.length!==3||t[0]!==MM_TRANSFER_TOPIC)continue;
-      const id=String(l.transactionHash).toLowerCase();
-      sums.set(id,(sums.get(id)||0n)+BigInt(l.data&&l.data!=="0x"?l.data:"0x0"));
+  const pad="0x"+"0".repeat(24)+String(address).toLowerCase().slice(2),sums=new Map();
+  const r=await mmLogsRange(chainKey,from,to,(a,b)=>mmRpc(chainKey,"eth_getLogs",[{address:asset.contract,fromBlock:mmHex(a),toBlock:mmHex(b),topics:[MM_TRANSFER_TOPIC,null,pad]}]));
+  for(const l of r.logs){
+    const t=(l&&l.topics)||[];
+    if(!l||l.removed||!l.transactionHash||t.length!==3||t[0]!==MM_TRANSFER_TOPIC)continue;
+    const id=String(l.transactionHash).toLowerCase();
+    sums.set(id,(sums.get(id)||0n)+BigInt(l.data&&l.data!=="0x"?l.data:"0x0"));
+  }
+  const out=[...sums].map(([txid,raw])=>({txid,raw}));
+  out.done=r.done;                                                  // (v39: the last block that was really read: a pass that a node cut short carries on from there next time)
+  return out;
+}
+// v39: one log question over a range of blocks, however the node feels about ranges. Public nodes refuse big ranges ("range too large. Max range: 800") and a node that is a few blocks behind the
+// one that gave the head refuses a range that ends "beyond head"; v26 to v38 let either error end the whole scan, so a deposit could go unseen for hours. Now the pieces get smaller (and the size is remembered
+// for that network), the end moves back a little, and what was really read is reported as `done`. ask(a,b) = one question for blocks a..b.
+const MM_BEYOND_RE=/beyond|after (the )?(last|latest|current)|not (yet )?(found|available|mined)|unknown block|header not found|future|greater than (the )?(latest|current|head)|higher than|exceeds? (the )?(latest|head|chain)/i,
+  MM_RANGE_RE=/range|too (large|many|wide|big)|exceed|limit|more than \d+ (results|logs)|query returned|response size|too much/i,
+  MM_RATE_RE=/rate.?limit|too many requests|\b429\b|capacity|overload|busy|timed? ?out|unauthori[sz]ed|api.?key|forbidden|temporar/i;
+// the biggest range a node says it takes ("Max range: 800", "limited to a 5000 block range", "range of 1000"), or null
+function mmRangeFrom(msg,step){
+  for(const re of [/max(?:imum)?\s*(?:block\s*)?range[^0-9]{0,16}(\d{1,7})/i,/range\s*(?:of|is|limit|:)?\s*(?:is\s*)?(\d{1,7})/i,/(\d{1,7})\s*(?:blocks?|range)\b/i,/limit(?:ed)?\s*(?:to|of|is)?\s*(\d{1,7})/i]){
+    const m=String(msg||"").match(re),n=m?Number(m[1]):0;
+    if(n>=5&&n<step)return n;
+  }
+  return null;
+}
+async function mmLogsRange(ck,from,to,ask){
+  const logs=[];
+  let step=Math.max(5,_mmRange.get(ck)||MM_LOG_RANGE),a=from,hi=to,asked=0,shrunk=0;
+  while(a<=hi){
+    if(++asked>80)break;                                            // (a node that will only answer tiny ranges: what was read is kept, the rest is read next time)
+    const b=Math.min(hi,a+step-1);
+    try{
+      const part=await ask(a,b);
+      if(Array.isArray(part))logs.push(...part);
+      a=b+1;
+    }catch(err){
+      const msg=String((err&&err.message)||"");
+      if(!(err&&(err.rpcError||err.code==="rpc")))throw err;
+      if(MM_BEYOND_RE.test(msg)&&!/max(imum)? range/i.test(msg)){
+        if(hi-a<3||shrunk++>6)break;                                 // the node does not have these newest blocks yet: they are read next time
+        hi=Math.max(a,hi-3);continue;
+      }
+      if(MM_RANGE_RE.test(msg)&&!MM_RATE_RE.test(msg)&&step>5){
+        const n=mmRangeFrom(msg,step)||Math.max(5,Math.floor(step/2));
+        step=n;_mmRange.set(ck,n);continue;
+      }
+      throw err;
     }
   }
-  return [...sums].map(([txid,raw])=>({txid,raw}));
+  return {logs,done:a-1};
 }
 // Native-coin payments made straight to the address, read out of whole blocks. Stops at a block the node does not have yet (it is picked up next time).
 async function mmFindEvmNative(chainKey,address,from,to){
@@ -5449,15 +5507,9 @@ async function mmScanGroup(deals0){
     const head=Number(BigInt(await mmRpc(chainKey,"eth_blockNumber",[]))),first=mmFirstBlock(chainKey,head,since);
     const overlap=Math.min(2000,Math.ceil(120/(MM_CHAINS[chainKey].blockSec||2)));
     const from=Math.max(first,st&&st.b!=null?st.b-overlap:0);
-    for(let tries=0;;tries++){
-      try{found=await mmFindEvmToken(chainKey,mmAssetOf(e0),e0.address,from,head);break;}
-      catch(err){                                                                         // a node that refuses big ranges is asked for smaller ones, right away
-        const r=_mmRange.get(chainKey)||MM_LOG_RANGE;
-        if(err&&err.rpcError&&r>200&&tries<5){_mmRange.set(chainKey,Math.max(200,Math.floor(r/2)));continue;}
-        throw err;
-      }
-    }
-    mmScanPut(key,{b:head,at:now});
+    found=await mmFindEvmToken(chainKey,mmAssetOf(e0),e0.address,from,head);              // (v39: a node that refuses big ranges is asked for smaller ones inside mmLogsRange, and the place read up to is what was really read)
+    const read=found.done==null||found.done>=from?(found.done==null?head:found.done):(st&&st.b!=null?st.b:from-1);
+    mmScanPut(key,{b:read,at:now});
   }else if(fam==="evm"){
     const head=Number(BigInt(await mmRpc(chainKey,"eth_blockNumber",[]))),bal=BigInt(await mmRpc(chainKey,"eth_getBalance",[e0.address,mmHex(head)])).toString();
     const first=mmFirstBlock(chainKey,head,since),overlap=Math.min(40,Math.ceil(30/(MM_CHAINS[chainKey].blockSec||2)));
@@ -5561,14 +5613,17 @@ async function mmStrayReport(info){
   const rec={code,kind:info.kind,chain:chainKey,contract,coin,decimals:dec,raw,from,txid,at:Date.now(),deals:(info.deals||[]).map(d=>d.id),state:"open",...(info.holder?{holder:info.holder}:{})};      // (v35: holder = the deal wallet that has it)
   await MMDB.set("st:"+code,rec);
   const amt=`${mmFmtUnits(raw,dec)} ${coin}`,link=info.noLink?`\`${txid}\``:`[transaction](${chain.tx}${txid})`;
-  const one=info.notify||(info.deals&&info.deals.length===1?info.deals[0]:null);
+  const one=info.noTicket?null:(info.notify||(info.deals&&info.deals.length===1?info.deals[0]:null));      // (v39: noTicket = found by the audit of a wallet: the owners are told, the ticket is not)
+  const holderId=info.holder?mmDepDealOf(chainKey,info.holder):null;
   if(one){
     const ch=await mmChannelOf(one),exp=`${one.coin} on ${mmNetOf(one)}`;
     const text=info.kind==="token"?`A payment of **${amt}** arrived at the middleman address, but this deal is waiting for **${exp}**. That payment can't be used for this deal.`
       :info.kind==="network"?`A payment of **${amt}** arrived on **${chain.name}**, but this deal is on **${mmNetOf(one)}**. That payment can't be used for this deal.`
       :info.notify?`A payment of **${amt}** arrived. It is close to this deal's amount but not exactly it, and other deals are waiting on this address, so an owner will check which deal it belongs to.`
       :`A payment of **${amt}** arrived, but I can't tell for sure which deal it belongs to.`;
-    if(ch)await ch.send({embeds:[mmEmb(one,"warn","Payment Needs An Owner").setDescription(`${text}\nYour funds are safe: nothing was lost and the owners have been told. They can send it back to where it came from.${info.kind==="ambiguous"?"":` To go on with the exchange, send **${exp}** to the address on the card.`}`).setFooter(kFoot(one.id))]}).catch(()=>{});
+    const accA=info.kind==="ambiguous"?null:mmAcceptable(rec,one);                                  // v39: a coin the receiver may accept instead
+    if(ch)await ch.send({...(accA?{content:`<@${one.recipientId}>`,allowedMentions:{users:[one.recipientId]}}:{}),embeds:[mmEmb(one,"warn","Payment Needs An Owner").setDescription(`${text}\nYour funds are safe: nothing was lost and the owners have been told. They can send it back to where it came from.${info.kind==="ambiguous"?"":` To go on with the exchange, send **${exp}** to the address on the card.`}${accA?`\n\n<@${one.recipientId}>, if you agree to receive **${accA.coin}** instead of ${one.coin}, press **Accept ${accA.coin}** and the deal goes on with this payment.`:""}`).setFooter(kFoot(one.id))],
+      components:accA?[new ActionRowBuilder().addComponents(kBtn(`mm_acc__${code}`,`Accept ${accA.coin}`,ButtonStyle.Success))]:[]}).catch(()=>{});
   }
   const cands=(info.deals||[]).slice(0,25),rows=[],btns=[];
   const many=info.kind==="ambiguous"&&cands.length>2;                                          // v25: with more than two tickets to choose from, a picker lists every one of them
@@ -5581,12 +5636,50 @@ async function mmStrayReport(info){
     }
     rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`mm_s__attsel__${code}`).setPlaceholder("Attach this payment to a ticket...").addOptions(opts)));
   }
+  {const accO=info.kind==="ambiguous"||!one?null:mmAcceptable(rec,one);if(accO)btns.push(kBtn(`mm_s__acc__${code}__${one.id}`,`Accept ${accO.coin} For ${one.id}`.slice(0,80),ButtonStyle.Primary));}      // v39
   if(!info.noReturn)btns.push(kBtn(`mm_s__ret__${code}`,"Return To Sender",ButtonStyle.Success));
   btns.push(kBtn(`mm_s__ign__${code}`,"Ignore",ButtonStyle.Secondary),kBtn(`mm_s__igs__${code}`,"Ignore Sender",ButtonStyle.Secondary));
   const why=info.kind==="token"?"A different coin than the deal asked for":info.kind==="network"?"A payment on a different network than the deal":info.kind==="ambiguous"?"Several deals are waiting on this address and this payment is not exactly the amount of any one of them, so it was not guessed":"A payment nobody is waiting for";
-  mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Payment To Check").setDescription(`${why}.\n**${amt}** on ${chain.name}\nFrom: \`${from||"unknown"}\`\n${link}${(info.deals||[]).length?`\nWaiting deals:\n${(info.deals||[]).slice(0,6).map(d=>`**${d.id}**  ·  <@${d.depositorId}>  ·  asked ${d.needRaw?mmAmt(d,d.needRaw):"?"}${d.channelId?`  ·  <#${d.channelId}>`:""}`).join("\n")}${(info.deals||[]).length>6?`\n+ ${info.deals.length-6} more in the picker below`:""}`:""}\n\nIt is safe in the middleman wallet and is not used by any deal until you decide.${info.noReturn?"\nThe bot can't send this kind of token itself: move it with the wallet key (see /mmadmin backup).":""}`).setTimestamp()],
+  mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Payment To Check").setDescription(`${why}.\n**${amt}** on ${chain.name}\nFrom: \`${from||"unknown"}\`\n${link}${(info.deals||[]).length?`\nWaiting deals:\n${(info.deals||[]).slice(0,6).map(d=>`**${d.id}**  ·  <@${d.depositorId}>  ·  asked ${d.needRaw?mmAmt(d,d.needRaw):"?"}${d.channelId?`  ·  <#${d.channelId}>`:""}`).join("\n")}${(info.deals||[]).length>6?`\n+ ${info.deals.length-6} more in the picker below`:""}`:""}\n\nIt is safe in ${holderId?`the own wallet of **${holderId}**`:"the middleman wallet"} and is not used by any deal until you decide.${holderId?`\nMove it yourself: \`$move ${holderId} <address>\`, \`$move ${holderId} sender\` (back to who sent it) or \`$move ${holderId} root\` (to the main wallet). \`$keys ${holderId}\` shows its key.`:""}${info.noReturn?`\nI can't tell who sent this, so there is no Return To Sender: ${holderId?`use \`$move ${holderId} <address>\``:"move it by hand with the wallet key"}.`:""}`).setTimestamp()],
     components:[...rows,new ActionRowBuilder().addComponents(...btns.slice(0,5))]});
   return rec;
+}
+// v39: can the deal behind this payment take it instead of the coin it asked for? (its own wallet, still waiting, nothing seen yet, the same network, a coin the bot trades, a real transaction with a known sender)
+function mmAcceptable(rec,deal){
+  if(!rec||!deal||!deal.own||deal.state!=="await"||(deal.txs||[]).length||(deal.watch||[]).length||!deal.chain||deal.chain!==rec.chain||!rec.from)return null;
+  if(!/^[0-9A-Za-z]{40,100}$/.test(String(rec.txid||"")))return null;
+  const a=MM_ASSETS.find(x=>x.chain===rec.chain&&(x.contract||null)===(rec.contract||null));
+  if(!a||(a.coin===deal.coin&&(a.contract||null)===(deal.contract||null)))return null;
+  return a;
+}
+// The receiver (or an owner) agrees to the other coin: the deal is asked for that coin from now on (its amount worked out from the deal's dollar value), and the payment that already arrived is counted as its deposit.
+// Checked on the chain first; if the deal can't take it after all, everything is put back exactly as it was.
+async function mmAcceptCoin(rec,deal,uid){
+  const a=mmAcceptable(rec,deal);
+  if(!a)throw new MmError("state","That deal can't take this payment (it already has a deposit, it moved on, or the payment can't be used). Nothing changed and the money is safe.");
+  const price=STABLE.has(a.coin)?1:await Promise.race([getPrice(a.coin),new Promise(r=>setTimeout(()=>r(null),8000))]).catch(()=>null);
+  if(!(price>0))throw new MmError("price",`I can't get a live price for ${a.coin} right now. Nothing changed and the money is safe. Try again in a moment.`);
+  const v=await mmVerifyTx(deal.chain,a,deal.address,rec.txid);
+  if(!v.found||!v.toUs||v.ok===false||v.self)throw new MmError("state","I can't read that payment on the network right now, or it did not arrive at this deal's wallet. Nothing changed and the money is safe. Try again in a minute.");
+  const dp=mmDisplayDp(a,price),need=mmNeedRaw(deal.usd,price,a,dp,0),now=Date.now(),was=deal.coin,keys=["coin","contract","decimals","dp","price","needRaw","quotedAt","quoteExp","quotes"],snap={};
+  await mmUpdate(deal.id,x=>{
+    if(x.state!=="await"||(x.txs||[]).length||(x.watch||[]).length)throw new MmError("state","That deal moved on in the meantime. Nothing changed and the money is safe.");
+    for(const k of keys)snap[k]=x[k]===undefined?undefined:JSON.parse(JSON.stringify(x[k]));
+    Object.assign(x,{coin:a.coin,contract:a.contract||null,decimals:a.decimals,dp,price,needRaw:need.toString(),quotedAt:now,quoteExp:now+MM_QUOTE_MS});
+    x.quotes=[{needRaw:x.needRaw,at:now,exp:x.quoteExp,addr:x.address}];
+    mmNote(x,`coin changed from ${was} to ${a.coin}: the receiver accepted the payment that arrived`,uid);
+  });
+  let r;
+  try{r=await mmJudge(deal.id,rec.txid,v,null);}
+  catch(err){r={status:"rejected",why:err instanceof MmError?err.message:"error"};}
+  if(r.status==="rejected"){
+    await mmUpdate(deal.id,x=>{if(x.state==="await"&&!(x.txs||[]).length)for(const k of keys){if(snap[k]===undefined)delete x[k];else x[k]=snap[k];}mmNote(x,`the payment could not be accepted (${r.why||"rejected"}): the coin was put back to ${was}`,uid);}).catch(()=>{});
+    throw new MmError("state",`That payment can't count for this deal (${mmWhyText(deal,r.why,r)}). Everything was put back as it was, and the money is safe.`);
+  }
+  const x=await mmGet(deal.id),ch=await mmChannelOf(x);
+  if(ch)await ch.send({embeds:[mmEmb(x,"ok","Coin Changed").setDescription(`<@${uid}> accepted **${a.coin}** instead of ${was}. The payment of **${mmFmtUnits(v.amountRaw,a.decimals)} ${a.coin}** that arrived counts as the deposit.`).setFooter(kFoot(x.id))]}).catch(()=>{});
+  await mmAfterJudge(x,r,deal.depositorId);
+  return `Accepted. **${deal.id}** is now a ${a.coin} deal and counts **${mmFmtUnits(v.amountRaw,a.decimals)} ${a.coin}** as its deposit.`;
 }
 // Owner decisions on such a payment
 async function mmStrayAct(act,code,dealId,uid){
@@ -5606,6 +5699,13 @@ async function mmStrayAct(act,code,dealId,uid){
     await setState("returned",{deal:e.id});
     const r=await mmGoPayout(e.id,"refund",uid,{owner:true});
     return `Sending it back to \`${to}\` as **${e.id}**. ${mmPayoutText(r,"refund")}`;
+  }
+  if(act==="acc"){
+    const deal=await mmFresh(dealId);
+    if(!deal)throw new MmError("gone","That deal is gone. Nothing changed.");
+    const text=await mmAcceptCoin(rec,deal,uid);
+    await setState("attached",{deal:deal.id,accepted:true});
+    return text;
   }
   if(act==="att"){
     const deal=await mmFresh(dealId);
@@ -5687,25 +5787,26 @@ async function mmLogsInto(ck,fromB,toB,pad){
   }
   return out;
 }
+// opt.store = where the place read up to is kept (the saved settings by default) · opt.since = look back to this moment on a first look · opt.quiet = no ticket is told, no deal is named (the audit of a wallet whose deal is over)
 async function mmScanStrayEvm(ck,addr,waiting,evmWaiting,opt){
-  _mmMeta.stray=_mmMeta.stray||{};
-  const key=(opt&&opt.key)||ck,holder=(opt&&opt.holder)||null;
-  const st=_mmMeta.stray[key]||null,now=Date.now(),low=addr.toLowerCase();
-  const head=Number(BigInt(await mmRpc(ck,"eth_blockNumber",[]))),since=Math.min(...evmWaiting.map(d=>d.shownAt||d.createdAt||now));
+  opt=opt||{};
+  const store=opt.store||(_mmMeta.stray=_mmMeta.stray||{});
+  const key=opt.key||ck,holder=opt.holder||null;
+  const st=store[key]||null,now=Date.now(),low=addr.toLowerCase();
+  const head=Number(BigInt(await mmRpc(ck,"eth_blockNumber",[]))),since=opt.since!=null?opt.since:Math.min(...evmWaiting.map(d=>d.shownAt||d.createdAt||now));
   const from=Math.max(mmFirstBlock(ck,head,since),st&&st.b!=null?st.b-2:0);
   const expects=contract=>waiting.some(d=>d.chain===ck&&(d.contract||null)===(contract||null)&&mmSameAddr(ck,d.address,addr));
   const here=waiting.filter(d=>d.chain===ck);
-  const deals=here.length?here:evmWaiting;
-  const pad="0x"+"0".repeat(24)+low.slice(2),sums=new Map(),range=_mmRange.get(ck)||MM_LOG_RANGE;
-  for(let a=from;a<=head;a+=range){
-    const logs=await mmLogsInto(ck,a,Math.min(head,a+range-1),pad);
-    for(const l of Array.isArray(logs)?logs:[]){
-      const t=(l&&l.topics)||[];
-      if(!l||l.removed||!l.transactionHash||!l.address||t.length!==3||t[0]!==MM_TRANSFER_TOPIC)continue;
-      const k=`${String(l.transactionHash).toLowerCase()}|${String(l.address).toLowerCase()}`,cur=sums.get(k)||{raw:0n,from:("0x"+String(t[1]).slice(26)).toLowerCase()};
-      cur.raw+=BigInt(l.data&&l.data!=="0x"?l.data:"0x0");sums.set(k,cur);
-    }
+  const deals=opt.quiet?[]:(here.length?here:evmWaiting);
+  const pad="0x"+"0".repeat(24)+low.slice(2),sums=new Map();
+  const rd=await mmLogsRange(ck,from,head,(a,b)=>mmLogsInto(ck,a,b,pad));                 // (v39: a node's "Max range" or "beyond head" answer no longer ends the scan)
+  for(const l of rd.logs){
+    const t=(l&&l.topics)||[];
+    if(!l||l.removed||!l.transactionHash||!l.address||t.length!==3||t[0]!==MM_TRANSFER_TOPIC)continue;
+    const k=`${String(l.transactionHash).toLowerCase()}|${String(l.address).toLowerCase()}`,cur=sums.get(k)||{raw:0n,from:("0x"+String(t[1]).slice(26)).toLowerCase()};
+    cur.raw+=BigInt(l.data&&l.data!=="0x"?l.data:"0x0");sums.set(k,cur);
   }
+  const read=rd.done>=from?rd.done:(st&&st.b!=null?st.b:from-1);
   for(const [k,s] of sums){
     const [txid,contract]=k.split("|");
     if(expects(contract)||s.raw<=0n||mmIgnored(ck,s.from))continue;
@@ -5713,10 +5814,10 @@ async function mmScanStrayEvm(ck,addr,waiting,evmWaiting,opt){
     let dec=known?known.decimals:null,coin=known?known.coin:null;
     if(dec==null){try{const r=await mmRpc(ck,"eth_call",[{to:contract,data:"0x313ce567"},"latest"]);dec=/^0x[0-9a-f]+$/i.test(r)&&r!=="0x"?Number(BigInt(r)):18;}catch{dec=18;}}
     if(!coin)coin=`token ${mmShort(contract)}`;
-    await mmStrayReport({kind:here.length?"token":"network",chainKey:ck,asset:{coin,contract,decimals:dec},raw:s.raw,from:s.from,txid,deals,holder});
+    await mmStrayReport({kind:opt.kind||(here.length?"token":"network"),chainKey:ck,asset:{coin,contract,decimals:dec},raw:s.raw,from:s.from,txid,deals,holder,noTicket:!!opt.quiet});
   }
   // the chain's own coin: only when no waiting deal expects it, and only when the balance went up since the last look
-  let bal=null,newSt={b:head,at:now};
+  let bal=null,newSt={b:read,at:now};
   if(!expects(null)){
     bal=BigInt(await mmRpc(ck,"eth_getBalance",[addr,"latest"]));
     newSt.bal=bal.toString();
@@ -5726,18 +5827,18 @@ async function mmScanStrayEvm(ck,addr,waiting,evmWaiting,opt){
         let fromAddr=null;
         try{const tx=await mmRpc(ck,"eth_getTransactionByHash",[f.txid]);fromAddr=tx&&tx.from?String(tx.from).toLowerCase():null;}catch{}
         if(fromAddr&&mmIgnored(ck,fromAddr))continue;
-        await mmStrayReport({kind:here.length?"token":"network",chainKey:ck,asset:{coin:MM_CHAINS[ck].native,contract:null,decimals:MM_CHAINS[ck].decimals},raw:f.raw,from:fromAddr,txid:f.txid,deals,holder});
+        await mmStrayReport({kind:opt.kind||(here.length?"token":"network"),chainKey:ck,asset:{coin:MM_CHAINS[ck].native,contract:null,decimals:MM_CHAINS[ck].decimals},raw:f.raw,from:fromAddr,txid:f.txid,deals,holder,noTicket:!!opt.quiet});
       }
     }
   }
-  _mmMeta.stray[key]=newSt;
+  store[key]=newSt;
 }
 // Solana: any SPL token the wallet holds that no open deal is waiting for. A coin the bot trades (USDC, USDT) is read payment by payment, with the wallet it came from, so "Return To Sender" works
 // (v31: before, the payment had no sender and no way back, so a client who paid USDC into a SOL deal could only be helped by moving the money by hand with the wallet key).
 // What can't be told apart (a token the bot doesn't know, or a balance no payment explains) is still reported once, as before.
 const _mmStraySolSeen=new Map();
 async function mmScanStraySol(addr,solWaiting,open,opt){
-  const holder=(opt&&opt.holder)||null;
+  const holder=(opt&&opt.holder)||null,kind=(opt&&opt.kind)||"token",noTicket=!!(opt&&opt.quiet);
   const mine=new Set((open||[]).filter(d=>d.chain==="sol"&&d.contract&&!MM_TERMINAL.has(d.state)&&mmSameAddr("sol",d.address,addr)).map(d=>d.contract));      // tokens that open deals use are no strangers
   for(const pid of [MM_SPL_PROGRAM,"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"]){
     const r=await mmRpc("sol","getTokenAccountsByOwner",[addr,{programId:pid},{encoding:"jsonParsed"}]);
@@ -5758,17 +5859,40 @@ async function mmScanStraySol(addr,solWaiting,open,opt){
           if(!v||!v.found||v.ok===false||!v.toUs||v.self||!(v.amountRaw>0n)||v.amountRaw>left)continue;
           left-=v.amountRaw;
           if(mmIgnored("sol",v.from))continue;
-          await mmStrayReport({kind:"token",chainKey:"sol",asset,raw:v.amountRaw,from:v.from||null,txid:sg.signature,deals:solWaiting,noReturn:!v.from,holder});
+          await mmStrayReport({kind,chainKey:"sol",asset,raw:v.amountRaw,from:v.from||null,txid:sg.signature,deals:solWaiting,noReturn:!v.from,holder,noTicket});
         }
       }
       if(left>0n){
         const rest=left.toString();
-        await mmStrayReport({kind:"token",chainKey:"sol",asset,raw:rest,from:null,txid:`${info.mint}:${rest}`,deals:solWaiting,noLink:true,noReturn:true,holder});
+        await mmStrayReport({kind,chainKey:"sol",asset,raw:rest,from:null,txid:`${info.mint}:${rest}`,deals:solWaiting,noLink:true,noReturn:true,holder,noTicket});
       }
       _mmStraySolSeen.set(seenKey,Date.now());
       if(_mmStraySolSeen.size>200)_mmStraySolSeen.clear();
     }
   }
+  if(holder)await mmScanStraySolNative(addr,(opt&&opt.expect)||solWaiting,{holder,kind,noTicket,deals:solWaiting}).catch(err=>{if(!(err instanceof MmError))mmWarnOnce("stray:solnat",`[mm] stray scan sol native: ${err.message}`);});
+}
+// v39: SOL sent to a deal's own wallet by someone, when the deal is not waiting for SOL (a USDC deal gets SOL, or the deal is over): read payment by payment, with the sender, so it can go back or be accepted.
+// Only a balance worth reporting is looked into, once per balance.
+const _mmStraySolNat=new Map();
+async function mmScanStraySolNative(addr,expect,opt){
+  if(expect.some(d=>d.chain==="sol"&&!d.contract&&mmSameAddr("sol",d.address,addr)))return;
+  const b=await mmRpc("sol","getBalance",[addr,{commitment:"confirmed"}]),bal=BigInt(b&&b.value!=null?b.value:b);
+  if(bal<MM_AUDIT_MIN.SOL)return;
+  const sk=`${addr}|${bal}`;
+  if(_mmStraySolNat.get(sk))return;
+  const asset=MM_ASSETS.find(a=>a.chain==="sol"&&!a.contract),sigs=await mmRpc("sol","getSignaturesForAddress",[addr,{limit:20,commitment:"confirmed"}]);
+  let unsure=false;
+  for(const sg of Array.isArray(sigs)?sigs:[]){
+    if(!sg||!sg.signature||sg.err)continue;
+    const v=await mmVerifyTx("sol",asset,addr,sg.signature).catch(()=>null);
+    if(!v||!v.found){unsure=true;continue;}                                       // (a payment the network would not show right now: this balance is looked at again, not remembered as done)
+    if(v.ok===false||!v.toUs||v.self||!(v.amountRaw>=MM_AUDIT_MIN.SOL)||(v.from&&mmIgnored("sol",v.from)))continue;
+    await mmStrayReport({kind:opt.kind,chainKey:"sol",asset:{coin:"SOL",contract:null,decimals:9},raw:v.amountRaw,from:v.from||null,txid:sg.signature,deals:opt.deals||[],noReturn:!v.from,holder:opt.holder,noTicket:opt.noTicket});
+  }
+  if(unsure)return;
+  _mmStraySolNat.set(sk,Date.now());
+  if(_mmStraySolNat.size>300)_mmStraySolNat.clear();
 }
 
 // ── Background sweep: confirmations, payouts in flight, transactions being looked for, deals nobody paid into ──
@@ -5798,6 +5922,8 @@ async function mmSweep(){
     const again=(await MMDB.list("e:")).map(([,x])=>x);
     await mmSweepDeposits(again);                                                                       // deposits are found by the bot itself: nobody has to paste a transaction
     await mmScanStray(again);                                                                           // and money that belongs to no deal is noticed too
+    await mmAuditTick().catch(err=>console.error("[mm] audit:",err.message));                          // v39: every deal wallet, whatever its deal is doing
+    await mmKeysWipeDue().catch(()=>{});                                                                 // v39: key messages whose 15 minutes are up (also after a restart)
     await mmNodeCheck();
   }catch(err){console.error("[mm] sweep:",err.message);}
   finally{_mmSweeping=false;}
@@ -6082,17 +6208,17 @@ function mmOwnerPanel(e){
   if(hist)emb.addFields({name:"History (the last six; `$mm history "+e.id+"` shows all)",value:hist.slice(0,1024),inline:false});
   const G=ButtonStyle.Secondary,b=(act,label,style)=>kBtn(`mm_x__${act}__${e.id}`,label,style||G),rows=[];
   const add=(...btns)=>{if(btns.length)rows.push(new ActionRowBuilder().addComponents(...btns));};
+  // v39: only what an owner really does. Money moves with three buttons (to the receiver, back to the sender, to any address); the address buttons are gone: "Send To Address" asks for it.
   if(e.state==="net")add(b("cancel","Cancel Middleman"));
-  if(e.state==="await")add(b("hand","Confirm Deposit By Hand",ButtonStyle.Success),b("setpay","Set Payout Address"),b("cancel","Cancel Middleman"));
-  if(e.state==="review")add(b("approve","Approve Deposit",ButtonStyle.Success),b("reject","Reject Deposit",ButtonStyle.Danger),b("setpay","Set Payout Address"));
-  if(e.state==="confirming")add(b("release","Release To Recipient",ButtonStyle.Success),b("refund","Refund Depositor",ButtonStyle.Danger),b("setpay","Set Payout Address"),b("setref","Set Refund Address"));
-  if(e.state==="short")add(b("accept","Accept Shortfall",ButtonStyle.Success),b("refund","Refund Depositor",ButtonStyle.Danger),b("hand","Add Deposit By Hand"),b("setref","Set Refund Address"));
-  if(e.state==="funded"){
-    add(b("release","Release To Recipient",ButtonStyle.Success),b("refund","Refund Depositor",ButtonStyle.Danger),b("sent","Mark Sent By Hand"));
-    add(b("setpay","Set Payout Address"),b("setref","Set Refund Address"),...(e.payFail?[b("kick","Retry Payout",ButtonStyle.Success)]:[]),...(e.dispute?[b("undispute","Clear Dispute")]:[]));
-  }
+  if(e.state==="await")add(b("hand","Confirm Deposit By Hand",ButtonStyle.Success),b("cancel","Cancel Middleman"));
+  if(e.state==="review")add(b("approve","Approve Deposit",ButtonStyle.Success),b("reject","Reject Deposit",ButtonStyle.Danger));
+  if(e.state==="short")add(b("accept","Accept Shortfall",ButtonStyle.Success),b("hand","Add Deposit By Hand"));
+  if(e.state==="short")add(b("tosender","Send To Sender",ButtonStyle.Danger),b("sendto","Send To Address"));
+  if(e.state==="confirming"||e.state==="funded")add(b("release","Release To Receiver",ButtonStyle.Success),b("tosender","Send To Sender",ButtonStyle.Danger),b("sendto","Send To Address"));
+  if(e.state==="funded"&&(e.payFail||e.dispute))add(...(e.payFail?[b("kick","Retry Payout",ButtonStyle.Success)]:[]),...(e.dispute?[b("undispute","Clear Dispute")]:[]));
   if(e.state==="sending"||e.state==="stuck")add(b("retry","Retry Send",ButtonStyle.Success),b("sent","Mark Sent By Hand"));
   if(e.state==="payout")add(b("sent","Mark Sent",ButtonStyle.Success));
+  if(e.own)add(b("rescan","Rescan Wallet"),b("keys","Wallet Keys"));
   return {embeds:[emb],components:rows};
 }
 
@@ -6440,10 +6566,10 @@ async function mmOwnerSendCheck(id,addressRaw){
   if((cur.txids||[]).length)throw new MmError("state","A payment for that deal is already on its way (or needs checking). Use Retry Payout instead. Nothing was changed and the funds are safe.");
   return {e,to};
 }
-async function mmOwnerSend(id,addressRaw,uid){
+async function mmOwnerSend(id,addressRaw,uid,forceKind){
   const {e,to}=await mmOwnerSendCheck(id,addressRaw);
   if(e.state==="sending"||e.state==="stuck"||e.state==="payout")await mmUpdate(id,x=>{if((x.out&&(x.out.txids||[]).length)||!["sending","stuck","payout"].includes(x.state))throw new MmError("state","That payout moved on in the meantime. Nothing changed.");x.lastOut={...x.out};delete x.out;x.state="funded";mmNote(x,"payout reset by an owner",uid);});
-  const kind=e.ref&&!e.rel?"refund":e.rel?"release":(e.sender&&mmSameAddr(e.chain,e.sender,to)?"refund":"release");
+  const kind=forceKind||(e.ref&&!e.rel?"refund":e.rel?"release":(e.sender&&mmSameAddr(e.chain,e.sender,to)?"refund":"release"));      // (v39: "Send To Sender" is always a refund, even when a release had been decided before)
   const r=await mmGoPayout(id,kind,uid,{owner:true,force:true,to});
   return `Sending **${mmAmt(e,e.gotRaw)}** to \`${to}\` (${kind}). ${mmPayoutText(r,kind)}`;
 }
@@ -6468,6 +6594,11 @@ function mmOwnerPlan(e,act,arg){
   if(act==="rts"){
     if(!e.sender)bad("I can't tell which wallet sent this deposit, so use **Other Address**. Nothing changed and the funds are safe.");
     return mmP25("Refund To The Sender?","Refund Funds",[`This will **refund ${amt}** to ${dep}, at the wallet it came from:`,mmBox(e.sender),care],{final:true,danger:true});
+  }
+  if(act==="tosender"){                                                                          // v39: the owner's one-press "back to the sender": straight to the wallet the deposit came from
+    if(!e.sender)bad("I can't tell which wallet sent this deposit, so use **Send To Address**. Nothing changed and the funds are safe.");
+    if(!MM_HOLDING.has(e.state)||!e.gotRaw)bad("This deal holds nothing right now, so there is nothing to send. Nothing changed.");
+    return mmP25("Send It Back To The Sender?","Send To Sender",[`This will **send ${amt} back** to ${dep}, at the wallet it came from:`,mmBox(e.sender),"It counts as a refund and the deal ends. "+care],{final:true,danger:true});
   }
   if(act==="aok"){
     const rel=arg.which==="payout",who=rel?rec:dep,to=rel?e.payout:e.refundTo;
@@ -6628,6 +6759,397 @@ async function mmWatchApply(fam,chainKey,addr){
   _mmMeta.watch[fam]=addr;if(_mmMeta.envOff)delete _mmMeta.envOff[fam];await mmSaveMeta();
   return `New ${fam.toUpperCase()} deals are paid to:\n\`\`\`${addr}\`\`\`\n${mmSigner(chainKey,addr)?"The bot holds the key for it, so it releases by itself.":"The bot only **watches** this address: it confirms deposits, and **you send each release or refund by hand** when it pings you."}\nDeals that are already open keep the address they started with.`;
 }
+// ══ v39: every middleman wallet in one place ═════════════════════════════════════════════════════════════════════════════════════
+// Until v38 a deal's own wallet was looked at only while its deal waited for a deposit, so money that came later (a second payment, another coin, a late one) could sit there unseen, and the key of such a
+// wallet was shown nowhere (they are all worked out from the main wallet's key). Now:
+//   · the audit reads EVERY deal wallet now and then, whatever state its deal is in, and tells the owners about money no deal holds ($rescan reads again right now),
+//   · $wallets lists the wallets, what each holds and what it needs; $keys shows any key (the two permanent owners, in DMs only); $move sends what no deal holds (to the sender, the main wallet or an address).
+const MM_SPL_2022="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const MM_AUDIT_MIN={SOL:3000000n,ETH:200000000000000n,BNB:1000000000000000n,POL:1000000000000000000n,AVAX:20000000000000000n};      // a free amount of a chain's own coin under this is dust: 0.003 SOL, 0.0002 ETH ...
+const mmOwnersOnly=(uid,what)=>{if(!PERMANENT_OWNER_IDS.includes(uid))throw new MmError("no",`Only the two permanent owners can ${what}. Nothing changed and the funds are safe.`);};
+async function mmPool(items,n,fn){                                                    // fn for every item, n at a time; a failure comes back as {err} in its place
+  const out=new Array(items.length);let i=0;
+  await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{for(;;){const k=i++;if(k>=items.length)return;try{out[k]=await fn(items[k],k);}catch(err){out[k]={err};}}}));
+  return out;
+}
+// every wallet the bot holds a key for: the main ones and every deal wallet ever made → {fam, address, root, src | rootAddr, dealId, at}
+function mmAllWallets(){
+  const w=mmWallets(),out=[];
+  for(const fam of ["evm","sol"])for(const s of w[fam])out.push({fam,address:s.address,root:true,src:s.src,dealId:null,at:0});
+  for(const rec of _mmDep.values())if(rec&&rec.f&&rec.a)out.push({fam:rec.f,address:rec.a,root:false,rootAddr:rec.r,dealId:rec.d||null,i:rec.i,at:rec.at||0});
+  return out;
+}
+async function mmWalletsOfDeal(dealId){                                               // the wallet(s) one deal has of its own (a deal from before v35 has none)
+  const id=String(dealId||"").toUpperCase(),out=[];
+  for(const fam of ["evm","sol"]){
+    const rec=await MMDB.get(`dep:d:${id}:${fam}`);
+    if(!rec||!rec.a)continue;
+    let full=_mmDep.get(mmDepKey(fam,rec.a));
+    if(!full){full=await MMDB.get(`dep:a:${mmDepKey(fam,rec.a)}`);if(full)mmDepRegister(full);}
+    out.push({fam,address:rec.a,root:false,rootAddr:rec.r,dealId:id,i:rec.i,at:(full&&full.at)||0});
+  }
+  return out;
+}
+// What one wallet holds on every network of its family: the chain's own coin, every token the bot trades (Ethereum family) or every token account it has (Solana).
+// → {rows:[{chain,contract,coin,decimals,raw,known,prog?}] (only raw > 0), bad:[networks that did not answer]}
+async function mmHoldingsOf(fam,address){
+  const rows=[],bad=[];
+  if(fam==="sol"){
+    try{const b=await mmRpc("sol","getBalance",[address,{commitment:"confirmed"}]),raw=BigInt(b&&b.value!=null?b.value:b);if(raw>0n)rows.push({chain:"sol",contract:null,coin:"SOL",decimals:9,raw,known:true});}catch{bad.push("sol");}
+    try{
+      const tot=new Map();
+      for(const pid of [MM_SPL_PROGRAM,MM_SPL_2022]){
+        const r=await mmRpc("sol","getTokenAccountsByOwner",[address,{programId:pid},{encoding:"jsonParsed"}]);
+        for(const a of (r&&r.value)||[]){
+          const info=a.account&&a.account.data&&a.account.data.parsed&&a.account.data.parsed.info,ta=info&&info.tokenAmount;
+          if(!ta||!ta.amount||ta.amount==="0"||!info.mint)continue;
+          const t=tot.get(info.mint)||{raw:0n,decimals:Number(ta.decimals)||0,prog:pid};t.raw+=BigInt(ta.amount);tot.set(info.mint,t);
+        }
+      }
+      for(const [mint,t] of tot){const k=MM_ASSETS.find(x=>x.chain==="sol"&&x.contract===mint);rows.push({chain:"sol",contract:mint,coin:k?k.coin:`token ${mmShort(mint)}`,decimals:k?k.decimals:t.decimals,raw:t.raw,known:!!k,prog:t.prog});}
+    }catch{bad.push("sol");}
+    return {rows,bad};
+  }
+  const pad=String(address).slice(2).toLowerCase();
+  for(const ck of Object.keys(MM_CHAINS).filter(k=>MM_CHAINS[k].family==="evm")){
+    const toks=MM_ASSETS.filter(a=>a.chain===ck&&a.contract);
+    try{
+      const res=await mmRpcBatch(ck,[{method:"eth_getBalance",params:[address,"latest"]},...toks.map(a=>({method:"eth_call",params:[{to:a.contract,data:"0x70a08231"+"0".repeat(24)+pad},"latest"]}))]);
+      const nat=BigInt(res[0]||"0x0");
+      if(nat>0n)rows.push({chain:ck,contract:null,coin:MM_CHAINS[ck].native,decimals:MM_CHAINS[ck].decimals,raw:nat,known:true});
+      toks.forEach((a,i)=>{const v=BigInt(res[i+1]&&res[i+1]!=="0x"?res[i+1]:"0x0");if(v>0n)rows.push({chain:ck,contract:a.contract,coin:a.coin,decimals:a.decimals,raw:v,known:true});});
+    }catch{bad.push(ck);}
+  }
+  return {rows,bad};
+}
+// the same as mmReservedAll, over deals that are already read (one database read for a whole list of wallets)
+function mmReservedFrom(deals,ck,address,contract){
+  let total=0n;const ds=[];
+  for(const x of deals){
+    if(x.chain!==ck||!x.gotRaw||!MM_HOLDING.has(x.state)||!mmSameAddr(ck,x.address,address)||(x.contract||null)!==(contract||null))continue;
+    total+=BigInt(x.gotRaw);ds.push({id:x.id,raw:x.gotRaw,state:x.state,kind:x.kind||"deal"});
+  }
+  return {total,deals:ds};
+}
+// A wallet's holdings against what deals hold on it: every row gets reserved (what deals say they hold there) and free (the rest). Remembered for a few minutes.
+const _mmAuditCache=new Map();
+async function mmAuditWallet(w,opts){
+  opts=opts||{};
+  const key=mmDepKey(w.fam,w.address),c=_mmAuditCache.get(key);
+  if(!opts.force&&c&&Date.now()-c.at<(opts.maxAge==null?5*60*1000:opts.maxAge))return c;
+  const h=await mmHoldingsOf(w.fam,w.address),deals=opts.deals||(await MMDB.list("e:")).map(([,x])=>x);
+  for(const r of h.rows){const res=mmReservedFrom(deals,r.chain,w.address,r.contract);r.reserved=res.total>r.raw?r.raw:res.total;r.free=r.raw-r.reserved;r.deals=res.deals;}
+  const out={key,at:Date.now(),rows:h.rows,bad:h.bad};
+  _mmAuditCache.set(key,out);
+  return out;
+}
+// Is this free amount worth an owner's attention? (a coin the bot knows, and more than dust: half a stablecoin, 0.003 SOL, 0.0002 ETH ... poisoning transfers send specks)
+function mmAuditWorth(r){
+  if(!r||!r.known||!(r.free>0n))return false;
+  if(r.contract)return r.free>=mmPow10(r.decimals)/2n;
+  const m=MM_AUDIT_MIN[r.coin];return m!=null&&r.free>=m;
+}
+// Who sent it: the stray scans write a record with the sender for every payment they find (they don't touch the tickets)
+const _mmAuditCur={};
+async function mmAuditScans(w,rows,open){
+  if(w.fam==="sol"){
+    const deal=w.dealId?await mmFresh(w.dealId).catch(()=>null):null;
+    await mmScanStraySol(w.address,[],open,{holder:w.address,kind:"none",quiet:true,expect:deal&&deal.chain==="sol"?[deal]:[]});
+    return;
+  }
+  const deal=w.dealId?await mmFresh(w.dealId).catch(()=>null):null,low=w.address.toLowerCase();
+  for(const ck of [...new Set(rows.map(r=>r.chain))])
+    await mmScanStrayEvm(ck,w.address,deal&&deal.chain===ck?[deal]:[],[],{key:`a|${ck}|${low}`,store:_mmAuditCur,holder:w.address,since:w.at||Date.now()-6*3600*1000,quiet:true,kind:"none"});
+}
+const mmStateWord=d=>!d?"no ticket":MM_TERMINAL.has(d.state)?`finished (${d.state})`:(MM_TITLE[d.state]||d.state);
+const mmChainFam=ck=>MM_CHAINS[ck].family;
+// The commands that move one deal wallet's money, as text
+const mmMoveHint=id=>`\`$move ${id} sender\` (back to who sent it)  ·  \`$move ${id} root\` (to the main wallet)  ·  \`$move ${id} <address>\` (anywhere)  ·  \`$keys ${id}\` (its key)`;
+// One wallet: read it, find out who sent what, and tell the owners once when money that no deal holds is sitting there (again only when that changes)
+async function mmAuditOne(w,opts){
+  opts=opts||{};
+  const a=await mmAuditWallet(w,{force:true}),worth=a.rows.filter(mmAuditWorth),aw=_mmMeta.aw=_mmMeta.aw||{};
+  if(!worth.length){if(aw[w.address]){delete aw[w.address];mmSaveMeta().catch(()=>{});}return {a,worth,left:[],alerted:false};}
+  const open=(await MMDB.list("e:")).map(([,x])=>x);
+  try{await mmAuditScans(w,worth,open);}catch(err){if(!(err instanceof MmError))mmWarnOnce("audit:"+w.address,`[mm] audit scan ${w.dealId||w.address}: ${err.message}`);}
+  const sts=(await MMDB.list("st:")).map(([,s])=>s).filter(s=>s&&(s.state==="open"||s.state==="ignored")&&s.holder&&MM_CHAINS[s.chain]&&mmSameAddr(s.chain,s.holder,w.address));
+  const left=worth.filter(r=>!sts.some(s=>s.chain===r.chain&&(s.contract||null)===(r.contract||null)));      // (what a payment report already tells the owners about is not told twice)
+  const sig=left.map(r=>`${r.chain}:${r.contract||"n"}:${r.free}`).join("|");
+  if(!left.length){if(aw[w.address]){delete aw[w.address];mmSaveMeta().catch(()=>{});}return {a,worth,left,alerted:false};}
+  if(aw[w.address]&&aw[w.address].sig===sig&&!opts.force)return {a,worth,left,alerted:false};
+  aw[w.address]={sig,at:Date.now()};mmSaveMeta().catch(()=>{});
+  const deal=w.dealId?await mmFresh(w.dealId).catch(()=>null):null;
+  mmAlertOwners({embeds:[mmKE("warn").setTitle("Money On A Deal Wallet").setDescription(`${w.dealId?`**${w.dealId}**'s own wallet`:"A deal wallet"} (${w.fam==="sol"?"Solana":"Ethereum family"}; ${mmStateWord(deal)}) holds money that no deal holds:\n${mmBox(w.address)}\n${left.map(r=>`**${mmFmtUnits(r.free,r.decimals)} ${r.coin}** on ${MM_CHAINS[r.chain].name}`).join("\n")}\n\nI can't tell who it belongs to, so it stays where it is until you decide.\n${w.dealId?mmMoveHint(w.dealId):`Its key: \`$keys all\``}\n\`$wallets\` shows every wallet.`).setTimestamp()],components:deal?mmLinkRow(deal):[]});
+  return {a,worth,left,alerted:true};
+}
+// Every deal wallet gets looked at now and then, whatever its deal is doing: a new one every few minutes, an old one a few times a day. A few per pass, so the networks are not flooded.
+const MM_AUDIT_EVERY_MS=45*1000,MM_AUDIT_BATCH=4;
+let _mmAuditAt=0;const _mmAuditLast=new Map();
+async function mmAuditTick(){
+  const now=Date.now();
+  if(now-_mmAuditAt<MM_AUDIT_EVERY_MS)return;
+  _mmAuditAt=now;
+  const due=[];
+  for(const w of mmAllWallets()){
+    if(w.root)continue;
+    const age=now-(w.at||now),gap=age<2*86400000?3*60000:age<14*86400000?30*60000:6*3600000,last=_mmAuditLast.get(mmDepKey(w.fam,w.address))||0;
+    if(now-last>=gap)due.push({w,last});
+  }
+  due.sort((a,b)=>a.last-b.last);
+  for(const {w} of due.slice(0,MM_AUDIT_BATCH)){
+    _mmAuditLast.set(mmDepKey(w.fam,w.address),now);
+    try{await mmAuditOne(w);}catch(err){if(!(err instanceof MmError))mmWarnOnce("audit:"+w.address,`[mm] audit ${w.dealId||w.address}: ${err.message}`);}
+  }
+}
+// What a token payout needs and does not have: the wallet that pays the network fee (the main wallet; a deal wallet pays for itself when it holds enough SOL). Lines of text.
+async function mmGasNeeds(items){
+  const L=[],w=mmWallets(),seen=new Set();
+  for(const it of items){
+    if(!it.r.contract)continue;
+    const ck=it.r.chain,f=mmChainFam(ck),root=w[f][0];
+    if(!root||seen.has(ck))continue;
+    if((await mmGasReady(ck,root.address).catch(()=>null))!==false)continue;
+    if(f==="sol"){const own=it.w.fam==="sol"?(await mmAuditWallet(it.w,{maxAge:60000}).catch(()=>null)):null,sol=own&&own.rows.find(r=>!r.contract);if(sol&&sol.raw>=MM_SOL_TOKEN_GAS)continue;}
+    seen.add(ck);
+    const gp=MM_GAS_PLAN.find(p=>p.chain===ck),c=MM_CHAINS[ck];
+    L.push(f==="sol"?`**Solana fees:** the main wallet has too little SOL. Send at least 0.003 SOL (about ${gp?gp.send:0.01} is plenty) to \`${root.address}\`.`
+      :`**${c.name} fees:** the main wallet has too little ${c.native}. Send ${gp?`about ${gp.send} ${c.native}`:`a few dollars of ${c.native}`} to \`${root.address}\`.`);
+  }
+  return L;
+}
+// ── $wallets: every wallet, what it holds, what it needs ──
+function mmWalletRowLine(r){
+  const nm=`${mmFmtUnits(r.raw,r.decimals)} ${r.coin}`,bits=[];
+  if(r.reserved>0n)bits.push(...r.deals.map(d=>d.kind==="sweep"||d.kind==="recover"?`${mmFmtUnits(d.raw,r.decimals)} queued to move (${d.id})`:`${mmFmtUnits(d.raw,r.decimals)} held for ${d.id}`));
+  if(r.free>0n)bits.push(mmAuditWorth(r)?`**${mmFmtUnits(r.free,r.decimals)} free**`:`${mmFmtUnits(r.free,r.decimals)} free${r.known?" (dust)":" (not a coin the bot trades)"}`);
+  return `${nm} on ${MM_CHAINS[r.chain].name}${bits.length?`  ·  ${bits.join("  ·  ")}`:""}`;
+}
+async function mmWalletsPages(opts){
+  opts=opts||{};
+  const all=mmAllWallets(),roots=all.filter(x=>x.root),kids=all.filter(x=>!x.root).sort((a,b)=>(b.at||0)-(a.at||0));
+  const open=(await MMDB.list("e:")).map(([,x])=>x),byId=new Map(open.map(x=>[x.id,x])),L=[];
+  const ropts={force:!!opts.fresh,maxAge:opts.fresh?0:3*60*1000,deals:open};
+  const rootRes=await mmPool(roots,4,w=>mmAuditWallet(w,ropts));
+  L.push("**Main wallets**  (the bot pays network fees from these, and deal wallets are made from them)");
+  roots.forEach((w,i)=>{
+    const a=rootRes[i];
+    L.push(`**${w.fam==="sol"?"Solana":"Ethereum family"}**  \`${w.address}\`  ·  ${w.src==="railway"?"Railway variable":"made by the bot"}`);
+    if(!a||a.err){L.push("   could not be read right now");return;}
+    const rows=a.rows.filter(r=>r.known||r.reserved>0n);
+    if(!rows.length)L.push("   empty");
+    for(const r of rows)L.push("   "+mmWalletRowLine(r));
+    if(a.bad.length)L.push(`   (${a.bad.map(c=>MM_CHAINS[c].name).join(", ")} did not answer: try again)`);
+  });
+  const todo=opts.all?kids:kids.slice(0,opts.limit||80);
+  const res=await mmPool(todo,6,w=>mmAuditWallet(w,ropts));
+  let empty=0,unread=0,dust=0;const holders=[],items=[];
+  todo.forEach((w,i)=>{
+    const a=res[i];
+    if(!a||a.err){unread++;return;}
+    const shown=a.rows.filter(r=>r.reserved>0n||mmAuditWorth(r));
+    if(!a.rows.length)empty++;
+    else if(!shown.length&&!opts.all)dust++;
+    else holders.push({w,a,shown:opts.all?a.rows:shown});
+    for(const r of a.rows)if(mmAuditWorth(r))items.push({w,r});
+  });
+  L.push("");
+  L.push(`**Deal wallets**  ·  ${kids.length} made, ${todo.length} checked: ${holders.length} hold money, ${empty} are empty${dust?`, ${dust} hold only dust`:""}${unread?`, ${unread} could not be read (try again)`:""}${todo.length<kids.length?`, the ${kids.length-todo.length} oldest were skipped (\`$wallets all\`)`:""}`);
+  const cap=opts.all?150:40;
+  for(const h of holders.slice(0,cap)){
+    const d=h.w.dealId?byId.get(h.w.dealId)||null:null,famName=h.w.fam==="sol"?"Solana":"Ethereum family";
+    L.push("",`**${h.w.dealId||"wallet"}**  ·  ${famName}  ·  ${d?mmStateWord(d):h.w.dealId?"finished":"?"}`,`\`${h.w.address}\``);
+    for(const r of h.shown)L.push("   "+mmWalletRowLine(r));
+    if(h.shown.some(r=>r.free>0n)&&h.w.dealId)L.push("   "+mmMoveHint(h.w.dealId));
+  }
+  if(holders.length>cap)L.push("",opts.all?`+ ${holders.length-cap} more that hold money. \`$rescan MM-id\` shows one deal's wallet and \`$keys all\` has every key as a file.`:`+ ${holders.length-cap} more: \`$wallets all\` lists more of them.`);
+  const needs=await mmGasNeeds(items.filter(x=>x.r.contract).map(x=>({w:x.w,r:x.r})));
+  if(needs.length)L.push("","**What it needs**",...needs,"The moves and returns that wait for it go through by themselves within two minutes of the top-up.");
+  L.push("",kNote("`$move MM-id sender|root|<address>` moves what no deal holds  ·  `$keys MM-id` or `$keys all` shows keys  ·  `$rescan MM-id` looks again right now  ·  `$wallets all` lists everything"));
+  const pages=[];let cur="";
+  for(const line of L){if(cur.length+line.length+1>3800){pages.push(cur);cur="";}cur+=line+"\n";}
+  if(cur.trim())pages.push(cur);
+  return pages;
+}
+// ── $rescan: read the wallets again right now (the places the scans stopped are forgotten, so the history is read from the start), then say what is there and what it needs ──
+async function mmRescan(dealId,uid){
+  const open=(await MMDB.list("e:")).map(([,x])=>x);
+  const ws=dealId?await mmWalletsOfDeal(dealId):mmAllWallets().filter(x=>!x.root).sort((a,b)=>(b.at||0)-(a.at||0)).slice(0,40);
+  if(dealId&&!ws.length)throw new MmError("gone",`${String(dealId).toUpperCase()} has no wallet of its own (it used the shared middleman address, or there is no such deal). \`$wallets\` shows the main wallets. Nothing changed.`);
+  const before=new Set((await MMDB.list("st:")).map(([k])=>k)),notes=[];
+  _mmStraySolSeen.clear();_mmStraySolNat.clear();
+  for(const w of ws){
+    const low=String(w.address).toLowerCase();
+    for(const ck of Object.keys(MM_CHAINS))if(MM_CHAINS[ck].family==="evm"){delete _mmAuditCur[`a|${ck}|${low}`];if(_mmMeta.stray)delete _mmMeta.stray[`${ck}:${low}`];}
+  }
+  const waiting=open.filter(d=>d.own&&MM_WAITING.has(d.state)&&ws.some(w=>mmSameAddr(d.chain,w.address,d.address)));
+  for(const d of waiting){                                                        // a deal that waits for its deposit is looked at for that deposit too
+    mmScanPoke(d);
+    try{await mmScanGroup([d]);}catch(err){notes.push(`${d.id}: the network did not answer for the deposit look (${err instanceof MmError?err.code:String(err.message).slice(0,60)}). It is tried again by itself.`);}
+  }
+  if(waiting.length){_mmStrayAt.t=0;_mmStrayAt.own=0;await mmScanStray((await MMDB.list("e:")).map(([,x])=>x)).catch(()=>{});}
+  const res=await mmPool(ws,dealId?2:4,w=>mmAuditOne(w,{force:true}));
+  const after=(await MMDB.list("st:")).filter(([k,s])=>!before.has(k)&&s).map(([,s])=>s);
+  for(const id of (dealId?[String(dealId).toUpperCase()]:[])){                    // a payout that was waiting (for gas, say) is tried again now
+    const e=await mmFresh(id).catch(()=>null);
+    if(e&&e.state==="funded"&&e.payFail){await mmUpdate(id,x=>{delete x.retryAt;}).catch(()=>{});await mmSweepOne(await mmFresh(id)).catch(()=>{});}
+  }
+  const L=[`Looked again at ${ws.length} wallet${ws.length===1?"":"s"}${dealId?` of ${String(dealId).toUpperCase()}`:""}.`];
+  const items=[];
+  ws.forEach((w,i)=>{
+    const r=res[i],a=r&&r.a;
+    if(!a){L.push(`${w.dealId||w.address}: the network did not answer, try again in a minute.`);return;}
+    if(!dealId&&!a.rows.some(x=>x.reserved>0n||mmAuditWorth(x)))return;
+    L.push("",`**${w.dealId||"wallet"}**  ·  ${w.fam==="sol"?"Solana":"Ethereum family"}`,`\`${w.address}\``);
+    if(!a.rows.length)L.push("   empty");
+    for(const x of a.rows)L.push("   "+mmWalletRowLine(x));
+    if(a.bad.length)L.push(`   (${a.bad.map(c=>MM_CHAINS[c].name).join(", ")} did not answer: try again)`);
+    for(const x of a.rows)if(mmAuditWorth(x))items.push({w,r:x});
+    if(a.rows.some(x=>x.free>0n)&&w.dealId)L.push("   "+mmMoveHint(w.dealId));
+  });
+  if(after.length)L.push("",`**New payments found (${after.length})**`,...after.slice(0,10).map(s=>`${mmFmtUnits(s.raw,s.decimals)} ${s.coin} on ${MM_CHAINS[s.chain].name}${s.from?` from \`${s.from}\``:" (sender unknown)"}`),"The owners' DMs have the buttons for each (Return To Sender, Ignore ...).");
+  const needs=await mmGasNeeds(items);
+  if(needs.length)L.push("","**What it needs**",...needs);
+  L.push(...notes);
+  return L.join("\n");
+}
+// ── $keys: the private key of any wallet (DMs only; the two permanent owners) ──
+const mmKeyOf=(fam,s)=>fam==="evm"?String(s.wallet.privateKey):mmB58Enc(Buffer.concat([mmDepSecret("sol",s),Buffer.from(s.publicKey)]));
+const MM_KEY_HOW={evm:"MetaMask: account menu, Add account or hardware wallet, Import account, paste the key. One key works on Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and Avalanche.",sol:"Phantom: menu, Add / Connect Wallet, Import Private Key, paste the key (Solflare: Add Wallet, Import, Private Key)."};
+async function mmKeyRows(sel){
+  const out=[],w=mmWallets();
+  const roots=()=>{for(const fam of ["evm","sol"])for(const s of w[fam])out.push({fam,title:`Main ${fam==="sol"?"Solana":"Ethereum-family"} wallet${w[fam].length>1?` (${s.src==="railway"?"Railway variable":"made by the bot"})`:""}`,address:s.address,key:mmKeyOf(fam,s)});};
+  if(sel==="root"){roots();return out;}
+  if(sel==="all"){
+    roots();
+    for(const rec of [..._mmDep.values()].filter(r=>r&&r.f&&r.a).sort((a,b)=>(a.at||0)-(b.at||0))){const s=mmDepSigner(rec.f,rec.a);out.push({fam:rec.f,title:`${rec.d||"deal"} ${rec.f==="sol"?"Solana":"Ethereum-family"} wallet`,address:rec.a,key:s?mmKeyOf(rec.f,s):null});}
+    return out;
+  }
+  const ws=await mmWalletsOfDeal(sel);
+  if(!ws.length)throw new MmError("gone",`${sel} has no wallet of its own (it used the shared middleman address: \`$keys\` shows the main wallets' keys), or there is no such deal. Nothing changed.`);
+  for(const x of ws){const s=mmDepSigner(x.fam,x.address);out.push({fam:x.fam,title:`${x.dealId} ${x.fam==="sol"?"Solana":"Ethereum-family"} wallet`,address:x.address,key:s?mmKeyOf(x.fam,s):null});}
+  return out;
+}
+function mmKeysPayload(rows,asFile){
+  const warn="**Anyone who has a key can take everything in that wallet.** Don't paste it anywhere public. This message deletes itself in 15 minutes.",gone="the key can't be worked out here: the main wallet this one was made from is not loaded";
+  if(asFile){
+    const txt=["KONVERT MIDDLEMAN WALLET KEYS","Private: anyone who has a key can move the money in that wallet.","",`Ethereum-family: ${MM_KEY_HOW.evm}`,`Solana: ${MM_KEY_HOW.sol}`,"",...rows.flatMap(r=>[r.title,`  address: ${r.address}`,`  key:     ${r.key||"("+gone+")"}`,""])].join("\n");
+    return {content:`${rows.length} wallet${rows.length===1?"":"s"}. ${warn}`,files:[new AttachmentBuilder(Buffer.from(txt,"utf8"),{name:"SPOILER_konvert-wallet-keys.txt"})]};
+  }
+  return {embeds:[mmKE("warn").setTitle(rows.length===1?`Wallet Key  ·  ${rows[0].title}`.slice(0,250):"Wallet Keys").setDescription([warn,...rows.map(r=>`**${r.title}**\n\`${r.address}\`\n${r.key?`||\`${r.key}\`||`:`The ${gone}.`}\n${MM_KEY_HOW[r.fam]}`)].join("\n\n").slice(0,4000))]};
+}
+// Keys are NEVER shown in a channel: no DM, no keys. The DM deletes itself after 15 minutes. The deletion is also written down (kd:<message id>, no key in it), so a restart does not leave a key lying in the DMs: the sweep deletes what is due.
+const MM_KEYS_TTL=15*60*1000;
+async function mmKeysWipe(uid,id){
+  try{const u=await client.users.fetch(uid),dm=await u.createDM();await dm.messages.delete(id);}
+  catch(err){if(!(err&&(err.code===10008||/unknown message/i.test(String(err.message||"")))))return false;}      // (already gone counts as done; any other failure is tried again)
+  await MMDB.del(`kd:${id}`).catch(()=>{});
+  return true;
+}
+async function mmKeysWipeDue(){
+  const now=Date.now();
+  for(const [k,r] of await MMDB.list("kd:")){
+    if(!r||!r.id||!r.uid){await MMDB.del(k).catch(()=>{});continue;}
+    if(r.due>now)continue;
+    if(!(await mmKeysWipe(r.uid,r.id))&&now-r.due>3600000)await MMDB.del(k).catch(()=>{});            // (a message that can't be deleted for an hour is given up on)
+  }
+}
+async function mmKeysDm(uid,payload){
+  const u=await client.users.fetch(uid).catch(()=>null),m=u?await u.send(payload).catch(()=>null):null;
+  if(!m)throw new MmError("no","I couldn't DM you, so I did not show the keys (they are never shown in a channel). Open your DMs from this server and try again.");
+  await MMDB.set(`kd:${m.id}`,{uid,id:m.id,due:Date.now()+MM_KEYS_TTL}).catch(()=>{});
+  const t=setTimeout(()=>mmKeysWipe(uid,m.id).catch(()=>{}),MM_KEYS_TTL);if(t.unref)t.unref();
+  return m;
+}
+// sel: "" (the two main wallets) · "all" (every wallet, as a file) · MM-0050 · send(payload) says where it goes
+async function mmKeysShow(sel,uid,send){
+  mmOwnersOnly(uid,"see the wallet keys");
+  const s=String(sel||"").trim().toLowerCase(),target=!s||s==="root"||s==="main"?"root":s==="all"?"all":/^mm-\d+$/.test(s)?s.toUpperCase():null;
+  if(!target)throw new MmError("no","Use `$keys` (the two main wallets), `$keys MM-0050` (one deal's wallet) or `$keys all` (every wallet, as a file).");
+  const rows=await mmKeyRows(target);
+  console.log(`[mm] wallet keys shown to ${uid}: ${target} (${rows.length} wallet${rows.length===1?"":"s"})`);      // (the keys themselves are never logged)
+  await send(mmKeysPayload(rows,target==="all"));
+  return rows.length;
+}
+// ── $move: send what no deal holds out of deal wallets ──
+const MM_MOVE_USAGE="Use `$move MM-0050 sender` (back to the wallet that sent it), `$move MM-0050 root` (to the main wallet) or `$move MM-0050 <address>` (anywhere). `$move all sender` or `$move all root` does every deal wallet. `$wallets` shows what each one holds.";
+function mmMoveBuild(ws,audits,dest,strays){
+  const items=[],left=[];
+  ws.forEach((w,i)=>{
+    const a=audits[i];if(!a||a.err)return;
+    for(const r of a.rows){
+      if(!(r.free>0n))continue;
+      if(!r.known){left.push({w,r,raw:r.free,why:"a token the bot does not trade: move it by hand with the wallet's key"});continue;}
+      if(r.prog&&r.prog!==MM_SPL_PROGRAM){left.push({w,r,raw:r.free,why:"a Token-2022 token, which the bot can't send: use the wallet's key"});continue;}
+      if(!mmAuditWorth(r)){left.push({w,r,raw:r.free,why:"too small to be worth the network fee"});continue;}
+      const fam=mmChainFam(r.chain);
+      if(dest.mode==="sender"){
+        let rest=r.free;
+        for(const s of strays.filter(x=>x.chain===r.chain&&(x.contract||null)===(r.contract||null)&&x.from&&x.holder&&mmSameAddr(r.chain,x.holder,w.address))){
+          const to=mmNormAddress(r.chain,s.from),raw=BigInt(s.raw),take=raw<rest?raw:rest;
+          if(!to||take<=0n)continue;
+          items.push({w,r,raw:take,to,code:s.code});rest-=take;
+        }
+        if(rest>0n)left.push({w,r,raw:rest,why:rest===r.free?"I can't tell who sent it":"more than the payments I could trace back to a sender"});
+        continue;
+      }
+      const to=dest.mode==="root"?w.rootAddr:dest[fam];
+      if(!to){left.push({w,r,raw:r.free,why:`no ${fam==="sol"?"Solana":"Ethereum-family"} address was given`});continue;}
+      if(mmSameAddr(r.chain,to,w.address)){left.push({w,r,raw:r.free,why:"that is the wallet's own address"});continue;}
+      items.push({w,r,raw:r.free,to});
+    }
+  });
+  items.sort((x,y)=>(x.r.contract?0:1)-(y.r.contract?0:1));                            // tokens first (they may need the wallet's SOL or the main wallet's fee money), the chain's own coin last
+  return {items,left};
+}
+function mmMoveParse(args){
+  const sel=String(args[0]||""),rest=args.slice(1),word=String(rest[0]||"").toLowerCase();
+  if(!(/^all$/i.test(sel)||/^mm-\d+$/i.test(sel))||!rest.length)throw new MmError("no",MM_MOVE_USAGE);
+  if(rest.length===1&&word==="sender")return {sel:sel.toUpperCase(),dest:{mode:"sender"}};
+  if(rest.length===1&&/^(root|main|mm|middleman)$/.test(word))return {sel:sel.toUpperCase(),dest:{mode:"root"}};
+  const a=mmWithdrawAddrs(rest);
+  if(a.bad.length||(!a.evm&&!a.sol))throw new MmError("address",`\`${String(a.bad[0]||rest[0]).slice(0,60)}\` is not a valid Ethereum-family (0x...) or Solana address, or you gave two of the same kind. Nothing was sent and the funds are safe.\n${MM_MOVE_USAGE}`);
+  return {sel:sel.toUpperCase(),dest:{mode:"addr",evm:a.evm,sol:a.sol}};
+}
+async function mmMovePrepare(args,uid){
+  mmOwnersOnly(uid,"move money out of a deal wallet");
+  const {sel,dest}=mmMoveParse(args);
+  const ws=sel==="ALL"?mmAllWallets().filter(x=>!x.root).sort((a,b)=>(b.at||0)-(a.at||0)):await mmWalletsOfDeal(sel);
+  if(!ws.length)throw new MmError("gone",`${sel} has no wallet of its own (it used the shared middleman address: use \`$withdraw\` or \`/mmadmin sweep\`), or there is no such deal. Nothing changed.`);
+  const open=(await MMDB.list("e:")).map(([,x])=>x);
+  const audits=await mmPool(ws,6,w=>mmAuditWallet(w,{force:true,deals:open}));
+  if(dest.mode==="sender"){                                                        // who sent it is read from the chain first (it makes the records "back to sender" uses)
+    await mmPool(ws.map((w,i)=>({w,a:audits[i]})).filter(x=>x.a&&!x.a.err&&x.a.rows.some(r=>mmAuditWorth(r))),4,async x=>{try{await mmAuditScans(x.w,x.a.rows.filter(mmAuditWorth),open);}catch{}});
+  }
+  const strays=(await MMDB.list("st:")).map(([,s])=>s).filter(s=>s&&s.state==="open");
+  const {items,left}=mmMoveBuild(ws,audits,dest,strays);
+  if(!items.length)throw new MmError("state",`There is nothing to move: no deal wallet${sel==="ALL"?"":" of "+sel} holds anything that is free${dest.mode==="sender"?" and has a known sender":""}.${left.length?`\nNot included: ${left.slice(0,6).map(x=>`${mmFmtUnits(x.raw,x.r.decimals)} ${x.r.coin} on ${MM_CHAINS[x.r.chain].name} (${x.why})`).join("; ")}.`:""}\nNothing was sent. \`$wallets\` shows what each wallet holds.`);
+  const needs=await mmGasNeeds(items);
+  const nW=new Set(items.map(i=>i.w.address)).size,L=[`This sends money that **no deal holds** out of **${nW} deal wallet${nW===1?"":"s"}**:`];
+  L.push(items.slice(0,14).map(it=>`**${mmFmtUnits(it.raw,it.r.decimals)} ${it.r.coin}** on ${MM_CHAINS[it.r.chain].name}  ·  ${it.w.dealId||"wallet"}  →  \`${it.to}\``).join("\n")+(items.length>14?`\n+ ${items.length-14} more`:""));
+  if(dest.mode==="root")L.push("Everything goes to the main wallet of its network.");
+  if(needs.length)L.push("**It needs this before it can go:**\n"+needs.join("\n")+"\nIt starts by itself within two minutes of the top-up. You don't have to run the command again.");
+  if(left.length)L.push(`**Not included:**\n${left.slice(0,6).map(x=>`${mmFmtUnits(x.raw,x.r.decimals)} ${x.r.coin} on ${MM_CHAINS[x.r.chain].name} (${x.why})`).join("\n")}${left.length>6?`\n+ ${left.length-6} more`:""}`);
+  L.push(dest.mode==="addr"?"Only continue if that is your own wallet or the person's right address. It can't be undone.":"It can't be undone.");
+  return {items,left,needs,dest,plan:mmP25(dest.mode==="sender"?"Send It Back To The Senders?":dest.mode==="root"?"Move It To The Main Wallet?":"Move This Money?","Move Funds",L,{final:true,danger:dest.mode!=="root"})};
+}
+async function mmMoveRun(items,uid){
+  mmOwnersOnly(uid,"move money out of a deal wallet");
+  const open=(await MMDB.list("e:")).map(([,x])=>x),fresh=new Map(),out=[];
+  for(const w of new Map(items.map(i=>[mmDepKey(i.w.fam,i.w.address),i.w])).values())fresh.set(mmDepKey(w.fam,w.address),await mmAuditWallet(w,{force:true,deals:open}).catch(()=>null));
+  for(const it of items){
+    const cur=fresh.get(mmDepKey(it.w.fam,it.w.address)),row=cur&&cur.rows.find(r=>r.chain===it.r.chain&&(r.contract||null)===(it.r.contract||null));
+    const have=row?row.free:0n,raw=have<it.raw?have:it.raw,name=`${it.r.coin} on ${MM_CHAINS[it.r.chain].name}`;      // (never more than what is free right now)
+    if(!(raw>0n)){out.push(`${name}: nothing left to move`);continue;}
+    try{
+      const back=!!it.code;
+      const e=await mmPseudoDeal({kind:back?"recover":"sweep",chainKey:it.r.chain,contract:it.r.contract,coin:it.r.coin,decimals:it.r.decimals,amountRaw:raw,to:it.to,by:uid,holder:it.w.address});
+      if(back){const rec=await MMDB.get("st:"+it.code);if(rec&&rec.state==="open")await MMDB.set("st:"+it.code,{...rec,state:"returned",by:uid,doneAt:Date.now(),deal:e.id});}
+      const g=await mmGoPayout(e.id,back?"refund":"release",uid,{owner:true,wait:true});
+      out.push(`${mmFmtUnits(raw,it.r.decimals)} ${name}: ${MM_TERMINAL.has(g.e.state)?`moved${g.e.out&&g.e.out.txid?` (${mmTxLink(g.e,g.e.out.txid)})`:""}`:g.e.state==="sending"?"on its way (it is followed until it lands)":`waiting (${mmErrText((g.e.payFail&&g.e.payFail.msg)||g.e.state)}). It goes by itself once that is fixed; ${e.id} follows it`}`);
+    }catch(err){out.push(`${name}: ${err instanceof MmError?err.message:"failed"}`);}
+  }
+  return `Moved:\n${out.join("\n")}\nRun \`$wallets\` to see what is left.`;
+}
 // A payment that belongs to no deal: what each button would do
 async function mmStrayGuard(interaction,act,code,dealId,uid){
   const rec=await MMDB.get("st:"+code);
@@ -6638,6 +7160,12 @@ async function mmStrayGuard(interaction,act,code,dealId,uid){
   if(act==="ret"){
     if(!(rec.from&&mmNormAddress(rec.chain,rec.from)))throw new MmError("address","I can't tell which wallet that payment came from, so I can't send it back by myself. Nothing changed and the money is safe. Move it by hand with the wallet key.");
     plan=mmP25("Return This Payment?","Return Payment",[`This will **send ${amt} back** to the wallet it came from:`,mmBox(rec.from),"Only continue if this is the correct person."],{final:true,danger:true});
+  }else if(act==="acc"){
+    const d=await mmFresh(dealId);
+    if(!d)throw new MmError("gone","That deal is gone. Nothing changed.");
+    const a=mmAcceptable(rec,d);
+    if(!a)throw new MmError("state","That deal can't take this payment any more (it already has a deposit, it moved on, or the payment can't be used). Nothing changed.");
+    plan=mmP25(`Accept ${a.coin} For This Deal?`,"Accept Payment",[`This switches **${d.id}** from **${d.coin}** to **${a.coin}** and counts **${amt}** from ${from} as its deposit.`,`${mmRoleTag(d,d.recipientId)} then receives **${a.coin}** instead of ${d.coin}. Only continue if they agree.`],{danger:true});
   }else if(act==="att"){
     const d=await mmFresh(dealId);
     if(!d)throw new MmError("gone","That deal is gone. Nothing changed.");
@@ -6788,6 +7316,7 @@ async function mmOwnerRun(e,act,arg,uid){
     const c=await mmChannelOf(x);if(c)await mmRefreshCard(c,x);
     return `Address saved and confirmed. It is used as soon as the ${kind} is decided.`;
   }
+  if(act==="tosender"){need(!!e.sender,"I can't tell which wallet sent this deposit, so use **Send To Address**. Nothing changed and the funds are safe.");return mmOwnerSend(id,e.sender,uid,"refund");}
   if(act==="cancel")return mmCancelDo(e,uid,true);
   if(act==="close")return mmOwnerClose(id,uid,!!arg.confirm);
   if(act==="setpay"||act==="setref"){
@@ -6900,6 +7429,21 @@ async function mmRoute(interaction,cid){
     const act=parts[1],{e,uid,owner}=await mmCtx(interaction,parts[2]);
     need(owner,"Only an owner can do that.");
     const id=e.id;
+    if(head==="mm_x"&&act==="keys"){                                  // v39: the wallet's key, to the owner's DMs only
+      mmOwnersOnly(uid,"see the wallet keys");
+      await interaction.deferReply({flags:64});
+      await mmKeysShow(id,uid,p=>mmKeysDm(uid,p));
+      return mmReply(interaction,"Sent to your DMs. It deletes itself after 15 minutes.");
+    }
+    if(head==="mm_x"&&act==="rescan"){                                // v39: look at the wallet again right now
+      await interaction.deferReply({flags:64});
+      return mmReply(interaction,String(await mmRescan(id,uid)).slice(0,1900));
+    }
+    if(head==="mm_x"&&act==="sendto"){
+      need(MM_HOLDING.has(e.state)&&!!e.gotRaw,"This deal holds nothing right now, so there is nothing to send. Nothing changed.");
+      need(!!e.chain,"The network is not chosen yet.");
+      return interaction.showModal(mmModal(`mm_xm__sendto__${id}`,"Send To Address",[{id:"address",label:`${MM_CHAINS[e.chain].name} address`,max:120,min:20}]));
+    }
     if(head==="mm_x"&&["hand","sent","setpay","setref"].includes(act)){
       if(act==="hand"){need(["await","short","confirming"].includes(e.state),"Choose the network first, then confirm the deposit.");return interaction.showModal(mmModal(`mm_xm__hand__${id}`,"Confirm Deposit By Hand",[{id:"amount",label:`Amount that arrived, in ${e.coin}`,hint:mmFmtUnits(e.needRaw,e.decimals,e.dp),max:40},{id:"txid",label:"Transaction ID (optional)",required:false,max:200}]));}
       if(act==="sent")return interaction.showModal(mmModal(`mm_xm__sent__${id}`,"Mark Sent",[{id:"txid",label:"Transaction ID of the payment you sent",required:false,max:200,hint:"Leave empty if there is none"}]));
@@ -6909,6 +7453,7 @@ async function mmRoute(interaction,cid){
     const check=arg=>mmOwnerGuardAct(mmGuardIx(interaction,uid),e,act,arg);        // v25: the owner check comes first
     if(head==="mm_xm"){
       const f=n=>interaction.fields.getTextInputValue(n);
+      if(act==="sendto")return mmOwnerSendGuard(mmGuardIx(interaction,uid),id,f("address"));
       if(act==="setpay"||act==="setref")return check({address:f("address")});
       if(act==="hand")return check({amount:f("amount"),txid:f("txid")});
       if(act==="sent")return check({txid:f("txid")});
@@ -6972,6 +7517,16 @@ async function mmRoute(interaction,cid){
     await mmStartSafe(ch,t2,uid,"both confirmed");                    // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
     log(interaction.guild,`MM CONFIRMED BY BOTH: #${ch.name} | client <@${t2.userId}> | exchanger <@${t2.claimedBy}>`);
     return;
+  }
+  if(head==="mm_acc"){                                              // v39: the receiver accepts the coin that arrived instead of the one the deal asked for
+    const uid=interaction.user.id,rec=await MMDB.get("st:"+parts[1]);
+    need(!!rec,"That payment is not on the list any more. Nothing changed.");
+    const d=await mmFresh((rec.deals||[])[0]);
+    need(!!d,"That deal is gone. Nothing changed.");
+    need(rec.state==="open",`That payment was already dealt with (${rec.state}). Nothing changed.`);
+    need(uid===d.recipientId||isOwner(uid,interaction.member),`Only <@${d.recipientId}> can accept a different coin, because they are the one receiving it. Nothing changed and the money is safe.`);
+    await interaction.deferReply({flags:64});
+    return mmReply(interaction,await mmStrayAct("acc",parts[1],d.id,uid));
   }
   // ── everything else acts on the deal of the ticket the button is in ──
   const withId=head==="mm_go"||head==="mm_aok"||head==="mm_achg"||head==="mm_cc";
@@ -7220,7 +7775,7 @@ async function mmRoute(interaction,cid){
 // "$mm" asks (or brings the card back) · "$mm help" pings the owners · "we need mm" asks too · the receiving person pastes their address here · owners run the
 // whole deal with "$mm release", "$mm refund", "$mm funded 0.1", "$mm sent <tx>", "$mm approve", "$mm panel" ... and, anywhere, "$mm wallet", "$mm deals", ...
 const MM_HELP_PARTY="`$mm` shows the card  ·  `$mm help` pings the owners  ·  `$mm status`  ·  `$mm release`  ·  `$mm refund`  ·  `$mm continue` (accept a shortfall)  ·  `$mm cancel`  ·  `$mm dispute <what went wrong>`  ·  `$mm address <your address>`\nYou can also just say **we need mm** to start it, and paste your address in the chat when the funds are released.";
-const MM_HELP_OWNER="Owner commands: `$mm status`  ·  `$mm panel`  ·  `$mm release`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm funded <amount> [tx]`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm wallet`  ·  `$mm deals`  ·  `$mm send <deal> <address>`  ·  `$mm sweep <chain> <address>`  ·  `$withdraw`  ·  `$mm close <deal>`  ·  `$mm history <deal>`  ·  `$mm log`  ·  `$mm log find <address>`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$gas`  ·  `$mm help`";
+const MM_HELP_OWNER="**Owner, money:**  `$wallets` (every wallet and what it holds)  ·  `$move <MM-id|all> sender|root|<address>`  ·  `$rescan [MM-id|all]`  ·  `$keys [MM-id|all]` (DMs only)  ·  `$withdraw`  ·  `$gas`\n**Owner, this deal:**  `$mm panel`  ·  `$mm release`  ·  `$mm send <deal> <address>`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm funded <amount> [tx]`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm close <deal>`\n**Owner, other:**  `$mm status`  ·  `$mm deals`  ·  `$mm wallet`  ·  `$mm sweep <chain> <address>`  ·  `$mm history <deal>`  ·  `$mm log [find <address>]`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$mm help`";
 const _mmIntentAt=new Map();
 async function mmMessage(message,ticket){
   if(!ticket||ticket.status!=="open")return false;
@@ -7376,7 +7931,7 @@ async function mmCommand(ticket,arg,x){
 
 // ── Owner tools that work anywhere ("$mm wallet", "$mm deals", "$mm send ...") ──────────────────────────────────
 // The answer goes to the owner's DMs (a ticket has clients in it, and the wallet is nobody else's business).
-const MM_GLOBAL_SUBS=new Set(["alert","wallet","deals","send","sweep","close","history","log","secure","doctor","freeze","unfreeze","gas","ltc","btc","withdraw"]);
+const MM_GLOBAL_SUBS=new Set(["alert","wallet","deals","send","sweep","close","history","log","secure","doctor","freeze","unfreeze","gas","ltc","btc","withdraw","wallets","keys","move","rescan"]);
 const mmAge=ms=>{const s=Math.max(0,Math.round(ms/1000)),d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return d?`${d}d ${h}h`:h?`${h}h ${m}m`:m?`${m}m`:`${s}s`;};
 async function mmWalletReport(){
   const w=mmWallets(),rows=await mmWalletRows(),out=[];
@@ -7556,7 +8111,7 @@ async function mmGlobalCommand(message,ticket){
   const text=String(message.content||"").trim();
   if(!text||text.length>400||text[0]!=="$")return false;
   let m=text.match(/^\$(?:mm|middleman)\s+(\w+)(?:\s+([\s\S]*))?$/i);
-  if(!m)m=text.match(/^\$(freeze|unfreeze|gas|withdraw)(?:\s+([\s\S]*))?$/i);          // v20: $freeze, $unfreeze and $gas work without "mm" (v31: so does $withdraw)
+  if(!m)m=text.match(/^\$(freeze|unfreeze|gas|withdraw|wallets|keys|move|rescan)(?:\s+([\s\S]*))?$/i);          // v20: $freeze, $unfreeze and $gas work without "mm" (v31: so does $withdraw; v39: and $wallets, $keys, $move, $rescan)
   if(!m)return false;
   const sub=m[1].toLowerCase(),rest=String(m[2]||"").trim(),sp=rest.split(/\s+/).filter(Boolean);
   if(!MM_GLOBAL_SUBS.has(sub)||(sub==="wallet"&&rest))return false;                // ("$mm wallet <address>" is the receiver's payout address)
@@ -7577,6 +8132,28 @@ async function mmGlobalCommand(message,ticket){
       return await dm({embeds:[mmKE(r.on?"warn":offNow&&whole?"warn":"ok").setTitle(`${r.id||"Middleman"} ${r.on?"Frozen":"Unfrozen"}`).setDescription((r.on?`Releases, refunds, cancels and new deals are stopped${r.id?` for ${r.id}`:""}. Deposits are still seen. A payout that was already sent can't be recalled.${whole?" New exchanges go to an owner while it is frozen, and the people in them are told it is switched off. `/mmadmin resume` does not lift a freeze: `$unfreeze` does.":""}\n\nOpen deals (${r.count}):\n${r.text}\n\nTo release or refund one deal while frozen, type \`$mm release\` or \`$mm refund\` in its ticket. \`$unfreeze\` turns everything back on.`:`${back}${whole?`\n\n${mmWaitingText(mmWaiting())}`:""}`).slice(0,4000)).setTimestamp()],components:(!r.on&&whole)?mmOffRows(offNow):[]}),true;
     }
     if(sub==="withdraw")return await mmWithdrawCommand(message,ticket,uid,sp,dm),true;        // v31: see what is withdrawable, give an address, confirm
+    if(sub==="wallets"){                                                                        // v39: every wallet, what it holds, what it needs
+      const pages=await mmWalletsPages({all:/^all$/i.test(sp[0]||""),fresh:/^(fresh|now)$/i.test(sp[0]||"")||/^(fresh|now)$/i.test(sp[1]||"")});
+      for(let i=0;i<pages.length&&i<6;i++)await dm({embeds:[mmKE("brand").setTitle(`Middleman Wallets${pages.length>1?`  (${i+1} of ${pages.length})`:""}`).setDescription(pages[i]).setTimestamp()]});
+      return true;
+    }
+    if(sub==="keys"){                                                                           // v39: keys, DMs only, never a channel
+      await mmKeysShow(sp[0]||"",uid,p=>mmKeysDm(uid,p));
+      await message.react("✅").catch(()=>{});
+      return true;
+    }
+    if(sub==="move"){                                                                           // v39: send what no deal holds (to the sender, the main wallet or an address)
+      const r=await mmMovePrepare(sp,uid);
+      return await mmOwnerGuard(mmGuardDm(uid,message,ticket),r.plan,()=>mmMoveRun(r.items,uid),null),true;
+    }
+    if(sub==="rescan"){                                                                         // v39: look again right now
+      const id=/^mm-\d+$/i.test(sp[0]||"")?sp[0].toUpperCase():(sp.length?null:(ticket&&ticket.mmId)||null);
+      if(sp.length&&!id&&!/^all$/i.test(sp[0]))throw new MmError("no","Use `$rescan MM-0050` (one deal's wallet) or `$rescan all`.");
+      await dm({content:`Looking again${id?` at ${id}'s wallet`:" at every deal wallet"}. This takes a moment.`});
+      const text=await mmRescan(id,uid);
+      for(let i=0,n=0;i<text.length&&n<3;i+=3900,n++)await dm({embeds:[mmKE("brand").setTitle("Middleman Rescan").setDescription(text.slice(i,i+3900)).setTimestamp()]});
+      return true;
+    }
     if(sub==="gas"){
       const ch=await mmGasRun(message);
       return await dm({content:ch?`The gas list is open in <#${ch.id}>. It updates by itself and closes when every wallet is funded.`:"I couldn't open the gas channel. Check my permissions, or use `$mm wallet`."}),true;
@@ -7676,7 +8253,7 @@ async function mmSelfCheck(opts){
   }
   return lines;
 }
-const MM_ADMIN_ACTIONS=[["status","Status and open deals"],["wallet","Wallet balances, reserved and free (value: btc <address> to set one)"],["deals","Every open deal with its state, amount and age"],["history","Full event log of a deal (value: its ID, like MM-0003)"],["send","Force a deal's payout (value: deal address)"],["sweep","Send the unreserved balance out (value: chain address)"],["close","Close a stale deal that holds nothing (value: deal, then confirm)"],["reconcile","Check the wallet against the deals now"],["limit","Largest deal the bot holds (value: dollars)"],["pause","Pause: every new deal goes to an owner"],["resume","Resume (says so if a $freeze is still on, with a button for it)"],["deal","Controls for one deal (value: its ID, like MM-0001)"],["check","Read a transaction (value: network coin txid)"],["test","Test the networks and the wallet"],["backup","Show the keys of the bot's own wallet"],["addr","A wallet of its own for every deal: on or off (value: on | off)"],["pull","Move money that sits on a deal's own wallet to the middleman wallet (value: its ID)"]];
+const MM_ADMIN_ACTIONS=[["status","Status and open deals"],["wallet","Wallet balances, reserved and free (value: btc <address> to set one)"],["deals","Every open deal with its state, amount and age"],["history","Full event log of a deal (value: its ID, like MM-0003)"],["send","Force a deal's payout (value: deal address)"],["sweep","Send the unreserved balance out (value: chain address)"],["close","Close a stale deal that holds nothing (value: deal, then confirm)"],["reconcile","Check the wallet against the deals now"],["limit","Largest deal the bot holds (value: dollars)"],["pause","Pause: every new deal goes to an owner"],["resume","Resume (says so if a $freeze is still on, with a button for it)"],["deal","Controls for one deal (value: its ID, like MM-0001)"],["check","Read a transaction (value: network coin txid)"],["test","Test the networks and the wallet"],["backup","Show the keys of the bot's own wallet"],["addr","A wallet of its own for every deal: on or off (value: on | off)"],["pull","Move money that sits on a deal's own wallet to the middleman wallet (value: its ID)"],["wallets","Every wallet, what it holds and what it needs (value: all to list every one)"],["keys","Send wallet keys to your DMs (value: empty = main wallets, MM-0050, or all)"],["move","Move free money out of deal wallets (value: MM-0050 sender | root | address)"],["rescan","Look at a deal's wallet again right now (value: MM-0050, or all)"]];
 async function mmAdmin(interaction){
   const action=interaction.options.getString("action")||"status",value=String(interaction.options.getString("value")||"").trim(),uid=interaction.user.id;
   await interaction.deferReply({flags:64});
@@ -7728,6 +8305,29 @@ async function mmAdmin(interaction){
       if(!r.plan)return done("Pull",r.text);
       return await mmOwnerGuard(mmGuardAdmin(interaction,uid),r.plan,()=>mmPullRun(r,uid),null);
     }catch(err){return done("Pull",err instanceof MmError?err.message:"Something went wrong. Nothing was sent.");}
+  }
+  if(action==="wallets"){                                                                  // v39
+    try{
+      const pages=await mmWalletsPages({all:/^all$/i.test(value),fresh:/fresh|now/i.test(value)});
+      await done(`Middleman Wallets${pages.length>1?`  (1 of ${pages.length})`:""}`,pages[0]);
+      for(let i=1;i<pages.length&&i<6;i++)await interaction.followUp({flags:64,embeds:[mmKE().setTitle(`Middleman Wallets  (${i+1} of ${pages.length})`).setDescription(pages[i])]}).catch(()=>{});
+      return;
+    }catch(err){return done("Wallets",err instanceof MmError?err.message:"Something went wrong. Nothing changed.");}
+  }
+  if(action==="keys"){                                                                     // v39: the two permanent owners; the keys go to their DMs only (like $keys and the panel button), never into this reply
+    try{await mmKeysShow(value,uid,p=>mmKeysDm(uid,p));return done("Keys","Sent to your DMs. It deletes itself after 15 minutes.");}
+    catch(err){return done("Keys",err instanceof MmError?err.message:"Something went wrong. Nothing was shown.");}
+  }
+  if(action==="move"){                                                                     // v39
+    try{const r=await mmMovePrepare(value.split(/\s+/).filter(Boolean),uid);return await mmOwnerGuard(mmGuardAdmin(interaction,uid),r.plan,()=>mmMoveRun(r.items,uid),null);}
+    catch(err){return done("Move",err instanceof MmError?err.message:"Something went wrong. Nothing was sent.");}
+  }
+  if(action==="rescan"){                                                                   // v39
+    try{
+      const id=/^mm-\d+$/i.test(value)?value.toUpperCase():(!value||/^all$/i.test(value)?null:undefined);
+      if(id===undefined)return done("Rescan","Use `MM-0050` (one deal's wallet) or `all`.");
+      return done("Middleman Rescan",await mmRescan(id,uid));
+    }catch(err){return done("Rescan",err instanceof MmError?err.message:"Something went wrong. Nothing changed.");}
   }
   if(action==="deals"){
     const d=await mmDealsReport();
