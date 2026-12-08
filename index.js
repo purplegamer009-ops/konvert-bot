@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v37";
+const BOT_VERSION="v38";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -116,14 +116,16 @@ const oauth2Client = new google.auth.OAuth2(
 oauth2Client.setCredentials({ refresh_token: process.env.YOUTUBE_REFRESH_TOKEN });
 const youtube = google.youtube({ version: "v3", auth: oauth2Client });
 
-// The banner on every card and post. It is a file in this repository (assets/konvert-banner.png) served by GitHub, so it can't go missing the way a
-// picture on someone else's image host can. A different picture needs a new file name (Discord remembers a picture by its address).
+// The banner on every card and post ($700,000+ managed). It is a file in this repository (assets/konvert-banner-700k.png) served by GitHub, so it can't go
+// missing the way a picture on someone else's image host can. A different picture needs a new file name (Discord remembers a picture by its address).
 // KONVERT_BANNER_URL points the bot somewhere else. The older BOT_BANNER setting is ignored on purpose: it was the previous banner.
-const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner.png?v=1";
+const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-700k.png?v=1";
 const _bannerEnv=String(process.env.KONVERT_BANNER_URL||"").trim();
 const BANNER=/^https:\/\/\S+$/i.test(_bannerEnv)?_bannerEnv:BANNER_URL;
-// Pictures earlier versions used as the banner: a post that still shows one of them is switched to the new banner when the bot starts (see healBanners)
-const OLD_BANNERS=["i.imgur.com/EdIbiik",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
+// Pictures earlier versions used as the banner: a post that still shows one of them is switched to the new banner when the bot starts (see healBanners).
+// "konvert-banner.png" is the $600,000+ banner of v16-v37. Its file now holds the $700,000+ picture too, so a post this bot can't edit shows the new
+// one as soon as Discord refreshes its copy. None of these may be a part of BANNER's address, or every new post would count as old.
+const OLD_BANNERS=["i.imgur.com/EdIbiik","konvert-bot/main/assets/konvert-banner.png",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
 const IMG = {
   LOGO:process.env.BOT_LOGO||"https://i.imgur.com/dXKH5Fv.png",
   BANNER,
