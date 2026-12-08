@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v39";
+const BOT_VERSION="v40";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -11697,14 +11697,29 @@ async function healExchangePanel(guild){
   let msgs;
   try{msgs=await ch.messages.fetch({limit:50});}catch{return false;}
   const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b]+/g,"");
+  let live=null;const dead=[];
   for(const m of msgs.values()){
-    const e=m.author&&client.user&&m.author.id===client.user.id&&m.embeds&&m.embeds[0];
+    const e=m.embeds&&m.embeds[0];
     if(!e||e.title!=="Exchange with Konvert"||!(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)==="btn_exchange_now")))continue;
-    if(flat(e.description)===flat(want.toJSON().description)&&(e.fields||[]).some(f=>f.name==="Payment Methods"))return false;       // already current
-    try{await m.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel for the one-method ticket flow");return true;}
-    catch(err){console.log("[panel] could not redraw the Exchange panel:",err.message);return false;}
+    if(m.author&&client.user&&m.author.id===client.user.id){if(!live)live=m;}
+    else if(m.author&&m.author.bot&&!m.webhookId)dead.push(m);          // v40: the same panel from another bot: its app is gone, so nothing answers its buttons
   }
-  return false;
+  let did=false;
+  if(dead.length){
+    if(!live){
+      try{await ch.send({embeds:[want],components:mainButtons()});did=true;}
+      catch(err){console.log("[panel] could not post a new Exchange panel:",err.message);return false;}
+    }
+    let gone=0;for(const m of dead)if(await m.delete().then(()=>true,()=>false))gone++;
+    console.log(`[panel] ${live?"":"posted a new Exchange panel; "}removed ${gone} Exchange panel(s) left by the old bot (its buttons are dead)`);
+    did=did||gone>0;
+    if(!live)return did;
+  }
+  if(!live)return false;
+  const e=live.embeds[0];
+  if(flat(e.description)===flat(want.toJSON().description)&&(e.fields||[]).some(f=>f.name==="Payment Methods"))return did;       // already current
+  try{await live.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel for the one-method ticket flow");return true;}
+  catch(err){console.log("[panel] could not redraw the Exchange panel:",err.message);return did;}
 }
 async function healBackupPosts(guild){
   let fixed=0;
@@ -14345,9 +14360,12 @@ function scheduleDailyDigest(guild){
 }
 
 
+let _guildStarted=false;       // v40: true once the bot was in the server when it started (everything that watches the server starts then)
 client.once(Events.ClientReady,async()=>{
   console.log(`Konvert Bot online -- ${client.user.tag}  [${BOT_VERSION}${BOT_BUILD?`, build ${BOT_BUILD}`:""}]`);
   client.user.setPresence({activities:[{name:"Konvert",type:3}],status:"online"});
+  // v40: a brand-new app starts with Discord's grey default picture: it gets the Konvert logo (only when it has none)
+  if(!client.user.avatar)client.user.setAvatar(IMG.LOGO).then(()=>console.log("[startup] gave the bot the Konvert picture")).catch(e=>console.log("[startup] could not set the bot picture:",e&&e.message));
   // Bootstrap owner — if set, add to OWNER_IDS on every startup
   if(process.env.BOOTSTRAP_OWNER_ID){
     const bid=process.env.BOOTSTRAP_OWNER_ID.trim();
@@ -14358,6 +14376,8 @@ client.once(Events.ClientReady,async()=>{
   }
 
   const guild=client.guilds.cache.get(CONFIG.GUILD_ID);
+  _guildStarted=!!guild;
+  if(!guild)console.log(`[startup] this bot is not in the server yet (GUILD_ID ${CONFIG.GUILD_ID}). It restarts by itself the moment it joins. Invite: ${botInviteUrl()}`);
 
   // 1. Init Postgres table
   await initDB();
@@ -14545,8 +14565,55 @@ client.on("shardDisconnect",(event,id)=>console.log(`[shard ${id}] disconnected 
 client.on("shardReconnecting",(id)=>console.log(`[shard ${id}] reconnecting...`));
 client.on("shardResume",(id,replayed)=>console.log(`[shard ${id}] resumed — replayed ${replayed} events`));
 
-// Register commands then login — if registration fails, still login
-registerCommands()
+// ── WHICH DISCORD APP THIS RUN IS ────────────────────────────────────────────
+// v40: Discord can delete an app or reset its token (the bot then goes dark: login refused, code 4004 / 401). A new app must mean ONE new variable:
+//   · DISCORD_TOKEN is checked with Discord itself and the app id is asked from Discord with it (CLIENT_ID in Railway is only a fallback);
+//   · DISCORD_TOKEN_2 / DISCORD_TOKEN_3 are standby apps (already in the server): the first one Discord accepts is used when the main one is refused;
+//   · a token pasted with quotes, spaces, a new line or a leading "Bot " still works;
+//   · the invite link is printed in the logs, and a bot that joins the server after it started restarts by itself once, so everything starts.
+const botInviteUrl=()=>`https://discord.com/oauth2/authorize?client_id=${CONFIG.CLIENT_ID||(client.user&&client.user.id)||""}&scope=bot%20applications.commands&permissions=8`;
+function botTokenId(token){try{const id=Buffer.from(String(token||"").split(".")[0],"base64").toString("utf8");return /^\d{15,25}$/.test(id)?id:null;}catch{return null;}}
+const cleanBotToken=t=>String(t==null?"":t).trim().replace(/^["'`]+|["'`]+$/g,"").trim().replace(/^Bot\s+/i,"").trim();
+async function pickBotToken(){
+  const list=[["DISCORD_TOKEN",process.env.DISCORD_TOKEN],["DISCORD_TOKEN_2",process.env.DISCORD_TOKEN_2],["DISCORD_TOKEN_3",process.env.DISCORD_TOKEN_3]]
+    .map(([name,t])=>({name,token:cleanBotToken(t)})).filter(x=>x.token);
+  if(!list.length)return{name:"DISCORD_TOKEN",token:"",id:null,checked:false,refused:true};
+  for(const c of list){
+    try{
+      const app=await new REST({version:"10"}).setToken(c.token).get("/oauth2/applications/@me");
+      return{...c,id:app&&app.id?String(app.id):botTokenId(c.token),checked:true,refused:false};
+    }catch(e){
+      const status=e&&(e.status||e.statusCode);
+      if(status===401){console.error(`[startup] ${c.name}: Discord refuses this token (401). The app was deleted or the token was reset.`);continue;}
+      console.error(`[startup] ${c.name}: could not check the token (${e&&e.message}). Trying it anyway.`);          // Discord could not be asked: the login decides, as before
+      return{...c,id:botTokenId(c.token),checked:false,refused:false};
+    }
+  }
+  return{...list[0],id:botTokenId(list[0].token),checked:false,refused:true};
+}
+// The bot joined the server after it started (a new app invited later): its commands are registered and it restarts once, because everything that watches the server starts at boot
+client.on(Events.GuildCreate,async g=>{
+  if(!g||g.id!==CONFIG.GUILD_ID)return;
+  if(_guildStarted&&process.uptime()<30)return;
+  console.log(`[startup] joined the server (${g.name}): registering commands and restarting once so everything starts`);
+  await registerCommands().catch(()=>{});
+  setTimeout(()=>process.exit(1),2500);
+});
+
+// Pick the app, register its commands, then login — if registration fails, still login
+pickBotToken()
+  .then(pick=>{
+    CONFIG.TOKEN=pick.token;
+    if(pick.refused)console.error("[startup] NO DISCORD TOKEN WORKS. Make a new app in the Discord Developer Portal (Bot tab, Reset Token), put its token in DISCORD_TOKEN in Railway and deploy. A second app's token in DISCORD_TOKEN_2 is the standby.");
+    else if(pick.name!=="DISCORD_TOKEN")console.log(`[startup] the main token was refused: running on the standby app (${pick.name})`);
+    if(pick.id){
+      if(CONFIG.CLIENT_ID&&CONFIG.CLIENT_ID!==pick.id)console.log(`[startup] CLIENT_ID in the variables (${CONFIG.CLIENT_ID}) is not this app: using ${pick.id}`);
+      CONFIG.CLIENT_ID=pick.id;
+    }
+    if(CONFIG.CLIENT_ID)console.log(`[invite] ${botInviteUrl()}`);
+  })
+  .catch(e=>console.error("[startup] token check failed:",e&&e.message))
+  .then(()=>registerCommands())
   .catch(e=>console.error("[startup] registerCommands error:",e.message))
   .finally(()=>client.login(CONFIG.TOKEN).catch(e=>{
     console.error("[startup] LOGIN FAILED:",e.message);
