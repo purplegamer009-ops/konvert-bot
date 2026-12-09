@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v40";
+const BOT_VERSION="v41";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14173,11 +14173,43 @@ async function checkAlerts(){
 const GENERAL_CHANNEL_ID="1454793385750560894";
 const STAT_CHANNEL_ID="1491619261821485056";
 let _statTimer=null;
+
+// ── v41: the status line under the bot's name in the member list, the same as Konvert Swap's ──────────────────────────────
+// "Watching 1,990 exchanges · $378K exchanged": every finished exchange (the same tickets the "Total Exchanged" channel adds up)
+// and the money they handled. Discord only lets a bot show "Watching/Playing/...", so the word in front of the numbers is Discord's.
+function exchangeStats(){
+  const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
+  const done=allT.filter(t=>["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0);
+  return {count:done.length,volume:done.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0)};
+}
+// Whole numbers, K for thousands, M (one decimal) once past a million: Konvert Swap's own formatter, so both bots read alike
+function formatVolumeShort(usd){
+  const n=Number(usd)||0;
+  if(n>=1000000)return `$${(n/1000000).toFixed(n>=10000000?0:1)}M`;
+  if(n>=1000)return `$${Math.round(n/1000)}K`;
+  return `$${Math.round(n)}`;
+}
+function presenceText(stats){
+  return stats.count>0?`${stats.count.toLocaleString("en-US")} ${stats.count===1?"exchange":"exchanges"} · ${formatVolumeShort(stats.volume)} exchanged`:"for the first exchange";
+}
+const PRESENCE_MIN_MS=60*1000,PRESENCE_REFRESH_MS=5*60*1000;
+let _presenceAt=0,_presenceText="";
+async function updatePresence(force=false){
+  if(!client.user||typeof client.user.setPresence!=="function")return;
+  if(!force&&Date.now()-_presenceAt<PRESENCE_MIN_MS)return;       // at most once a minute, however many exchanges finish
+  _presenceAt=Date.now();
+  try{
+    const name=presenceText(exchangeStats());
+    client.user.setPresence({status:"online",activities:[{name,type:3}]});     // type 3 = Watching
+    if(name!==_presenceText){_presenceText=name;console.log(`[status] Watching ${name}`);}
+  }catch(e){console.log("[status] update failed:",e&&e.message);}
+}
+
 async function updateStatChannel(guild){
+  updatePresence().catch(()=>{});                                  // v41: the status line moves with the "Total Exchanged" channel (each finished exchange, every 10 minutes)
   if(_statTimer){clearTimeout(_statTimer);_statTimer=null;}
   try{
-    const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
-    const totalVol=allT.filter(t=>["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0).reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0);
+    const totalVol=exchangeStats().volume;
     const formatted=totalVol>=1000000?`$${(totalVol/1000000).toFixed(2)}M`:(totalVol>=1000?`$${Math.round(totalVol/1000)}K`:`$${Math.round(totalVol).toLocaleString("en-US")}`);
     const newName=`Total Exchanged: ${formatted}`;
     // Use REST directly — bypasses discord.js cache and rate limit handling
@@ -14434,6 +14466,10 @@ client.once(Events.ClientReady,async()=>{
 
   // Konvert's built-in server middleman bot: its settings, wallet and open deals are read before anything can use them
   await mmInit().catch(e=>console.error("[mm] init failed:",e.message));
+
+  // v41: the status line shows the finished exchanges and the money handled (like Konvert Swap's); read now that the tickets are loaded, then every 5 minutes
+  updatePresence(true).catch(()=>{});
+  setInterval(()=>updatePresence().catch(()=>{}),PRESENCE_REFRESH_MS);
 
   if(guild){
     await cacheInvites(guild);
