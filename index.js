@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v41";
+const BOT_VERSION="v42";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -8651,7 +8651,8 @@ async function unlockExchangerEverywhere(guild,userId){
   for(const {ch,t} of _openTicketChannels(guild,userId)){
     try{
       // Confirmed claims get typing back; unclaimed or still-waiting-on-the-client tickets fall back to the role (view-only)
-      if(t.claimedBy===userId&&!t.mmPending)await ch.permissionOverwrites.edit(userId,_CLAIM_PERMS,{type:1});
+      // (v42: somebody added with $add gets typing back too)
+      if(t.claimedBy===userId?!t.mmPending:!!(t.addedUsers&&t.addedUsers[userId]))await ch.permissionOverwrites.edit(userId,_CLAIM_PERMS,{type:1});
       else await ch.permissionOverwrites.delete(userId);
       n++;
     }catch(e){/* nothing to remove is fine */}
@@ -9053,7 +9054,7 @@ async function releaseClaim(channel,ticket,tickets,{by=null}={}){
   // Tidy up: old claim/confirmation messages, and the special access of the exchanger (and anyone who hopped in); owners keep theirs from ticket creation
   for(const id of staleMsgs){const m=await channel.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});}
   await mmFlowTidy(channel,{none:true}).catch(()=>{});             // v32: the middleman's setup card goes with the claim (it used to stay behind with working buttons, and the next claim posted a second panel next to it)
-  for(const id of new Set([prev,...hoppers]))if(!CONFIG.OWNER_IDS.includes(id))await channel.permissionOverwrites.delete(id).catch(()=>{});
+  for(const id of new Set([prev,...hoppers]))if(!CONFIG.OWNER_IDS.includes(id)&&!(ticket.addedUsers&&ticket.addedUsers[id]))await channel.permissionOverwrites.delete(id).catch(()=>{});     // (v42: somebody added with $add keeps their access: they were brought into the ticket, not into the claim)
   // The old panel is retired. A fresh one (new embed + new Claim / Close buttons) pings whoever can take the ticket and becomes its panel.
   const oldPanel=await findPanelMessage(channel,ticket);
   const fresh=await postOpenPanel(channel,ticket,{title:`Ticket Open Again`,lead:`<@${prev}> released this ticket. It is back in the queue — any exchanger can claim it.`});
@@ -9156,6 +9157,112 @@ async function hopIn(interaction){
   await ch.send({embeds:[kEmbed("Ticket").setTitle(`Exchanger Joined`)
     .setDescription(`<@${uid}> hopped in to help <@${ticket.claimedBy}>.`).setTimestamp()],allowedMentions:{parse:[]}}).catch(()=>{});
   log(interaction.guild,`HOP IN: #${ch.name} | ${uid} | claimed by ${ticket.claimedBy}`);
+}
+
+// ── $add / $remove (and /add, /remove): a person who can talk in this ticket, whoever has claimed it ───────────────
+// Claiming makes every other exchanger role view-only in the ticket. A permission set for ONE person beats the roles' permissions, so this
+// gives that person their own View + Send. Owners and staff only. Anyone in the server can be added (not a bot, an owner, a frozen or a
+// blacklisted person). The ticket remembers who was added (ticket.addedUsers), so releasing the claim, a freeze and a reinstatement never
+// take the access away. $remove takes it back.
+const ADD_MAX=5;                                                   // people in one command
+function canManageTicketAccess(userId,member){
+  if(isOwner(userId,member))return true;
+  try{return !!(CONFIG.STAFF_ROLE&&member&&member.roles&&member.roles.cache&&member.roles.cache.has(CONFIG.STAFF_ROLE));}catch{return false;}
+}
+// The people a command names: mentions or plain ids, each once, in the order typed (role and channel mentions are not people)
+function accessTargetIds(text){
+  const ids=[];
+  for(const m of String(text||"").replace(/<(?:@&|#)\d+>/g," ").matchAll(/\b\d{15,25}\b/g))if(!ids.includes(m[0]))ids.push(m[0]);       // <@id>, <@!id> and a plain id all read the same
+  return ids;
+}
+// Who already belongs to the ticket: its client and its exchanger (a support ticket: the person who opened it)
+function ticketOwnSides(channel,ticket){
+  if(ticket)return {opener:ticket.userId||null,exchanger:ticket.claimedBy||null};
+  const sup=supportTicketOf(channel);
+  return {opener:(sup&&sup.userId)||null,exchanger:null};
+}
+// Gives one person their own View + Send in this ticket. {ok:true} or {ok:false,why}: why is the line for whoever typed the command.
+async function addToTicket(channel,ticket,tickets,uid,member,by){
+  const who=`<@${uid}>`,sides=ticketOwnSides(channel,ticket);
+  if(!member)return {ok:false,why:`I can't find ${who} in this server.`};
+  if(member.user&&member.user.bot)return {ok:false,why:`${who} is a bot.`};
+  if(uid===sides.opener)return {ok:false,why:`${who} opened this ticket, so they are already in it.`};
+  if(uid===sides.exchanger)return {ok:false,why:`${who} is the exchanger on this ticket, so they are already in it.`};
+  if(isOwner(uid,member))return {ok:false,why:`${who} is an owner and can already talk in every ticket.`};
+  if(isSuspended(uid))return {ok:false,why:`${who} is frozen pending owner review. Lift that with /reinstate first.`};
+  if((load("blacklist")||{})[uid])return {ok:false,why:`${who} is blacklisted. Lift that with /unblacklist first.`};
+  let can=false;
+  try{const p=channel.permissionsFor(member);can=!!(p&&p.has(PermissionFlagsBits.ViewChannel)&&p.has(PermissionFlagsBits.SendMessages));}catch{}
+  if(can)return {ok:false,why:`${who} can already talk in this ticket.`};
+  try{await channel.permissionOverwrites.edit(uid,_CLAIM_PERMS,{type:1,reason:`Added to the ticket by ${by.tag||by.id}`});}
+  catch(e){console.error("[add] permission edit failed:",e.message);return {ok:false,why:`I couldn't give ${who} access (the permission update failed). Check that I have **Manage Permissions** in this channel.`};}
+  if(ticket){ticket.addedUsers={...(ticket.addedUsers||{}),[uid]:{by:by.id,at:Date.now()}};_mem.tickets=tickets;save("tickets",tickets);}
+  log(channel.guild,`ADD: #${channel.name} | ${uid} | by ${by.id}`);
+  return {ok:true};
+}
+// Takes back an access given with $add. The client, the exchanger and the owners are never touched.
+async function removeFromTicket(channel,ticket,tickets,uid,by){
+  const who=`<@${uid}>`,sides=ticketOwnSides(channel,ticket);
+  if(uid===sides.opener)return {ok:false,why:`${who} is the client on this ticket.`};
+  if(uid===sides.exchanger)return {ok:false,why:`${who} is the exchanger on this ticket. Use $unclaim to release it.`};
+  if(isOwner(uid))return {ok:false,why:`${who} is an owner.`};
+  const ow=channel.permissionOverwrites&&channel.permissionOverwrites.cache&&channel.permissionOverwrites.cache.get(uid);
+  const had=ticket?!!(ticket.addedUsers&&ticket.addedUsers[uid]):!!(ow&&ow.type===1);   // a support ticket keeps no record: its own member permission is the record
+  if(!had)return {ok:false,why:`${who} wasn't added with $add, so there is nothing to take away.`};
+  try{await channel.permissionOverwrites.delete(uid,`Removed from the ticket by ${by.tag||by.id}`);}
+  catch(e){console.error("[remove] permission delete failed:",e.message);return {ok:false,why:`I couldn't take ${who}'s access away (the permission update failed). Check that I have **Manage Permissions** in this channel.`};}
+  if(ticket){
+    delete ticket.addedUsers[uid];if(!Object.keys(ticket.addedUsers).length)delete ticket.addedUsers;
+    if(ticket.hoppedIn)delete ticket.hoppedIn[uid];                 // one permission, one record: no stale "hopped in" left behind
+    _mem.tickets=tickets;save("tickets",tickets);
+  }
+  log(channel.guild,`REMOVE: #${channel.name} | ${uid} | by ${by.id}`);
+  return {ok:true};
+}
+// Runs the command for each person. done = the ids it worked for, problems = one line for each it did not.
+async function runTicketAccess(channel,ticket,verb,ids,by){
+  const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
+  if(ticket)tickets[channel.id]=ticket;
+  const done=[],problems=[];
+  for(const uid of ids){
+    let r;
+    if(verb==="add"){
+      const member=await channel.guild.members.fetch(uid).catch(()=>null);
+      r=await addToTicket(channel,ticket,tickets,uid,member,by);
+    }else r=await removeFromTicket(channel,ticket,tickets,uid,by);
+    if(r.ok)done.push(uid);else problems.push(r.why);
+  }
+  return {done,problems};
+}
+// What the ticket sees: the added people are pinged (this is how they find out), a removal is quiet
+function accessPayload(verb,ids,byId){
+  const list=ids.map(id=>`<@${id}>`).join(" "),many=ids.length>1;
+  if(verb==="add")return {content:list,embeds:[kEmbed("Ticket","ok").setTitle(many?"People Added":"Person Added")
+    .setDescription(`${list} ${many?"were":"was"} added by <@${byId}>. They can see this ticket and talk in it.`).setTimestamp()],allowedMentions:{users:ids}};
+  return {embeds:[kEmbed("Ticket","mute").setTitle(many?"People Removed":"Person Removed")
+    .setDescription(`${list} ${many?"were":"was"} taken out of this ticket by <@${byId}>.`).setTimestamp()],allowedMentions:{parse:[]}};
+}
+// "$add @person" / "$remove @person" typed in the ticket
+async function ticketAccessMessage(message,ticket,verb,rest){
+  const say=async text=>{const n=await message.reply({content:text,allowedMentions:{parse:[]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),10000);};
+  const ids=accessTargetIds(rest);
+  if(!ids.length)return say(verb==="add"?"Say who to add, like `$add @person`. They can then talk in this ticket even if another exchanger claimed it.":"Say who to remove, like `$remove @person`.");
+  if(ids.length>ADD_MAX)return say(`That is ${ids.length} people. Do ${ADD_MAX} or fewer at a time.`);
+  const r=await runTicketAccess(message.channel,ticket,verb,ids,message.author);
+  if(r.done.length)await message.channel.send(accessPayload(verb,r.done,message.author.id)).catch(()=>{});
+  if(r.problems.length)await say(r.problems.join("\n"));
+}
+// /add and /remove
+async function ticketAccessSlash(interaction,verb){
+  const ch=interaction.channel;
+  if(!canManageTicketAccess(interaction.user.id,interaction.member))return interaction.reply({content:"Only owners and staff can do that.",flags:64});
+  const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
+  const ticket=tickets[ch.id]||null;
+  if(!(ticket?ticket.status==="open":!!supportTicketOf(ch)))return interaction.reply({content:"Use this inside an open ticket.",flags:64});
+  await interaction.deferReply({flags:64});
+  const r=await runTicketAccess(ch,ticket,verb,[interaction.options.getUser("user").id],interaction.user);
+  if(r.done.length)await ch.send(accessPayload(verb,r.done,interaction.user.id)).catch(()=>{});
+  return interaction.editReply({content:r.problems.length?r.problems.join("\n"):"Done.",allowedMentions:{parse:[]}});
 }
 
 // ── Several payment methods: the ticket's side ───────────────────────────────────────────────────────────────
@@ -11266,6 +11373,9 @@ function _gOwners(){
     _gline("note","add a staff note to this ticket"),
     _gline("receipt","look up a receipt by exchange ID or user"),
     _gkey("$close  $remind  $complete  $unclaim  $all","work in every ticket, support and custom ones too"),
+    _gline("add","let a person talk in this ticket, even when another exchanger claimed it. Staff can use it too"),
+    _gline("remove","take that access away again"),
+    _gkey("$add @person  $remove @person","the same, typed (up to 5 people at a time)"),
     _gkey("$purge 20","delete the last 20 messages (up to 100). Staff can use it too"),
     "",
     "## Safety and people",
@@ -11563,6 +11673,8 @@ const COMMANDS=[
   new SlashCommandBuilder().setName("closeticket").setDescription("[Owner] Close this ticket").addStringOption(o=>o.setName("reason").setDescription("Reason").setRequired(false)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("cancelticket").setDescription("[Owner] Cancel this ticket").addStringOption(o=>o.setName("reason").setDescription("Reason").setRequired(false)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("openticket").setDescription("[Owner] Open ticket to all exchangers").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+  new SlashCommandBuilder().setName("add").setDescription("[Staff] Let a person talk in this ticket, even if another exchanger claimed it").addUserOption(o=>o.setName("user").setDescription("Who to add").setRequired(true)),
+  new SlashCommandBuilder().setName("remove").setDescription("[Staff] Take a person you added away from this ticket").addUserOption(o=>o.setName("user").setDescription("Who to remove").setRequired(true)),
   new SlashCommandBuilder().setName("note").setDescription("[Owner] Add a staff note to this ticket").addStringOption(o=>o.setName("text").setDescription("Note").setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("volume").setDescription("[Owner] Server volume stats").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("snapshot").setDescription("[Owner] Full server snapshot").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
@@ -12216,6 +12328,12 @@ client.on(Events.MessageCreate,async message=>{
       await releaseClaim(message.channel,ticket,_tks,{by:message.author.id});
       return;
     }
+    // $add @person [@person ...] / $remove @person — owners and staff (v42): a person who can talk in this ticket, whoever has claimed it. Anybody else gets no reply at all.
+    {const _acm=message.content.trim().match(/^\$(add|remove)(?:\s+([\s\S]*))?$/i);
+    if(_acm&&(ticket?ticket.status==="open":!!_sup)&&canManageTicketAccess(message.author.id,message.member)){
+      await ticketAccessMessage(message,ticket||null,_acm[1].toLowerCase(),_acm[2]||"");
+      return;
+    }}
     // $forcemm — HIDDEN, owners only (not in $help; anybody else gets no reply at all): the client and the exchanger on this ticket must use the middleman
     if(/^\$(?:forcemm|mmforce)$/i.test(message.content.trim())&&isOwner(message.author.id,message.member)){
       message.delete().catch(()=>{});
@@ -12842,6 +12960,7 @@ Deleting in 10 seconds.`)
         return;
       }
 
+      if(cmd==="add"||cmd==="remove")return ticketAccessSlash(interaction,cmd);
       if(cmd==="note"){const text=interaction.options.getString("text");await interaction.channel.send({embeds:[new EmbedBuilder().setColor(0xFFB347).setAuthor({name:`Staff Note · ${interaction.user.tag}`,iconURL:interaction.user.displayAvatarURL()}).setDescription(text).setTimestamp().setFooter({text:"Konvert Exchange  ·  Staff Note"})]});return interaction.reply({content:"Note added.",flags:64});}
       if(cmd==="volume"){const all=Object.values(load("tickets")),done=all.filter(t=>t.status==="vouched"&&t.amountUSD&&t.method!=="adjustment"),totalVol=done.reduce((s,t)=>s+(t.amountUSD||0),0),totalFees=done.reduce((s,t)=>s+(t.feeUSD||0),0),open=all.filter(t=>t.status==="open").length,today=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<86400000);const topMethod=topOf(done,"method");return interaction.reply({embeds:[base("Konvert Volume Stats").setThumbnail(IMG.LOGO).addFields({name:"Total Exchanges",value:`**${done.length}** exchange${done.length===1?"":"s"}`,inline:true},{name:"Total Volume",value:`**${fmtUSD(totalVol)}**`,inline:true},{name:"Total Fees",value:`**${fmtUSD(totalFees)}**`,inline:true},{name:"Open Tickets",value:`**${open}**`,inline:true},{name:"Today's Volume",value:`**${fmtUSD(today.reduce((s,t)=>s+(t.amountUSD||0),0))}** (${nExchanges(today.length)})`,inline:true},{name:"Top Method",value:topMethod?`**${topMethod.name}** (${topMethod.n})`:noTop(done),inline:true}).setFooter({text:"Konvert Exchange  ·  Server Volume Statistics"})],flags:64});}
 
