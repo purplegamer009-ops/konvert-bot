@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v44";
+const BOT_VERSION="v45";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10930,12 +10930,8 @@ function priceStats(q){
 }
 const priceSigned=s=>s.dir===0?"0.00%":`${s.dir>0?"+":PRICE_MINUS}${Math.abs(s.pct).toFixed(2)}%`;
 const priceName=q=>{const n=q&&typeof q.name==="string"?q.name.trim():"";return n&&n.length<=40&&/^[\x20-\x7E -ɏ]+$/.test(n)?n:null;};     // (only names the font can write)
-// The same card in words, for people who cannot see the picture
-function priceAlt(coin,q){
-  const s=priceStats(q),f=n=>n===null?"not available":`$${fmtPrice(n)}`;
-  return `${coin} price: $${fmtPrice(s.usd)} USD. 24 hour change: ${s.pct===null?"not available":s.dir===0?"unchanged":`${s.dir>0?"up":"down"} $${fmtPrice(s.amt)} (${priceSigned(s)})`}. 24 hour high ${f(s.hi)}, low ${f(s.lo)}.`.slice(0,1000);
-}
-// The coin's picture: the vector icon in assets/icons (v43: it stays sharp at any size, and needs no network), else the picture in assets/coins, else (kind "web") the (https) address a price service gave, fetched once and kept for a day
+// The coin's picture, best first: the one in this repository (assets/coins: BTC, ETH, SOL, LTC, BNB), else the (https) address a price service gave (v44: the coin's own logo, the one CoinGecko and the like show, so every coin wears
+// its proper one), fetched once and kept for a day, else the vector icon in assets/icons (v43: sharp and needs no network, but only a stand-in, so it comes last), else its first letters.
 const _pImg=new Map(),_pIcon=new Map(),PRICE_LOCAL={BTC:"btc",ETH:"eth",SOL:"sol",LTC:"ltc",BNB:"bnb"};
 function priceIconBuf(coin){
   const c=String(coin==null?"":coin).toUpperCase();
@@ -10947,12 +10943,9 @@ function priceIconBuf(coin){
   return null;
 }
 async function priceLogoBuf(coin,url,kind){
-  if(kind!=="web"){
-    const b=priceIconBuf(coin);if(b)return b;
-    const k=PRICE_LOCAL[coin];
-    return k?mmEmoPng(k)||null:null;
-  }
-  if(typeof url!=="string"||!/^https:\/\//i.test(url))return null;
+  if(kind==="local"){const k=PRICE_LOCAL[coin];return k?mmEmoPng(k)||null:null;}
+  if(kind==="icon")return priceIconBuf(coin);
+  if(kind!=="web"||typeof url!=="string"||!/^https:\/\//i.test(url))return null;
   const hit=_pImg.get(url);
   if(hit&&Date.now()-hit.ts<(hit.buf?24*3600*1000:10*60*1000))return hit.buf;
   let buf=null;
@@ -10969,7 +10962,7 @@ async function priceLogoBuf(coin,url,kind){
 }
 // The picture ready to draw, and how: "full" (it brings its own round background), or a transparent one that sits on a light disc (a dark logo) or a dark disc (the rest). null = draw initials instead.
 async function priceLogo(lib,coin,url){
-  for(const kind of ["icon","web"]){                                          // (the built-in picture first; one that cannot be drawn falls through to the next)
+  for(const kind of ["local","web","icon"]){                                  // (the coin's own picture first; one that cannot be had or drawn falls through to the next)
     try{
       const buf=await priceLogoBuf(coin,url,kind);
       if(!buf)continue;
@@ -11101,7 +11094,7 @@ async function priceImage(coin,q,logoUrl){
   if(hit&&Date.now()-hit.at<5*60*1000)return hit.v;
   const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age},true);
   if(!out)return null;
-  const v={png:await out.cv.encode("png",PRICE_PNG),alt:priceAlt(coin,q),boxes:out.boxes,info:out.info};
+  const v={png:await out.cv.encode("png",PRICE_PNG),boxes:out.boxes,info:out.info};
   if(_pCard.size>=40)_pCard.delete(_pCard.keys().next().value);
   _pCard.set(key,{v,at:Date.now()});
   return v;
@@ -11126,7 +11119,7 @@ async function priceSend(send,coin,q,logoUrl,canFiles){
     let t;
     try{
       const img=await Promise.race([priceImage(coin,q,logoUrl),new Promise(r=>{t=setTimeout(()=>r(null),PRICE_IMG_MS);})]);
-      if(img)return await send({files:[new AttachmentBuilder(img.png,{name:`${coin.toLowerCase()}-price.png`,description:img.alt})]});
+      if(img)return await send({files:[new AttachmentBuilder(img.png,{name:`${coin.toLowerCase()}-price.png`})]});      // (no description: Discord draws an "ALT" badge over the bottom left corner of a picture that has one, right on top of the 24H Change figure)
     }catch(e){console.log("[price] the picture card was not sent, the embed is:",String(e&&e.message||e).slice(0,160));}
     finally{clearTimeout(t);}
   }
