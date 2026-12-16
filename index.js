@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v43";
+const BOT_VERSION="v44";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10891,17 +10891,22 @@ async function coinLogo(coin,q){
   return url;
 }
 // ── v36: the card shown for $XMR and /price XMR is a picture ────────────────────────────────────────────────────────
-// A card with the coin's logo, the price, and the 24 hour change, high and low. (v43: the card is the "Price / 24H Change / 24H High / 24H Low" design, on a background that is green when the coin is up and a cool red when it is down, see priceBackdrop.)
+// A card with the coin's logo, the price, and the 24 hour change, high and low. (v43: the card is the "Price / 24H Change / 24H High / 24H Low" design. v44: on the same plain near-black navy as the sample picture for every coin, see priceBackdrop; only the change is green when the coin is up and a cool red when it is down.)
 // What the picture says is worked out by priceStats, and the embed (sent whenever a picture cannot be made or posted: no @napi-rs/canvas or font, no permission to attach files in that
 // channel, PRICE_IMAGE=0, a drawing error, a slow logo) uses it too, so the two always agree. The dollar change is the price minus the price 24 hours ago, the one the percentage belongs to.
 const PRICE_W=898,PRICE_H=438,PRICE_SCALE=2,PRICE_R=26,PRICE_IMG_MS=8000,PRICE_MINUS="−",PRICE_UP=0x2fd47b,PRICE_DOWN=0xff5b5f;      // (898 x 438 drawn twice as sharp: a 1796 x 876 picture)
 const PRICE_COL={text:"#f5f7fc",dim:"#9aa6c4",warn:"#f5b942",disc:"#0d1322",pale:"#eef0f6"};
-// v43: the colours of the three moods. bg = the background from the top left corner to the bottom right one, glow = the light round the logo and its ring, wash = the colour that tints the corners,
-// tone = the colour of the change (text, arrow), fill and line = the inside and the edge of the pill that holds it. Green when up, a cool (blue-leaning) red when down, the Konvert navy when flat or unknown.
+// v44: the background, the same on every card (it was green or red for a rise or a fall in v43, which is gone: the sample picture is a plain navy). base = the near-black. tint = the blue that lifts the corners a little
+// (bl, tr, br = how much each corner, blr = how far the bottom left one reaches), glow = the light round the logo (logo = how much, gx and gy = how far it sits off the logo's middle, gr = how far it reaches in logo radii),
+// halo = the glow hugging the logo (hr = how far it reaches in logo radii, hx and hy = how far it sits off the middle), ring = how much the lit edge of the logo glows, floor = the light on the ground under it, rim = the colour of that
+// lit edge, wedge = the faint light across the top right corner.
+const PRICE_BACK={base:"#000307",tint:"#2050b0",bl:0.18,blr:0.275,tr:0.12,br:0.085,glow:"#0a70ff",logo:0.225,gx:-12,gy:-60,gr:2.2,halo:0.12,hr:1.375,hx:-21,hy:-18,ring:1,floor:0.525,rim:"#5cbcff",wedge:0.0275};
+// v44: the colours of the three moods, which now belong to the change only. tone = the colour of the change (text, arrow), fill and line = the inside and the edge of the pill that holds it. Green when up, a cool (blue-leaning)
+// red when down, grey-blue when flat or unknown. Dark and quiet like the pill in the sample, so the figure is what stands out.
 const PRICE_MOOD={
-  up:{bg:["#030e0a","#051a12","#09402c"],glow:"#10c96c",wash:"#15a566",tone:"#28e486",edge:"#52f7ae",fill:"#0b3d29",line:"#20b96d"},
-  down:{bg:["#10050a","#220912","#481024"],glow:"#ff2e5a",wash:"#d12452",tone:"#ff5573",edge:"#ff8ea4",fill:"#4a1022",line:"#e24465"},
-  flat:{bg:["#050a15","#09132a","#0f2145"],glow:"#2f6bff",wash:"#2349a8",tone:"#b4bfdc",edge:"#6f8bd6",fill:"#141f38",line:"#3b4f7d"}};
+  up:{tone:"#00e06d",fill:"#00170f",line:"#04804f"},
+  down:{tone:"#ff4f6b",fill:"#1a0810",line:"#a02f47"},
+  flat:{tone:"#b4bfdc",fill:"#101830",line:"#34456e"}};
 const PRICE_PNG={compressionLevel:6,filters:0x08};          // (how the picture is packed: no row filters, which is 4 times quicker and 15% smaller than the default for a smooth background)
 let _cvLib,_cvTried=false;
 // The drawing library and the font (assets/fonts), loaded the first time a card is asked for. Each weight has a name of its own, so no font on the server can get in the way.
@@ -10983,16 +10988,16 @@ async function priceLogo(lib,coin,url){
   }
   return null;
 }
-// The background: dark, with the colour of the move spread over it as a soft gradient (green when the coin is up, a cool red when it is down, the Konvert navy when flat or unknown), a glow round the logo, a faint light in the
-// top right corner and a hair-thin edge. The whole picture is one rounded block, so it reads the same on a light or a dark Discord. L = where the logo is {mx,my,R}.
-function priceBackdrop(ctx,W,H,S,M,L){
-  const al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
+// The background: the same near-black navy for every coin, like the sample picture (the colour of the move is only in the change, not behind the card). The sides are a little lighter than the middle, there is a blue glow round the
+// logo, a faint light in the top right corner and a hair-thin edge. The whole picture is one rounded block, so it reads the same on a light or a dark Discord. L = where the logo is {mx,my,R}.
+function priceBackdrop(ctx,W,H,S,L){
+  const K=PRICE_BACK,al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
   ctx.save();ctx.beginPath();ctx.roundRect(0,0,W,H,PRICE_R);ctx.clip();
-  const base=ctx.createLinearGradient(0,0,W,H);base.addColorStop(0,M.bg[0]);base.addColorStop(0.55,M.bg[1]);base.addColorStop(1,M.bg[2]);
-  ctx.fillStyle=base;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=K.base;ctx.fillRect(0,0,W,H);
   const haze=(x,y,r,c,a)=>{const g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,al(c,a));g.addColorStop(0.5,al(c,a*0.35));g.addColorStop(1,al(c,0));ctx.fillStyle=g;ctx.fillRect(0,0,W,H);};
-  haze(L.mx,L.my,L.R*2.7,M.glow,0.3);haze(W,H,W*0.5,M.wash,0.24);haze(0,H,W*0.34,M.wash,0.12);
-  const lg=ctx.createLinearGradient(W*0.9,0,W,H*0.34);lg.addColorStop(0,"rgba(255,255,255,0.04)");lg.addColorStop(1,"rgba(255,255,255,0)");
+  haze(0,H,W*K.blr,K.tint,K.bl);haze(W,0,W*0.4,K.tint,K.tr);haze(W,H,W*0.3,K.tint,K.br);haze(L.mx+K.gx,L.my+K.gy,L.R*K.gr,K.glow,K.logo);
+  const hg=ctx.createRadialGradient(L.mx+K.hx,L.my+K.hy,L.R*0.9,L.mx+K.hx,L.my+K.hy,L.R*K.hr);hg.addColorStop(0,al(K.glow,K.halo));hg.addColorStop(1,al(K.glow,0));ctx.fillStyle=hg;ctx.fillRect(0,0,W,H);
+  const lg=ctx.createLinearGradient(W*0.9,0,W,H*0.34);lg.addColorStop(0,al("#8fb4ff",K.wedge));lg.addColorStop(1,al("#8fb4ff",0));
   ctx.beginPath();ctx.moveTo(W*0.845,0);ctx.lineTo(W,0);ctx.lineTo(W,H*0.4);ctx.closePath();ctx.fillStyle=lg;ctx.fill();
   ctx.restore();
   ctx.save();ctx.beginPath();ctx.roundRect(0.5,0.5,W-1,H-1,PRICE_R);ctx.lineWidth=1;ctx.strokeStyle="rgba(255,255,255,0.08)";ctx.stroke();ctx.restore();
@@ -11001,7 +11006,7 @@ function priceBackdrop(ctx,W,H,S,M,L){
 function priceRender(lib,d,later){
   const S=PRICE_SCALE,W=PRICE_W,H=PRICE_H,C=PRICE_COL,cv=lib.createCanvas(W*S,H*S),ctx=cv.getContext("2d");
   ctx.scale(S,S);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
-  const st=d.stats,M=PRICE_MOOD[st.dir>0?"up":st.dir<0?"down":"flat"],tone=st.dir===0?C.dim:M.tone,boxes={};
+  const st=d.stats,M=PRICE_MOOD[st.dir>0?"up":st.dir<0?"down":"flat"],K=PRICE_BACK,tone=st.dir===0?C.dim:M.tone,boxes={};
   const al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
   const font=(w,px)=>`${px}px KxInter${w}`;
   const width=(txt,wt,px)=>{ctx.font=font(wt,px);return ctx.measureText(txt).width;};
@@ -11010,10 +11015,10 @@ function priceRender(lib,d,later){
   const text=(txt,x,y,wt,px,col,align)=>{ctx.font=font(wt,px);ctx.fillStyle=col;ctx.textAlign=align||"left";ctx.textBaseline="alphabetic";ctx.fillText(txt,x,y);};
   const triangle=(x,y,w,h,up,col)=>{ctx.beginPath();if(up){ctx.moveTo(x,y+h);ctx.lineTo(x+w,y+h);ctx.lineTo(x+w/2,y);}else{ctx.moveTo(x,y);ctx.lineTo(x+w,y);ctx.lineTo(x+w/2,y+h);}ctx.closePath();ctx.fillStyle=col;ctx.fill();};
   const L={mx:196,my:170,R:96};
-  priceBackdrop(ctx,W,H,S,M,L);
+  priceBackdrop(ctx,W,H,S,L);
 
   // the logo, in a circle with a thin lit edge, a glow, and a light on the floor under it
-  ctx.save();ctx.translate(L.mx,L.my+L.R+9);ctx.scale(1,0.15);const fg=ctx.createRadialGradient(0,0,0,0,0,L.R*0.95);fg.addColorStop(0,al(M.glow,0.55));fg.addColorStop(1,al(M.glow,0));ctx.fillStyle=fg;ctx.beginPath();ctx.arc(0,0,L.R*0.95,0,Math.PI*2);ctx.fill();ctx.restore();
+  ctx.save();ctx.translate(L.mx,L.my+L.R+9);ctx.scale(1,0.15);const fg=ctx.createRadialGradient(0,0,0,0,0,L.R*0.95);fg.addColorStop(0,al(K.glow,K.floor));fg.addColorStop(1,al(K.glow,0));ctx.fillStyle=fg;ctx.beginPath();ctx.arc(0,0,L.R*0.95,0,Math.PI*2);ctx.fill();ctx.restore();
   const D=L.R*2,lx=L.mx-L.R,ly=L.my-L.R;
   ctx.save();ctx.beginPath();ctx.arc(L.mx,L.my,L.R,0,Math.PI*2);ctx.closePath();ctx.clip();
   if(d.logo){
@@ -11028,7 +11033,7 @@ function priceRender(lib,d,later){
   }
   const gs=ctx.createLinearGradient(lx,ly,lx+D*0.7,ly+D*0.8);gs.addColorStop(0,"rgba(255,255,255,0.16)");gs.addColorStop(0.55,"rgba(255,255,255,0)");ctx.fillStyle=gs;ctx.fillRect(lx,ly,D,D);   // (a little light from the top left, so the disc reads as a glossy coin)
   ctx.restore();
-  ctx.save();ctx.shadowColor=al(M.glow,0.85);ctx.shadowBlur=20*S;ctx.beginPath();ctx.arc(L.mx,L.my,L.R+0.5,0,Math.PI*2);ctx.lineWidth=1.8;ctx.strokeStyle=al(M.edge,0.75);ctx.stroke();ctx.restore();
+  ctx.save();ctx.shadowColor=al(K.glow,K.ring);ctx.shadowBlur=20*S;ctx.beginPath();ctx.arc(L.mx,L.my,L.R+0.5,0,Math.PI*2);ctx.lineWidth=1.8;ctx.strokeStyle=al(K.rim,0.75);ctx.stroke();ctx.restore();
 
   // the vertical line between the logo and the figures (it fades at both ends), and where the right side starts and ends
   const vl=ctx.createLinearGradient(0,50,0,282);vl.addColorStop(0,"rgba(255,255,255,0)");vl.addColorStop(0.5,"rgba(255,255,255,0.18)");vl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=vl;ctx.fillRect(336,50,1,232);
