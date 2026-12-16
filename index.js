@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v42";
+const BOT_VERSION="v43";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10510,12 +10510,24 @@ function log(guild,msg){if(!CONFIG.LOG_CHANNEL||!guild)return;const ch=guild.cha
 // and Railway can look like one), so a lookup asks about a dozen at once, keeps whatever answers in the first moments, takes the middle price and
 // remembers it for 90 seconds. If nothing answers it serves the last price it had (up to 6 hours old) instead of an error.
 const STABLE=new Set(["USDT","USDC"]);
-const CANON={MATIC:"POL",FTM:"S",KLAY:"KAIA"};          // renamed 1:1: exchanges list only the new ticker now, so that is the one asked about
+const CANON={MATIC:"POL",FTM:"S",KLAY:"KAIA",TON:"GRAM"};          // renamed 1:1: exchanges list only the new ticker now, so that is the one asked about (v43: Toncoin is Gram since June 2026)
+const ALSO={TON:["TON"],GRAM:["TON"]};                  // v43: a service that has not renamed a coin yet still has it under the old ticker, so that one is asked about too (the answers are blended, a stray one is dropped as an outlier)
 // Besides COINS, these answer to $TICKER. Nothing else does, so a Cash App $cashtag typed in chat is left alone.
 const EXTRA_COINS=["BCH","ETC","NEO","IOTA","FIL","TON","SUI","APT","SEI","TIA","WLD","JUP","PYTH","BONK","WIF","PEPE","FLOKI","FET","RENDER","RNDR","ONDO","ENA","STRK","TAO","HYPE","KAS","POL","LDO","PENDLE","JASMY","CRO","OKB","MNT","DAI","TUSD","FDUSD","PYUSD","USDE","WBTC","WETH","STETH","BGB","XDC","XCN","ZRO","ETHFI","JTO","BLUR","TURBO","POPCAT","BRETT","MEW","NEIRO","PNUT","FARTCOIN","VIRTUAL","GRASS","MOODENG","PENGU","USUAL","MORPHO","EIGEN","ORDI","AXL","ARKM","CFX","GMX","LUNC","LUNA","USTC","BTT","DGB","RVN","XNO","XVG","KDA","BSV","BTG","XEM","IOST","LSK","SYS","MINA","CKB","AUDIO","GLM","API3","OCEAN","ASI","KAIA","TRUMP"];
-const KNOWN_COINS=new Set([...COINS,...EXTRA_COINS]);
+// v43: the popular coins that were missing. Tether Gold (XAUT) was one: $xaut got no answer at all. GRAM is Toncoin's new name (TON still works). The ones that are ordinary words in chat (HOME, TREE, MEME, GOAT, ...) are left out on purpose.
+const MORE_COINS=["XAUT","USDS","USD1","USDG","RLUSD","USDD","EURC",
+  "LEO","CC","GRAM","PI","PUMP","ASTER","SKY","NIGHT","LIT","VVV","JST","SUN","BEAM","FLR","NEXO","KCS","GT","AERO","SPX","WLFI","XPL","MON","LINEA","BERA","IP","KAITO","MOVE","PLUME","ZK","WAL",
+  "ENS","CVX","RPL","KSM","LPT","AR","HNT","IOTX","GLMR","SC","XCH","XEC","MASK","SSV","LQTY","GMT","DCR","MX","HT","AKT","UMA","WOO","VTHO","SXP","DEXE","DODO","DUSK","TRB","BICO","COTI","CTSI","ARPA","FLUX",
+  "RON","ILV","YGG","ALICE","ORCA","OSMO","SCRT","ZETA","ACX","STG","SYN","RDNT","JOE","BLAST","MANTA","DYM","SAGA","TNSR",
+  "NOT","DOGS","HMSTR","CATI","BOME","MOG","GIGA","FWOG","PONKE","MYRO","AI16Z","ZEREBRO","MELANIA","USELESS","TOSHI","BABYDOGE","AIXBT",
+  "WBETH","WEETH","CBBTC","WSTETH","JITOSOL","BNSOL","MSOL","CBETH"];
+const KNOWN_COINS=new Set([...COINS,...EXTRA_COINS,...MORE_COINS]);
 const isKnownCoin=s=>KNOWN_COINS.has(String(s||"").trim().toUpperCase());
+// "$ltc" -> "LTC" when it is a coin the bot knows. Anything else after a $ (a Cash App $cashtag, an amount) is left alone. v43: digits are allowed too ($1inch), as long as there is a letter.
+const dollarCoin=text=>{const m=String(text==null?"":text).trim().match(/^\$(?=[A-Za-z0-9]*[A-Za-z])([A-Za-z0-9]{2,10})$/),c=m&&m[1].toUpperCase();return c&&isKnownCoin(c)?c:null;};
 Object.assign(COIN_NAMES,{toncoin:"TON",ton:"TON",sui:"SUI",aptos:"APT",pepe:"PEPE",bonk:"BONK",dogwifhat:"WIF","bitcoin cash":"BCH","ethereum classic":"ETC",filecoin:"FIL",neo:"NEO",iota:"IOTA",render:"RENDER","fetch.ai":"FET",hyperliquid:"HYPE",bittensor:"TAO",kaspa:"KAS",lido:"LDO",pendle:"PENDLE",cronos:"CRO",dai:"DAI",pol:"POL",trump:"TRUMP",ethena:"ENA",celestia:"TIA",worldcoin:"WLD",jupiter:"JUP",starknet:"STRK",floki:"FLOKI",mantle:"MNT"});
+// v43: names for /price and /convert ("/price tether gold"). Only names that belong to one coin: a plain word (gold, sky, sun, story, beam, just) is not turned into a coin, so a word typed in a ticket is left as typed.
+Object.assign(COIN_NAMES,{"tether gold":"XAUT","unus sed leo":"LEO","leo token":"LEO","canton coin":"CC","pi network":"PI","pump.fun":"PUMP",pumpfun:"PUMP","sky protocol":"SKY","venice token":"VVV","kucoin token":"KCS","gate token":"GT",gatetoken:"GT","aerodrome finance":"AERO",spx6900:"SPX","world liberty financial":"WLFI","ripple usd":"RLUSD","global dollar":"USDG","euro coin":"EURC","sky dollar":"USDS",berachain:"BERA",zksync:"ZK",kaito:"KAITO","story protocol":"IP","ethereum name service":"ENS","rocket pool":"RPL",kusama:"KSM",livepeer:"LPT",arweave:"AR",helium:"HNT",iotex:"IOTX",moonbeam:"GLMR",siacoin:"SC",ecash:"XEC","mask network":"MASK","ssv network":"SSV",liquity:"LQTY",decred:"DCR","akash network":"AKT","vechain thor":"VTHO","trader joe":"JOE",osmosis:"OSMO","stargate finance":"STG","radiant capital":"RDNT","manta network":"MANTA",dymension:"DYM",tensor:"TNSR",notcoin:"NOT","hamster kombat":"HMSTR",catizen:"CATI","book of meme":"BOME","mog coin":"MOG",gigachad:"GIGA",zerebro:"ZEREBRO","melania meme":"MELANIA","baby doge coin":"BABYDOGE",aixbt:"AIXBT","wrapped beacon eth":"WBETH","wrapped eeth":"WEETH","coinbase wrapped btc":"CBBTC","wrapped steth":"WSTETH","jito staked sol":"JITOSOL","marinade staked sol":"MSOL","coinbase wrapped staked eth":"CBETH"});
 const RATE_COINS=Object.keys(GECKO);                      // the coins on the live rates panel and in /market
 let PRICE_FRESH_MS=90*1000,PRICE_STALE_MS=6*60*60*1000,PRICE_USABLE_MS=30*60*1000,PRICE_SOURCE_MS=6000,PRICE_GRACE_MS=700,PRICE_MISS_MS=30*1000,PRICE_UNKNOWN_PER_MIN=20,LOGO_CHECK_MS=3500;
 const PRICE_UA="Mozilla/5.0 (compatible; KonvertBot/1.0)";
@@ -10664,8 +10676,8 @@ function _unknownBudgetOk(){
   return true;
 }
 async function _lookup(sym){
-  const ps=CANON[sym]||sym;
-  const answers=await _gather(PRICE_SOURCES.map(src=>()=>_runSource(src,ps)));
+  const ps=CANON[sym]||sym,asked=[ps,...(ALSO[sym]||[])];
+  const answers=await _gather(asked.flatMap(t=>PRICE_SOURCES.map(src=>()=>_runSource(src,t))));
   const q=_blend(answers);
   if(q){q.ts=Date.now();_quotes[sym]={q,ts:q.ts};_rememberLogo(sym,q);delete _miss[sym];return q;}
   if(Object.keys(_miss).length>500)for(const k of Object.keys(_miss))delete _miss[k];
@@ -10879,18 +10891,18 @@ async function coinLogo(coin,q){
   return url;
 }
 // ── v36: the card shown for $XMR and /price XMR is a picture ────────────────────────────────────────────────────────
-// A card with the coin's logo, the price, and the 24 hour change, high and low. The change is green when the coin is up and red when it is down. (v37: on the Konvert background, see priceBackdrop.)
+// A card with the coin's logo, the price, and the 24 hour change, high and low. (v43: the card is the "Price / 24H Change / 24H High / 24H Low" design, on a background that is green when the coin is up and a cool red when it is down, see priceBackdrop.)
 // What the picture says is worked out by priceStats, and the embed (sent whenever a picture cannot be made or posted: no @napi-rs/canvas or font, no permission to attach files in that
 // channel, PRICE_IMAGE=0, a drawing error, a slow logo) uses it too, so the two always agree. The dollar change is the price minus the price 24 hours ago, the one the percentage belongs to.
-const PRICE_W=760,PRICE_H=372,PRICE_SCALE=2,PRICE_IMG_MS=8000,PRICE_TZ=process.env.PRICE_TZ||MM_LG_TZ,PRICE_MINUS="−",PRICE_UP=0x2fd47b,PRICE_DOWN=0xff5b5f;
-const PRICE_COL={text:"#f6f7fb",dim:"#9aa1b5",foot:"#8890a5",up:"#2fd47b",down:"#ff5b5f",flat:"#c9cedb",warn:"#f5b942",disc:"#201f2b",pale:"#eef0f6"};
-// v37: the colours of the background (see priceBackdrop). The curves are the purple of the Konvert banner on every card; the gradient behind them, the glow behind the logo and the ring round it follow the move: green when the coin is up, red when it is down, purple when it is flat or unknown.
-const PRICE_BRAND={core:"#f4eaff",line:"#b68cff",glow:"#8a3ce2"};
-const PRICE_PNG={compressionLevel:6,filters:0x08};          // (how the picture is packed: no row filters, which is 4 times quicker and 15% smaller than the default for a smooth background)
+const PRICE_W=898,PRICE_H=438,PRICE_SCALE=2,PRICE_R=26,PRICE_IMG_MS=8000,PRICE_MINUS="−",PRICE_UP=0x2fd47b,PRICE_DOWN=0xff5b5f;      // (898 x 438 drawn twice as sharp: a 1796 x 876 picture)
+const PRICE_COL={text:"#f5f7fc",dim:"#9aa6c4",warn:"#f5b942",disc:"#0d1322",pale:"#eef0f6"};
+// v43: the colours of the three moods. bg = the background from the top left corner to the bottom right one, glow = the light round the logo and its ring, wash = the colour that tints the corners,
+// tone = the colour of the change (text, arrow), fill and line = the inside and the edge of the pill that holds it. Green when up, a cool (blue-leaning) red when down, the Konvert navy when flat or unknown.
 const PRICE_MOOD={
-  up:{line:"#4ff0a0",glow:"#14c864",wash:"#0a7a3f"},
-  down:{line:"#ff7a80",glow:"#ff3d4d",wash:"#8c1022"},
-  flat:{line:"#b68cff",glow:"#8a3ce2",wash:"#5320b0"}};
+  up:{bg:["#030e0a","#051a12","#09402c"],glow:"#10c96c",wash:"#15a566",tone:"#28e486",edge:"#52f7ae",fill:"#0b3d29",line:"#20b96d"},
+  down:{bg:["#10050a","#220912","#481024"],glow:"#ff2e5a",wash:"#d12452",tone:"#ff5573",edge:"#ff8ea4",fill:"#4a1022",line:"#e24465"},
+  flat:{bg:["#050a15","#09132a","#0f2145"],glow:"#2f6bff",wash:"#2349a8",tone:"#b4bfdc",edge:"#6f8bd6",fill:"#141f38",line:"#3b4f7d"}};
+const PRICE_PNG={compressionLevel:6,filters:0x08};          // (how the picture is packed: no row filters, which is 4 times quicker and 15% smaller than the default for a smooth background)
 let _cvLib,_cvTried=false;
 // The drawing library and the font (assets/fonts), loaded the first time a card is asked for. Each weight has a name of its own, so no font on the server can get in the way.
 function priceLib(){
@@ -10912,18 +10924,29 @@ function priceStats(q){
   return {usd,pct,amt:open===null?null:Math.abs(usd-open),dir:pct===null||Math.abs(pct)<0.005?0:pct>0?1:-1,hi,lo};
 }
 const priceSigned=s=>s.dir===0?"0.00%":`${s.dir>0?"+":PRICE_MINUS}${Math.abs(s.pct).toFixed(2)}%`;
-const priceClock=(ts,tz)=>{try{return new Intl.DateTimeFormat("en-US",{timeZone:tz||"America/Toronto",hour:"numeric",minute:"2-digit",timeZoneName:"short"}).format(new Date(ts));}catch{return "";}};
 const priceName=q=>{const n=q&&typeof q.name==="string"?q.name.trim():"";return n&&n.length<=40&&/^[\x20-\x7E -ɏ]+$/.test(n)?n:null;};     // (only names the font can write)
 // The same card in words, for people who cannot see the picture
 function priceAlt(coin,q){
   const s=priceStats(q),f=n=>n===null?"not available":`$${fmtPrice(n)}`;
   return `${coin} price: $${fmtPrice(s.usd)} USD. 24 hour change: ${s.pct===null?"not available":s.dir===0?"unchanged":`${s.dir>0?"up":"down"} $${fmtPrice(s.amt)} (${priceSigned(s)})`}. 24 hour high ${f(s.hi)}, low ${f(s.lo)}.`.slice(0,1000);
 }
-// The coin's picture: the ones in the repository, else the (https) address a price service gave, fetched once and kept for a day
-const _pImg=new Map(),PRICE_LOCAL={BTC:"btc",ETH:"eth",SOL:"sol",LTC:"ltc",BNB:"bnb"};
-async function priceLogoBuf(coin,url){
-  const k=PRICE_LOCAL[coin];
-  if(k){const b=mmEmoPng(k);if(b)return b;}
+// The coin's picture: the vector icon in assets/icons (v43: it stays sharp at any size, and needs no network), else the picture in assets/coins, else (kind "web") the (https) address a price service gave, fetched once and kept for a day
+const _pImg=new Map(),_pIcon=new Map(),PRICE_LOCAL={BTC:"btc",ETH:"eth",SOL:"sol",LTC:"ltc",BNB:"bnb"};
+function priceIconBuf(coin){
+  const c=String(coin==null?"":coin).toUpperCase();
+  for(const name of [c,CANON[c]]){
+    if(!name||!/^[A-Z0-9]{2,12}$/.test(name))continue;                    // (only a plain ticker ever reaches the file system)
+    if(!_pIcon.has(name)){let b=null;try{b=fs.readFileSync(path.join(__dirname,"assets","icons",name+".svg"));}catch{}_pIcon.set(name,b);}
+    if(_pIcon.get(name))return _pIcon.get(name);
+  }
+  return null;
+}
+async function priceLogoBuf(coin,url,kind){
+  if(kind!=="web"){
+    const b=priceIconBuf(coin);if(b)return b;
+    const k=PRICE_LOCAL[coin];
+    return k?mmEmoPng(k)||null:null;
+  }
   if(typeof url!=="string"||!/^https:\/\//i.test(url))return null;
   const hit=_pImg.get(url);
   if(hit&&Date.now()-hit.ts<(hit.buf?24*3600*1000:10*60*1000))return hit.buf;
@@ -10941,120 +10964,125 @@ async function priceLogoBuf(coin,url){
 }
 // The picture ready to draw, and how: "full" (it brings its own round background), or a transparent one that sits on a light disc (a dark logo) or a dark disc (the rest). null = draw initials instead.
 async function priceLogo(lib,coin,url){
-  try{
-    const buf=await priceLogoBuf(coin,url);
-    if(!buf)return null;
-    const img=await lib.loadImage(buf);
-    if(!(img.width>=8&&img.height>=8))return null;
-    const n=32,c=lib.createCanvas(n,n),g=c.getContext("2d");g.drawImage(img,0,0,n,n);
-    const px=g.getImageData(0,0,n,n).data;let inside=0,solid=0,lum=0,seen=0;
-    for(let y=0;y<n;y++)for(let x=0;x<n;x++){
-      const i=(y*n+x)*4,a=px[i+3],dx=x+0.5-n/2,dy=y+0.5-n/2;
-      if(dx*dx+dy*dy<=n*n/4*0.8){inside++;if(a>200)solid++;}
-      if(a>128){lum+=(0.2126*px[i]+0.7152*px[i+1]+0.0722*px[i+2])/255;seen++;}
-    }
-    const own=inside>0&&solid/inside>0.9;
-    return {img,mode:own?"full":seen&&lum/seen<0.3?"light":"dark"};
-  }catch{return null;}
+  for(const kind of ["icon","web"]){                                          // (the built-in picture first; one that cannot be drawn falls through to the next)
+    try{
+      const buf=await priceLogoBuf(coin,url,kind);
+      if(!buf)continue;
+      const img=await lib.loadImage(buf);
+      if(!(img.width>=8&&img.height>=8))continue;
+      const n=32,c=lib.createCanvas(n,n),g=c.getContext("2d");g.drawImage(img,0,0,n,n);
+      const px=g.getImageData(0,0,n,n).data;let inside=0,solid=0,lum=0,seen=0;
+      for(let y=0;y<n;y++)for(let x=0;x<n;x++){
+        const i=(y*n+x)*4,a=px[i+3],dx=x+0.5-n/2,dy=y+0.5-n/2;
+        if(dx*dx+dy*dy<=n*n/4*0.8){inside++;if(a>200)solid++;}
+        if(a>128){lum+=(0.2126*px[i]+0.7152*px[i+1]+0.0722*px[i+2])/255;seen++;}
+      }
+      const own=inside>0&&solid/inside>0.9;
+      return {img,mode:own?"full":seen&&lum/seen<0.3?"light":"dark"};
+    }catch{}
+  }
+  return null;
 }
-// The background, like the Konvert banner: black, a gradient of the colour of the move in two corners, and a purple line that sweeps round each corner (a bright core, the line, a soft light round it). The whole picture is one rounded block, so it reads the same on a light or a dark Discord.
-function priceBackdrop(ctx,W,H,S,M){
+// The background: dark, with the colour of the move spread over it as a soft gradient (green when the coin is up, a cool red when it is down, the Konvert navy when flat or unknown), a glow round the logo, a faint light in the
+// top right corner and a hair-thin edge. The whole picture is one rounded block, so it reads the same on a light or a dark Discord. L = where the logo is {mx,my,R}.
+function priceBackdrop(ctx,W,H,S,M,L){
   const al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
-  ctx.save();ctx.beginPath();ctx.roundRect(0,0,W,H,30);ctx.clip();
-  ctx.fillStyle="#030208";ctx.fillRect(0,0,W,H);
-  const haze=(x,y,r,c,a)=>{const g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,al(c,a));g.addColorStop(0.55,al(c,a*0.3));g.addColorStop(1,al(c,0));ctx.fillStyle=g;ctx.fillRect(0,0,W,H);};
-  haze(0,0,420,M.wash,0.95);haze(W,H,380,M.wash,0.8);haze(114,166,210,M.glow,0.16);
-  // a sweep is a curve [x0,y0, x1,y1, x2,y2, x3,y3]; a = how bright; it fades towards both ends
-  const sweep=(c,a)=>{
-    const line=(w,col,k,blur)=>{
-      const g=ctx.createLinearGradient(c[0],c[1],c[6],c[7]);
-      g.addColorStop(0,al(col,0));g.addColorStop(0.3,al(col,0.75*k));g.addColorStop(0.62,al(col,k));g.addColorStop(1,al(col,0.35*k));
-      ctx.save();ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.bezierCurveTo(c[2],c[3],c[4],c[5],c[6],c[7]);
-      ctx.lineWidth=w;ctx.lineCap="round";ctx.strokeStyle=g;
-      if(blur){ctx.shadowColor=al(PRICE_BRAND.glow,0.95);ctx.shadowBlur=blur*S;}
-      ctx.stroke();ctx.restore();
-    };
-    line(8,PRICE_BRAND.glow,0.5*a,26);line(2,PRICE_BRAND.line,a);line(0.9,PRICE_BRAND.core,a);
-  };
-  sweep([-6,117,76,88,152,47,222,-4],1);sweep([-15,100,67,71,143,30,213,-21],0.3);
-  sweep([660,382,689,341,725,308,768,282],1);sweep([668,398,697,357,733,324,776,298],0.3);
+  ctx.save();ctx.beginPath();ctx.roundRect(0,0,W,H,PRICE_R);ctx.clip();
+  const base=ctx.createLinearGradient(0,0,W,H);base.addColorStop(0,M.bg[0]);base.addColorStop(0.55,M.bg[1]);base.addColorStop(1,M.bg[2]);
+  ctx.fillStyle=base;ctx.fillRect(0,0,W,H);
+  const haze=(x,y,r,c,a)=>{const g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,al(c,a));g.addColorStop(0.5,al(c,a*0.35));g.addColorStop(1,al(c,0));ctx.fillStyle=g;ctx.fillRect(0,0,W,H);};
+  haze(L.mx,L.my,L.R*2.7,M.glow,0.3);haze(W,H,W*0.5,M.wash,0.24);haze(0,H,W*0.34,M.wash,0.12);
+  const lg=ctx.createLinearGradient(W*0.9,0,W,H*0.34);lg.addColorStop(0,"rgba(255,255,255,0.04)");lg.addColorStop(1,"rgba(255,255,255,0)");
+  ctx.beginPath();ctx.moveTo(W*0.845,0);ctx.lineTo(W,0);ctx.lineTo(W,H*0.4);ctx.closePath();ctx.fillStyle=lg;ctx.fill();
   ctx.restore();
+  ctx.save();ctx.beginPath();ctx.roundRect(0.5,0.5,W-1,H-1,PRICE_R);ctx.lineWidth=1;ctx.strokeStyle="rgba(255,255,255,0.08)";ctx.stroke();ctx.restore();
 }
 // Draws the card; null when a number is too long to fit. With later=true the picture is left on the canvas (cv) to be packed as a PNG without holding the bot up (packing is most of the time).
 function priceRender(lib,d,later){
   const S=PRICE_SCALE,W=PRICE_W,H=PRICE_H,C=PRICE_COL,cv=lib.createCanvas(W*S,H*S),ctx=cv.getContext("2d");
   ctx.scale(S,S);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
-  const st=d.stats,tone=st.dir>0?C.up:st.dir<0?C.down:C.flat,mood=PRICE_MOOD[st.dir>0?"up":st.dir<0?"down":"flat"],boxes={};
+  const st=d.stats,M=PRICE_MOOD[st.dir>0?"up":st.dir<0?"down":"flat"],tone=st.dir===0?C.dim:M.tone,boxes={};
+  const al=(c,a)=>c+Math.round(Math.min(1,Math.max(0,a))*255).toString(16).padStart(2,"0");
   const font=(w,px)=>`${px}px KxInter${w}`;
   const width=(txt,wt,px)=>{ctx.font=font(wt,px);return ctx.measureText(txt).width;};
   const fit=(txt,maxW,wt,from,to)=>{for(let px=from;px>=to;px-=0.5){if(width(txt,wt,px)<=maxW)return px;}return to;};
   const clip=(txt,maxW,wt,px)=>{if(width(txt,wt,px)<=maxW)return txt;let t=txt;while(t.length>1&&width(t+"…",wt,px)>maxW)t=t.slice(0,-1);return t.trimEnd()+"…";};
   const text=(txt,x,y,wt,px,col,align)=>{ctx.font=font(wt,px);ctx.fillStyle=col;ctx.textAlign=align||"left";ctx.textBaseline="alphabetic";ctx.fillText(txt,x,y);};
-  priceBackdrop(ctx,W,H,S,mood);
-  const cx=16,cy=16,cw=W-32,ch=300;                          // (the part above the footer: 16 in from the edges, 300 high)
+  const triangle=(x,y,w,h,up,col)=>{ctx.beginPath();if(up){ctx.moveTo(x,y+h);ctx.lineTo(x+w,y+h);ctx.lineTo(x+w/2,y);}else{ctx.moveTo(x,y);ctx.lineTo(x+w,y);ctx.lineTo(x+w/2,y+h);}ctx.closePath();ctx.fillStyle=col;ctx.fill();};
+  const L={mx:196,my:170,R:96};
+  priceBackdrop(ctx,W,H,S,M,L);
 
-  // the logo, in a circle with a ring of the colour of the move
-  const D=136,lx=cx+30,ly=cy+(ch-D)/2,mx=lx+D/2,my=ly+D/2;
-  ctx.save();ctx.beginPath();ctx.arc(mx,my,D/2,0,Math.PI*2);ctx.closePath();ctx.clip();
+  // the logo, in a circle with a thin lit edge, a glow, and a light on the floor under it
+  ctx.save();ctx.translate(L.mx,L.my+L.R+9);ctx.scale(1,0.15);const fg=ctx.createRadialGradient(0,0,0,0,0,L.R*0.95);fg.addColorStop(0,al(M.glow,0.55));fg.addColorStop(1,al(M.glow,0));ctx.fillStyle=fg;ctx.beginPath();ctx.arc(0,0,L.R*0.95,0,Math.PI*2);ctx.fill();ctx.restore();
+  const D=L.R*2,lx=L.mx-L.R,ly=L.my-L.R;
+  ctx.save();ctx.beginPath();ctx.arc(L.mx,L.my,L.R,0,Math.PI*2);ctx.closePath();ctx.clip();
   if(d.logo){
     const im=d.logo.img,full=d.logo.mode==="full",pad=full?0:D*0.15,box=D-2*pad,k=Math.min(box/im.width,box/im.height);
     if(!full){ctx.fillStyle=d.logo.mode==="light"?C.pale:C.disc;ctx.fillRect(lx,ly,D,D);}
-    ctx.drawImage(im,mx-im.width*k/2,my-im.height*k/2,im.width*k,im.height*k);
+    ctx.drawImage(im,L.mx-im.width*k/2,L.my-im.height*k/2,im.width*k,im.height*k);
   }else{                                                                       // (no picture of the coin: its first letters on a colour that belongs to the ticker)
     const hue=[...d.coin].reduce((a,c)=>(a*31+c.charCodeAt(0))%360,7),mg=ctx.createLinearGradient(lx,ly,lx+D,ly+D);
     mg.addColorStop(0,`hsl(${hue},68%,56%)`);mg.addColorStop(1,`hsl(${(hue+40)%360},70%,38%)`);ctx.fillStyle=mg;ctx.fillRect(lx,ly,D,D);
     const t=d.coin.slice(0,d.coin.length>4?3:4);let px=64;while(px>20&&width(t,700,px)>D*0.74)px-=2;
-    text(t,mx,my+px*0.35,700,px,"#ffffff","center");
+    text(t,L.mx,L.my+px*0.35,700,px,"#ffffff","center");
   }
+  const gs=ctx.createLinearGradient(lx,ly,lx+D*0.7,ly+D*0.8);gs.addColorStop(0,"rgba(255,255,255,0.16)");gs.addColorStop(0.55,"rgba(255,255,255,0)");ctx.fillStyle=gs;ctx.fillRect(lx,ly,D,D);   // (a little light from the top left, so the disc reads as a glossy coin)
   ctx.restore();
-  ctx.save();ctx.shadowColor=mood.glow+"e6";ctx.shadowBlur=14*S;ctx.beginPath();ctx.arc(mx,my,D/2+0.5,0,Math.PI*2);ctx.lineWidth=1.6;ctx.strokeStyle=mood.line+"c0";ctx.stroke();ctx.restore();
+  ctx.save();ctx.shadowColor=al(M.glow,0.85);ctx.shadowBlur=20*S;ctx.beginPath();ctx.arc(L.mx,L.my,L.R+0.5,0,Math.PI*2);ctx.lineWidth=1.8;ctx.strokeStyle=al(M.edge,0.75);ctx.stroke();ctx.restore();
 
-  const dx=lx+D+28;                                        // the vertical line (it fades at both ends), and the right side
-  const vl=ctx.createLinearGradient(0,cy+30,0,cy+ch-30);vl.addColorStop(0,"rgba(255,255,255,0)");vl.addColorStop(0.5,"rgba(255,255,255,0.22)");vl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=vl;ctx.fillRect(dx,cy+30,1,ch-60);
-  const x0=dx+28,x1=cx+cw-30,rw=x1-x0;
+  // the vertical line between the logo and the figures (it fades at both ends), and where the right side starts and ends
+  const vl=ctx.createLinearGradient(0,50,0,282);vl.addColorStop(0,"rgba(255,255,255,0)");vl.addColorStop(0.5,"rgba(255,255,255,0.18)");vl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=vl;ctx.fillRect(336,50,1,232);
+  const x0=369,x1=W-58,rw=x1-x0;
 
   // the ticker, the coin's name, "Price", the price
-  const sp=fit(d.coin,rw,700,40,24);text(d.coin,x0,cy+62,700,sp,C.text);
-  if(d.name&&d.name.toLowerCase()!==d.coin.toLowerCase()){const nx=x0+width(d.coin,700,sp)+14,room=x1-nx;if(room>60){const np=fit(d.name,room,400,22,16);text(clip(d.name,room,400,np),nx,cy+62,400,np,C.dim);}}
-  text("Price",x0,cy+98,400,20,C.dim);
-  const ptxt=`$${fmtPrice(st.usd)}`,usdW=px=>width("USD",600,px*0.44)+px*0.2;
-  let pp=64;while(pp>30&&width(ptxt,700,pp)+usdW(pp)>rw)pp-=1;
+  const tp=fit(d.coin,rw*0.62,700,52,30);text(d.coin,x0,96,700,tp,C.text);
+  boxes.ticker={x:x0,y:96-tp*0.74,w:width(d.coin,700,tp),h:tp*0.74};
+  if(d.name&&d.name.toLowerCase()!==d.coin.toLowerCase()){const nx=x0+boxes.ticker.w+26,room=x1-nx;if(room>60){const np=fit(d.name,room,400,26,16),nt=clip(d.name,room,400,np);text(nt,nx,96,400,np,C.dim);boxes.name={x:nx,y:96-np*0.74,w:width(nt,400,np),h:np*0.74};}}
+  text("Price",x0,140,400,25,C.dim);boxes.label={x:x0,y:140-25*0.74,w:width("Price",400,25),h:25*0.74};
+  if(d.stale)text(`Last known price, ${d.age} min old`,x1,140,400,18.5,C.warn,"right");
+  const ptxt=`$${fmtPrice(st.usd)}`,usdPx=px=>Math.round(px*0.44),usdW=px=>width("USD",600,usdPx(px))+px*0.2;
+  let pp=78;while(pp>34&&width(ptxt,700,pp)+usdW(pp)>rw)pp-=1;
   if(width(ptxt,700,pp)+usdW(pp)>rw)return null;                          // (a number too long for the card: the embed is used)
-  text(ptxt,x0,cy+166,700,pp,C.text);text("USD",x0+width(ptxt,700,pp)+pp*0.2,cy+166,600,Math.round(pp*0.44),C.dim);
-  const hl=ctx.createLinearGradient(x0,0,x1,0);hl.addColorStop(0,"rgba(255,255,255,0.22)");hl.addColorStop(1,"rgba(255,255,255,0.04)");ctx.fillStyle=hl;ctx.fillRect(x0,cy+190,rw,1);
+  text(ptxt,x0,215,700,pp,C.text);text("USD",x0+width(ptxt,700,pp)+pp*0.2,215,600,usdPx(pp),C.dim);
+  boxes.price={x:x0,y:215-pp*0.74,w:width(ptxt,700,pp),h:pp*0.74};boxes.usd={x:x0+boxes.price.w+pp*0.2,y:215-usdPx(pp)*0.74,w:width("USD",600,usdPx(pp)),h:usdPx(pp)*0.74};
 
-  // the three figures: a small label over a value. The change is in the colour of the move: amount, arrow, (percent).
-  const labs=["24H Change","24H High","24H Low"],LP=17,gap=24;
+  // the pill that holds the change: an arrow, the dollar amount, a thin line, the percent (when the change is not known it says so)
+  const pct=st.pct===null?"—":`(${priceSigned(st)})`,arrow=st.pct!==null&&st.dir!==0;
+  let amt=st.pct===null?"":st.dir===0?"$0.00":`$${fmtPrice(st.amt)}`;
+  const pillY=242,pillH=46;
+  const pillBits=(pf,withAmt)=>{const a=arrow?pf*0.66:0,g1=arrow?pf*0.48:0,aw=withAmt&&amt?width(amt,700,pf):0,sp=aw?pf*0.62+1.5+pf*0.58:0,pw=width(pct,700,pf),padL=pf*0.74,padR=pf*0.66;return {a,g1,aw,sp,pw,padL,padR,w:padL+a+g1+aw+sp+pw+padR};};
+  let pf=29,showAmt=!!amt;while(pf>17&&pillBits(pf,showAmt).w>rw)pf-=0.5;
+  if(pillBits(pf,showAmt).w>rw&&showAmt){showAmt=false;pf=29;while(pf>17&&pillBits(pf,false).w>rw)pf-=0.5;}      // (a very long number: the dollar amount goes, the percent stays)
+  const pb=pillBits(pf,showAmt);
+  if(pb.w>rw)return null;
+  ctx.beginPath();ctx.roundRect(x0,pillY,pb.w,pillH,pillH/2);ctx.fillStyle=al(M.fill,st.dir===0?0.75:0.88);ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle=al(M.line,0.75);ctx.stroke();
+  const pty=pillY+pillH/2+pf*0.364;let px=x0+pb.padL;
+  if(arrow){triangle(px,pty-pf*0.364-pf*0.25,pb.a,pf*0.5,st.dir>0,tone);px+=pb.a+pb.g1;}
+  if(showAmt){text(amt,px,pty,700,pf,tone);px+=pb.aw+pf*0.62;ctx.fillStyle=al(M.line,0.9);ctx.fillRect(px,pillY+pillH/2-pf*0.5,1.5,pf);px+=1.5+pf*0.58;}
+  text(pct,px,pty,700,pf,st.pct===null?C.dim:tone);
+  boxes.pill={x:x0,y:pillY,w:pb.w,h:pillH};
+
+  // a thin line across, and under it three figures: a small label over a value. The change is in the colour of the move: amount, arrow, (percent).
+  const hl=ctx.createLinearGradient(60,0,W-60,0);hl.addColorStop(0,"rgba(255,255,255,0)");hl.addColorStop(0.1,"rgba(255,255,255,0.17)");hl.addColorStop(0.9,"rgba(255,255,255,0.17)");hl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=hl;ctx.fillRect(60,313,W-120,1);
+  const labs=["24H Change","24H High","24H Low"],LP=19.5,GMIN=26,xa=82,span=W-164,ly1=347,ly2=386;
   const hiT=st.hi===null?"—":`$${fmtPrice(st.hi)}`,loT=st.lo===null?"—":`$${fmtPrice(st.lo)}`;
-  const chPct=st.pct===null?"—":`(${priceSigned(st)})`,arrow=st.pct!==null&&st.dir!==0;
-  let chAmt=st.pct===null?"":st.dir===0?"$0.00":`$${fmtPrice(st.amt)}`;
-  const chW=px=>(chAmt?width(chAmt,600,px)+px*0.3:0)+(arrow?px*0.5+px*0.3:0)+width(chPct,600,px);
-  const cols=px=>[Math.max(chW(px),width(labs[0],400,LP)),Math.max(width(hiT,600,px),width(labs[1],400,LP)),Math.max(width(loT,600,px),width(labs[2],400,LP))];
-  const need=px=>cols(px).reduce((a,b)=>a+b,0)+gap*2;
-  let vp=25;while(vp>17&&need(vp)>rw)vp-=0.5;
-  if(need(vp)>rw&&chAmt){chAmt="";vp=25;while(vp>17&&need(vp)>rw)vp-=0.5;}      // (a very long number: the dollar amount goes, the percent stays)
-  if(need(vp)>rw)return null;
-  const cw3=cols(vp),c1=x0,c2=c1+cw3[0]+gap,c3=c2+cw3[1]+gap,ly1=cy+222,ly2=cy+258;
+  let chAmt=amt;
+  const chW=px=>(chAmt?width(chAmt,700,px)+px*0.34:0)+(arrow?px*0.5+px*0.34:0)+width(pct,700,px);
+  const cols=px=>[Math.max(chW(px),width(labs[0],400,LP)),Math.max(width(hiT,700,px),width(labs[1],400,LP)),Math.max(width(loT,700,px),width(labs[2],400,LP))];
+  const need=px=>cols(px).reduce((a,b)=>a+b,0)+GMIN*4;
+  let vp=32;while(vp>18&&need(vp)>span)vp-=0.5;
+  if(need(vp)>span&&chAmt){chAmt="";vp=32;while(vp>18&&need(vp)>span)vp-=0.5;}
+  if(need(vp)>span)return null;
+  const cw=cols(vp),sum=cw[0]+cw[1]+cw[2],gap=Math.min((span-sum)/4,64),c1=xa+(span-sum-gap*4)/2,s1=c1+cw[0]+gap,c2=s1+gap,s2=c2+cw[1]+gap,c3=s2+gap;
   text(labs[0],c1,ly1,400,LP,C.dim);text(labs[1],c2,ly1,400,LP,C.dim);text(labs[2],c3,ly1,400,LP,C.dim);
-  text(hiT,c2,ly2,600,vp,st.hi===null?C.dim:C.text);text(loT,c3,ly2,600,vp,st.lo===null?C.dim:C.text);
+  text(hiT,c2,ly2,700,vp,st.hi===null?C.dim:C.text);text(loT,c3,ly2,700,vp,st.lo===null?C.dim:C.text);
   let x=c1;
-  if(chAmt){text(chAmt,x,ly2,600,vp,tone);x+=width(chAmt,600,vp)+vp*0.3;}
-  if(arrow){
-    const aw=vp*0.5,ah=vp*0.42,ay=ly2-vp*0.36-ah/2;
-    ctx.beginPath();if(st.dir>0){ctx.moveTo(x,ay+ah);ctx.lineTo(x+aw,ay+ah);ctx.lineTo(x+aw/2,ay);}else{ctx.moveTo(x,ay);ctx.lineTo(x+aw,ay);ctx.lineTo(x+aw/2,ay+ah);}
-    ctx.closePath();ctx.fillStyle=tone;ctx.fill();x+=aw+vp*0.3;
-  }
-  text(chPct,x,ly2,600,vp,st.pct===null?C.dim:tone);
-  boxes.change={x:c1,y:ly2-vp,w:chW(vp),h:vp*1.2};boxes.high={x:c2,y:ly2-vp,w:cw3[1],h:vp*1.2};boxes.low={x:c3,y:ly2-vp,w:cw3[2],h:vp*1.2};
-
-  // the footer, under a thin line: a clock, who it is from, what to type, when the price was taken (amber when it is the last known one). It starts where the logo starts.
-  const fy=cy+ch+34,fp=17,fcol=d.stale?C.warn:C.foot,fx=lx;
-  const fl=ctx.createLinearGradient(fx,0,x1,0);fl.addColorStop(0,"rgba(255,255,255,0.14)");fl.addColorStop(1,"rgba(255,255,255,0.03)");ctx.fillStyle=fl;ctx.fillRect(fx,cy+ch+8,x1-fx,1);
-  ctx.save();ctx.translate(fx+8,fy-fp*0.36);ctx.strokeStyle=fcol;ctx.lineWidth=1.7;ctx.lineCap="round";
-  ctx.beginPath();ctx.arc(0,0,7,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(0,-3.6);ctx.lineTo(0,0);ctx.lineTo(3.2,2);ctx.stroke();ctx.restore();
-  const foot=["Konvert Exchange",d.stale?`Last known price, ${d.age} min old`:`Type /price ${d.coin} for more details`,d.time].filter(Boolean).join("  •  ");
-  text(foot,fx+26,fy,400,fit(foot,x1-fx-26,400,fp,11),fcol);
-  return {png:later?null:cv.toBuffer("image/png",PRICE_PNG),cv,w:W*S,h:H*S,boxes,info:{valueSize:vp,priceSize:pp,amount:!!chAmt,right:x1}};
+  if(chAmt){text(chAmt,x,ly2,700,vp,tone);x+=width(chAmt,700,vp)+vp*0.34;}
+  if(arrow){triangle(x,ly2-vp*0.364-vp*0.25,vp*0.5,vp*0.5,st.dir>0,tone);x+=vp*0.5+vp*0.34;}
+  text(pct,x,ly2,700,vp,st.pct===null?C.dim:tone);
+  for(const sx of [s1,s2]){const sl=ctx.createLinearGradient(0,331,0,397);sl.addColorStop(0,"rgba(255,255,255,0)");sl.addColorStop(0.5,"rgba(255,255,255,0.2)");sl.addColorStop(1,"rgba(255,255,255,0)");ctx.fillStyle=sl;ctx.fillRect(sx,331,1,66);}
+  boxes.change={x:c1,y:ly2-vp*0.74,w:chW(vp),h:vp*0.74};boxes.high={x:c2,y:ly2-vp*0.74,w:cw[1],h:vp*0.74};boxes.low={x:c3,y:ly2-vp*0.74,w:cw[2],h:vp*0.74};
+  return {png:later?null:cv.toBuffer("image/png",PRICE_PNG),cv,w:W*S,h:H*S,boxes,info:{valueSize:vp,priceSize:pp,pillSize:pf,tickerSize:tp,amount:!!chAmt,right:x1,seps:[s1,s2]}};
 }
 // The finished picture for a quote ({png, alt, boxes}), or null when no picture can be made (no library, or the numbers are too long for the card). The same quote is drawn once (kept for five minutes).
 const _pCard=new Map();
@@ -11066,7 +11094,7 @@ async function priceImage(coin,q,logoUrl){
   const ts=q.ts||Date.now(),stale=!!q.stale,age=Math.max(1,Math.round((Date.now()-ts)/60000));
   const key=[coin,st.usd,st.pct,st.hi,st.lo,priceName(q)||"",logoUrl||"",stale?age:0,Math.floor(ts/60000)].join("|"),hit=_pCard.get(key);
   if(hit&&Date.now()-hit.at<5*60*1000)return hit.v;
-  const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age,time:priceClock(ts,PRICE_TZ)},true);
+  const out=priceRender(lib,{coin,name:priceName(q),stats:st,logo:await priceLogo(lib,coin,logoUrl),stale,age},true);
   if(!out)return null;
   const v={png:await out.cv.encode("png",PRICE_PNG),alt:priceAlt(coin,q),boxes:out.boxes,info:out.info};
   if(_pCard.size>=40)_pCard.delete(_pCard.keys().next().value);
@@ -11101,12 +11129,12 @@ async function priceSend(send,coin,q,logoUrl,canFiles){
 }
 // For /pricecheck and the startup log: asks every source about a coin on its own, without the cache, and says how each one answered
 async function priceDiagnose(coin){
-  const sym=_symOf(coin),ps=CANON[sym]||sym;
-  const rows=await Promise.all(PRICE_SOURCES.map(s=>_runSource(s,ps)));
+  const sym=_symOf(coin),ps=CANON[sym]||sym,asked=[ps,...(ALSO[sym]||[])];
+  const rows=await Promise.all(asked.flatMap((t,i)=>PRICE_SOURCES.map(async s=>{const r=await _runSource(s,t);return i?{...r,id:`${r.id}/${t}`}:r;})));      // (a coin that is asked about under two tickers shows the second one after the source's name)
   return {sym,rows,blend:_blend(rows.filter(r=>r.ok).map(r=>({id:r.id,tier:r.tier,q:r.q})))};
 }
 async function priceSelfCheck(){
-  for(const c of ["BTC","XMR"]){
+  for(const c of ["BTC","XMR","XAUT","TON"]){        // (v43: XAUT and TON are the two that were not answering, so the boot log shows how each source sees them)
     const r=await priceDiagnose(c);
     const ok=r.rows.filter(x=>x.ok).map(x=>x.id),bad=r.rows.filter(x=>!x.ok).map(x=>`${x.id} (${x.err})`);
     console.log(`[price] startup check ${c}: ${r.blend?`$${fmtPrice(r.blend.usd)} from ${ok.length} of ${r.rows.length} sources`:"NO PRICE"}  |  ok: ${ok.join(", ")||"none"}  |  failed: ${bad.join(", ")||"none"}`);
@@ -12619,10 +12647,8 @@ client.on(Events.MessageCreate,async message=>{
     }
     return;
   }
-  const match=message.content.trim().match(/^\$([A-Za-z]{2,10})$/i);
-  if(!match)return;
-  const coin=match[1].toUpperCase();
-  if(!isKnownCoin(coin))return;
+  const coin=dollarCoin(message.content);
+  if(!coin)return;
   const q=await quoteCoin(coin);
   if(!q){await message.reply(`Could not fetch **${coin}** price right now. Try again in a moment.`).catch(()=>{});return;}
   await priceSend(p=>message.reply(p),coin,q,await coinLogo(coin,q),priceCanAttach(message.channel)).catch(()=>{});
@@ -12787,7 +12813,7 @@ client.on(Events.InteractionCreate,async interaction=>{
         const sym=_symOf(interaction.options.getString("coin")||"XMR");
         if(!sym)return interaction.editReply({content:"Enter a coin ticker, for example XMR."});
         const r=await priceDiagnose(sym),answered=r.rows.filter(x=>x.ok).length;
-        const lines=r.rows.map(x=>x.ok?`ok    ${x.id.padEnd(13)} $${fmtPrice(x.q.usd)}  ${x.ms}ms`:`FAIL  ${x.id.padEnd(13)} ${String(x.err).replace(/`/g,"'")}`);
+        const lines=r.rows.map(x=>x.ok?`ok    ${x.id.padEnd(18)} $${fmtPrice(x.q.usd)}  ${x.ms}ms`:`FAIL  ${x.id.padEnd(18)} ${String(x.err).replace(/`/g,"'")}`);
         const logo=r.blend?await coinLogo(sym,r.blend):null;
         return interaction.editReply({embeds:[slim("Price check").setTitle(sym).setThumbnail(logo||IMG.LOGO).setDescription("```\n"+lines.join("\n")+"\n```")
           .addFields({name:"Price",value:r.blend?`**$${fmtPrice(r.blend.usd)}**  ·  ${r.blend.n} agree`:"**No source has this coin**",inline:true},{name:"Sources answering",value:`${answered} of ${r.rows.length}`,inline:true},{name:"Logo",value:logo||(r.blend?"None found (the Konvert logo is shown)":"—"),inline:false})
