@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v46";
+const BOT_VERSION="v47";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -2848,10 +2848,16 @@ async function mmGasFilter(assets){
   return out;
 }
 const _mmGasWarnAt=new Map();
+let _gfLowSet=new Set(),_gfLowTimer=null;
 function mmGasLow(chainKey,address){
   const now=Date.now();
   if(now-(_mmGasWarnAt.get(chainKey)||0)<60*60*1000)return;
   _mmGasWarnAt.set(chainKey,now);
+  if(gfWallet()){                                                    // v47: ONE notice for every chain that is low, with the one address that fixes all of them (chains reported within 15 seconds share it)
+    _gfLowSet.add(chainKey);
+    if(!_gfLowTimer){_gfLowTimer=setTimeout(()=>{_gfLowTimer=null;const l=[..._gfLowSet];_gfLowSet=new Set();gfNotice(l).catch(err=>console.error("[gas] notice:",err.message));},15000);if(_gfLowTimer.unref)_gfLowTimer.unref();}
+    return;
+  }
   const chain=MM_CHAINS[chainKey],coins=MM_ASSETS.filter(a=>a.chain===chainKey&&a.contract).map(a=>a.coin).join(" and ");
   mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Wallet Is Low On Gas")
     .setDescription(`The middleman wallet has too little ${chain.native} on **${chain.name}** to pay the network fee of a payout, so ${coins} on ${chain.name} is not offered right now.\n\nSend a small amount of ${chain.native} to:\n\`\`\`${address}\`\`\`\nIt is picked up within a minute.`).setTimestamp()]});
@@ -4324,14 +4330,16 @@ function mmGasPayload(rows){
   const state=r=>r.ok==null?"unknown":r.ok?"OK":"LOW",all=rows.length>0&&rows.every(r=>r.ok);
   const evm=rows.find(r=>MM_CHAINS[r.chain].family==="evm"),sol=rows.find(r=>r.chain==="sol");
   const hiddenList=rows.filter(r=>r.ok===false).flatMap(r=>MM_PICK_FULL.filter(k=>{const [c,ch]=k.split(":");return ch===r.chain&&(c==="USDT"||c==="USDC");}).map(k=>`${k.split(":")[0]} on ${MM_CHAINS[r.chain].name}`)).join(", ");
+  const gw=gfWallet();                                                                                                                                    // v47: with a gas wallet, ONE address funds every chain (no per-coin amounts, no Konvert Swap command to run)
   const low=rows.filter(r=>r.ok!==true),cmd=`/gasfund targets:${low.map(r=>`${r.coin}@${r.chain}:${r.addr}:${r.send}`).join(" ")}`;      // the command for Konvert Swap: coin@chain:address:amount, one entry per wallet that needs gas
-  const L=[...(MM_V5()?[all?kHero("Everything is funded"):kHero(`${rows.filter(r=>r.ok!==true).length} wallet${rows.filter(r=>r.ok!==true).length>1?"s":""} ${rows.filter(r=>r.ok!==true).length>1?"need":"needs"} gas`),""]:[]),rows.map(r=>`**${r.coin}** on ${r.name}  ·  ${r.bal==null?"?":r.bal.toFixed(4)}  ·  **${state(r)}**${r.ok===false?`  ·  send about ${r.send} ${r.coin}`:""}`).join("\n"),"",
-    ...(sol?[`Solana\n\`\`\`${sol.addr}\`\`\``]:[]),...(evm?[`Ethereum and BNB Chain (one address)\n\`\`\`${evm.addr}\`\`\``]:[]),
-    ...(low.length?["Konvert Swap: run this there. Send SOL and it swaps and pays each address by itself.",`\`\`\`${cmd}\`\`\``]:[]),
+  const L=[...(MM_V5()?[all?kHero("Everything is funded"):kHero(`${rows.filter(r=>r.ok!==true).length} wallet${rows.filter(r=>r.ok!==true).length>1?"s":""} ${rows.filter(r=>r.ok!==true).length>1?"need":"needs"} gas`),""]:[]),rows.map(r=>`**${r.coin}** on ${r.name}  ·  ${r.bal==null?"?":r.bal.toFixed(4)}  ·  **${state(r)}**${r.ok===false&&!gw?`  ·  send about ${r.send} ${r.coin}`:""}`).join("\n"),"",
+    ...(gw?[`**One address funds every chain**\n\`\`\`${gw.address}\`\`\`\nSend ETH, POL or AVAX there (BNB only for BNB Chain). I share it equally between every chain that is low and swap it myself with NEAR. About $1 per chain is plenty. \`$gas status\` shows where it is.`,""]:[]),
+    ...(!gw&&sol?[`Solana\n\`\`\`${sol.addr}\`\`\``]:[]),...(!gw&&evm?[`Ethereum and BNB Chain (one address)\n\`\`\`${evm.addr}\`\`\``]:[]),
+    ...(!gw&&low.length?["Konvert Swap: run this there. Send SOL and it swaps and pays each address by itself.",`\`\`\`${cmd}\`\`\``]:[]),
     ...(MM_V5()&&hiddenList?[`**Hidden from the coin picker until funded:** ${hiddenList}`,""]:[]),
     kNote(all?"Everything has enough. This channel closes by itself.":"This card updates by itself. The channel closes once everything is funded.")];
   const emb=mmKE(all?"ok":"warn").setTitle(all?"Gas Is Funded":"Fund The Middleman Gas").setDescription(L.join("\n")).setFooter(kFoot("Built-in server middleman bot")).setTimestamp();
-  const row=new ActionRowBuilder().addComponents(...(sol?[kBtn("mm_gascopy__sol","Copy Solana Address",ButtonStyle.Secondary)]:[]),...(evm?[kBtn("mm_gascopy__evm","Copy EVM Address",ButtonStyle.Secondary)]:[]),kBtn("mm_gasrefresh","Refresh",ButtonStyle.Secondary));
+  const row=new ActionRowBuilder().addComponents(...(gw?[kBtn("mm_gascopy__gas","Copy Gas Address",ButtonStyle.Primary)]:[]),...(sol?[kBtn("mm_gascopy__sol","Copy Solana Address",ButtonStyle.Secondary)]:[]),...(evm?[kBtn("mm_gascopy__evm","Copy EVM Address",ButtonStyle.Secondary)]:[]),kBtn("mm_gasrefresh","Refresh",ButtonStyle.Secondary));
   return {embeds:[emb],components:[row],all};
 }
 async function mmGasRun(message){
@@ -4366,10 +4374,500 @@ async function mmGasTick(){
   }else if(_mmMeta.gasOkAt){_mmMeta.gasOkAt=0;await mmSaveMeta();}
 }
 async function mmGasButton(interaction,parts){
-  if(parts[0]==="mm_gascopy")return interaction.reply({content:mmDepositAddress(parts[1]==="sol"?"sol":"eth")||"No address right now.",flags:64});
+  if(parts[0]==="mm_gascopy")return interaction.reply({content:(parts[1]==="gas"?(gfWallet()||{}).address:mmDepositAddress(parts[1]==="sol"?"sol":"eth"))||"No address right now.",flags:64});
   await interaction.deferUpdate().catch(()=>{});
   const {all,...payload}=mmGasPayload(await mmGasRows());
   if(interaction.message)await interaction.message.edit({content:null,...payload}).catch(()=>{});
+}
+// ── v47: ONE deposit pays for every chain that is low on gas ───────────────────────────────────────────────────
+// Before, every chain's notice asked for its own coin at the middleman address. Now the bot keeps a GAS WALLET of its own: a second Ethereum-family wallet worked out from the middleman key
+// (HMAC-SHA256 of the key over "konvert-gas|evm|0", so it can always be found again from the key), apart from every deal and from the middleman wallet, so nothing a client holds can be spent from it.
+// An owner sends ONE amount of ETH, POL, AVAX or BNB to its address, on any Ethereum-family network. The bot shares it equally between the chains whose middleman wallet is low on gas ($6 over 6
+// chains is $1 each, never more than the per-chain limit): the part for the chain the money sits on is sent straight to the middleman wallet, every other part is swapped by NEAR Intents (1Click, the
+// service Konvert Swap uses) into that chain's own coin and paid to the middleman wallet there. The gas wallet pays only those two kinds of address. Every step is written down BEFORE it is done
+// (the quote, the signed transaction), so a restart or a second copy of the bot never sends a part twice. What is not used stays in the gas wallet for the next time a chain runs low.
+const GF_END=new Set(["done","failed","skipped","stuck"]);
+const GF={
+  CAP:5,MIN:0.9,DAY:40,                             // dollars: the most one chain gets from one top-up · the least a part is worth sending · the most that leaves the gas wallet in 24 hours (owners can change the first and the last)
+  LOSS:0.35,FEE_SHARE:0.25,GAP:0.25,                // a swap that would give back under 65% of what goes in is refused · the network fee of sending a part must be under 25% of it · prices that disagree by more than 25% are refused
+  SLIP:200,WINDOW_MIN:30,                           // swap tolerance in basis points · minutes the swap's deposit address waits for the money
+  TICK_MS:60*1000,SCAN_MS:2*60*1000,SETTLE_MS:40*1000,STUCK_MS:3*60*60*1000,COOL_MS:6*60*60*1000,TRIES:2,
+  MONEY:["eth","base","arb","op","pol","avax","bsc"],           // where an owner can send the money (BNB Chain only ever pays BNB Chain: NEAR swaps that touch it start at $1,000)
+  API:()=>String(process.env.ONECLICK_API_URL||"https://1click.chaindefuser.com").replace(/\/+$/,""),
+};
+let _gfCfg=null;
+function gfSet(){
+  const g=_gfCfg=_gfCfg&&typeof _gfCfg==="object"?_gfCfg:{};
+  if(typeof g.on!=="boolean")g.on=process.env.GAS_FUND!=="0";
+  if(!(g.cap>0))g.cap=GF.CAP;
+  if(!(g.day>0))g.day=GF.DAY;
+  g.last=g.last&&typeof g.last==="object"?g.last:{};
+  g.fail=g.fail&&typeof g.fail==="object"?g.fail:{};
+  return g;
+}
+async function gfLoad(){const c=await MMDB.get("gas:cfg").catch(()=>null);if(c&&typeof c==="object")_gfCfg=c;return gfSet();}      // (read again before every pass: a second copy of the bot may have changed it)
+const gfSave=()=>MMDB.set("gas:cfg",gfSet());
+const gfWhy=m=>{const e=new Error(m);e.why=m;return e;};
+let _gfW=null;
+function gfWallet(){
+  const root=mmWallets().evm[0],libs=mmLibs();
+  if(!root||!libs)return null;
+  if(_gfW&&_gfW.root===root.address)return _gfW.w;
+  try{
+    const seed=crypto.createHmac("sha256",mmDepSecret("evm",root)).update("konvert-gas|evm|0").digest();
+    const wallet=new libs.ethers.Wallet("0x"+seed.toString("hex"));
+    _gfW={root:root.address,w:{address:wallet.address,wallet,src:"gas"}};
+    return _gfW.w;
+  }catch{return null;}
+}
+// ── the swap service (NEAR Intents 1Click: the same API, the same request shape as Konvert Swap) ──
+async function gfApi(method,pathPart,opts){
+  opts=opts||{};
+  const url=new URL(GF.API()+pathPart);
+  for(const [k,v] of Object.entries(opts.params||{}))if(v!=null&&v!=="")url.searchParams.set(k,v);
+  const headers={"content-type":"application/json"};
+  if(process.env.ONECLICK_JWT)headers.authorization="Bearer "+process.env.ONECLICK_JWT;
+  let last=null;
+  for(let a=1;a<=3;a++){
+    let r;
+    try{r=await fetch(url.toString(),{method,headers,body:opts.body?JSON.stringify(opts.body):undefined,signal:AbortSignal.timeout(opts.timeoutMs||15000)});}
+    catch(e){last=e;await _mmSleep(300*a);continue;}
+    if(r.status===429||r.status===503){_drop(r);last=new Error(`the swap service is busy (${r.status})`);await _mmSleep(500*a*a);continue;}
+    const text=await r.text();let j;
+    try{j=text?JSON.parse(text):{};}catch{throw new Error(`the swap service sent something unreadable (status ${r.status})`);}
+    if(!r.ok){const m=(j&&(j.message||j.error))||`status ${r.status}`,e=new Error(Array.isArray(m)?m.join("; "):String(m));e.status=r.status;e.api=true;throw e;}
+    return j;
+  }
+  throw last||new Error("the swap service did not answer");
+}
+let _gfTok={at:0,list:null};
+async function gfTokens(){
+  if(_gfTok.list&&Date.now()-_gfTok.at<10*60*1000)return _gfTok.list;
+  try{
+    const j=await gfApi("GET","/v0/tokens");
+    if(!Array.isArray(j)||!j.length)throw new Error("the swap service sent no coin list");
+    _gfTok={at:Date.now(),list:j};return j;
+  }catch(err){
+    if(_gfTok.list&&Date.now()-_gfTok.at<6*60*60*1000)return _gfTok.list;        // (a list a few hours old is good enough for prices and coin names: every quote is checked again before money moves)
+    throw err;
+  }
+}
+// A network's own coin as the swap service lists it: {assetId,decimals,price} or null (not listed, listed twice, or listed with other decimals than ours)
+async function gfCoin(chainKey){
+  const ch=MM_CHAINS[chainKey],syms=[ch.native,...(chainKey==="pol"?["MATIC"]:[])];
+  const hits=(await gfTokens()).filter(t=>t&&typeof t.assetId==="string"&&String(t.blockchain||"").toLowerCase()===chainKey&&!t.contractAddress&&syms.includes(String(t.symbol||"").toUpperCase())&&Number(t.decimals)===ch.decimals);
+  return hits.length===1?{assetId:hits[0].assetId,decimals:Number(hits[0].decimals),price:Number(hits[0].price)||0}:null;
+}
+async function gfPrice(chainKey){
+  const c=await gfCoin(chainKey).catch(()=>null);
+  if(c&&c.price>0)return c.price;
+  const p=await getPrice(MM_CHAINS[chainKey].native).catch(()=>null);
+  return p>0?p:null;
+}
+// ── what the wallets hold and what a chain needs ──
+// Same rule as mmGasReady (the wallet can pay two token payouts), with the numbers: {ok:true|false|null, bal, need}
+async function gfNeed(chainKey,address){
+  const ch=MM_CHAINS[chainKey];
+  try{
+    if(ch.family==="sol"){const r=await mmRpc("sol","getBalance",[address,{commitment:"confirmed"}],{timeoutMs:6000}),bal=BigInt(r.value);return {ok:bal>=MM_SOL_TOKEN_GAS,bal,need:MM_SOL_TOKEN_GAS};}
+    const [b,gp]=await Promise.all([mmRpc(chainKey,"eth_getBalance",[address,"latest"],{timeoutMs:6000}),mmRpc(chainKey,"eth_gasPrice",[],{timeoutMs:6000})]);
+    const need=BigInt(gp)*120000n*(ch.type2?5n:1n)/(ch.type2?4n:1n)*2n,bal=BigInt(b);
+    return {ok:bal>=need,bal,need};
+  }catch{return {ok:null,bal:0n,need:0n};}
+}
+async function gfBalances(){
+  const W=gfWallet();if(!W)return [];
+  return Promise.all(GF.MONEY.map(async k=>{try{return {chain:k,bal:BigInt(await mmRpc(k,"eth_getBalance",[W.address,"latest"],{timeoutMs:6000}))};}catch{return {chain:k,bal:null};}}));
+}
+// The chains whose middleman wallet pays token payouts from its own gas: an enabled network, with a token on it, and a wallet of the bot's own (not a watch-only address)
+function gfTargets(){
+  const out=[];
+  for(const k of Object.keys(MM_CHAINS)){
+    const ch=MM_CHAINS[k];if(ch.family==="utxo")continue;
+    if(!MM_ASSETS.some(a=>a.chain===k&&a.contract))continue;
+    const addr=mmDepositAddress(k);if(!addr||!mmSigner(k,addr))continue;
+    out.push({chain:k,addr});
+  }
+  return out;
+}
+// The network fee of one plain transfer from the gas wallet (with the cushions mmSendEvm uses), or throws
+async function gfFee(ck,from,to){
+  const chain=MM_CHAINS[ck],m=chain.feeMult||[1,1],gp=BigInt(await mmRpc(ck,"eth_gasPrice",[],{timeoutMs:6000}));
+  const price=gp*(chain.type2?5n:11n)/(chain.type2?4n:10n);
+  let gasLimit=21000n;
+  try{const est=BigInt(await mmRpc(ck,"eth_estimateGas",[{from,to,value:"0x1"}],{timeoutMs:6000}));if(est>21000n)gasLimit=est*12n/10n;}catch{}
+  if(price<=0n)throw new Error("no fee price");
+  return gasLimit*price*BigInt(m[0])/BigInt(m[1]);
+}
+// ── the books: what went out, what is on its way ──
+async function gfJobs(){return (await MMDB.list("gas:j:")).map(x=>x[1]).filter(j=>j&&Array.isArray(j.legs));}
+async function gfSpent24h(jobs){
+  const since=Date.now()-24*3600*1000;let usd=0;
+  for(const j of jobs||await gfJobs())for(const l of j.legs)if(l.tx&&(l.tx.at||j.at)>=since)usd+=Number(l.usd)||0;
+  return usd;
+}
+async function gfBusy(jobs){
+  const s=new Set(),now=Date.now();
+  for(const j of jobs||await gfJobs())for(const l of j.legs)if(!GF_END.has(l.state)||(l.state==="stuck"&&now-((l.tx&&l.tx.at)||j.at)<24*3600*1000))s.add(l.to);
+  return s;
+}
+function gfDone(chain){const g=gfSet();g.last[chain]=Date.now();delete g.fail[chain];gfSave().catch(()=>{});}
+function gfFailed(chain){const g=gfSet(),now=Date.now();g.fail[chain]=[...(g.fail[chain]||[]).filter(x=>now-x<24*3600*1000),now];gfSave().catch(()=>{});}
+// ── the plan: which chains, how much each ──
+// B = what the gas wallet holds on chain C. The chains that are low (the neediest first) share it equally; each part is at least GF.MIN and at most the cap, and the fee of sending it comes on top.
+async function gfPlan(C,B){
+  const g=gfSet(),W=gfWallet(),skipped=[],cands=[],chC=MM_CHAINS[C],dec=chC.decimals,now=Date.now();
+  const pC=await gfPrice(C);
+  if(!(pC>0))return {legs:[],skipped,why:`I have no price for ${chC.native} right now`};
+  const targets=gfTargets();
+  if(!targets.length)return {legs:[],skipped,why:"the bot has no wallet of its own to fund"};
+  const jobs=await gfJobs(),busy=await gfBusy(jobs);
+  for(const t of targets){
+    const nm=MM_CHAINS[t.chain].name;
+    if(busy.has(t.chain)){skipped.push({chain:t.chain,why:"a top-up for it is already on its way"});continue;}
+    if((g.fail[t.chain]||[]).filter(x=>now-x<24*3600*1000).length>=GF.TRIES){skipped.push({chain:t.chain,why:"two top-ups for it failed today, so I stopped (an owner should look)"});continue;}
+    const st=await gfNeed(t.chain,t.addr);
+    if(st.ok===true)continue;
+    if(st.ok===null){skipped.push({chain:t.chain,why:`${nm} could not be asked`});continue;}
+    if(now-(g.last[t.chain]||0)<GF.COOL_MS){skipped.push({chain:t.chain,why:"it was topped up a few hours ago and is still low: fees there are high right now"});continue;}
+    if(t.chain!==C){
+      if(C==="bsc"||t.chain==="bsc"){skipped.push({chain:t.chain,why:"a swap that touches BNB Chain needs $1,000 or more at NEAR: send BNB on BNB Chain for it instead"});continue;}
+      const [a,b]=await Promise.all([gfCoin(C).catch(()=>null),gfCoin(t.chain).catch(()=>null)]);
+      if(!a||!b){skipped.push({chain:t.chain,why:"the swap service does not list it right now"});continue;}
+    }
+    cands.push({...t,ratio:Number(st.bal)/Math.max(1,Number(st.need))});
+  }
+  if(!cands.length)return {legs:[],skipped,why:skipped.length?"nothing could be funded":"every chain has enough gas"};
+  cands.sort((a,b)=>a.ratio-b.ratio);
+  let fee0;
+  try{fee0=await gfFee(C,W.address,mmDepositAddress(C)||W.address);}catch{return {legs:[],skipped,why:`${chC.name} could not be asked for its fee`};}
+  const fee=fee0*11n/10n,room=g.day-(await gfSpent24h(jobs)),usdOf=raw=>Number(raw)/10**dec*pC,feeUsd=usdOf(fee),balUsd=usdOf(B);
+  let k=cands.length,perUsd=0;
+  for(;k>=1;k--){
+    perUsd=Math.min(g.cap,(balUsd-k*feeUsd)/k,room/k);
+    if(perUsd>=GF.MIN&&feeUsd<=perUsd*GF.FEE_SHARE)break;
+  }
+  if(k<1){
+    const need=Math.max(GF.MIN,feeUsd/GF.FEE_SHARE);                                // the smallest part that is worth sending AND whose fee is under a quarter of it
+    const why=room<GF.MIN?`the daily limit (${fmtUSD(g.day)}) is used up`:need>GF.MIN?`the network fee on ${chC.name} (${fmtUSD(feeUsd)}) is too high for a part this small: it would need ${fmtUSD(need)} per chain and ${fmtUSD(balUsd)} is there`:`${fmtUSD(balUsd)} is too little (each chain needs about ${fmtUSD(GF.MIN)})`;
+    return {legs:[],skipped,why};
+  }
+  let share=BigInt(Math.floor(perUsd/pC*10**dec));
+  while(share>0n&&BigInt(k)*(share+fee)>B)share-=share/1000n+1n;
+  if(share<=0n)return {legs:[],skipped,why:"too little"};
+  const legs=cands.slice(0,k).map((t,i)=>({i,to:t.chain,addr:t.addr,kind:t.chain===C?"direct":"swap",valueRaw:share.toString(),feeRaw:fee.toString(),usd:usdOf(share),state:"new"}));
+  for(const t of cands.slice(k))skipped.push({chain:t.chain,why:"not enough money for it yet"});
+  return {legs,skipped,price:pC};
+}
+// ── a swap's quote, checked before a cent moves ──
+async function gfQuote(job,leg){
+  const W=gfWallet(),from=await gfCoin(job.chain).catch(()=>null),to=await gfCoin(leg.to).catch(()=>null);
+  if(!from||!to)throw gfWhy("the swap service does not list this pair right now");
+  const planned=BigInt(leg.valueRaw);
+  const body={dry:false,swapType:"FLEX_INPUT",slippageTolerance:GF.SLIP,originAsset:from.assetId,depositType:"ORIGIN_CHAIN",destinationAsset:to.assetId,amount:planned.toString(),
+    recipient:leg.addr,recipientType:"DESTINATION_CHAIN",refundTo:W.address,refundType:"ORIGIN_CHAIN",deadline:new Date(Date.now()+GF.WINDOW_MIN*60*1000).toISOString(),quoteWaitingTimeMs:3000};
+  let res;
+  try{res=await gfApi("POST","/v0/quote",{body,timeoutMs:22000});}
+  catch(e){
+    if(e.api&&e.status<500)throw gfWhy(`NEAR said no: ${String(e.message).slice(0,140)}`);
+    throw e;                                                      // (the service did not answer, or had an error of its own: the next pass asks again)
+  }
+  const q=res&&res.quote,rq=res&&res.quoteRequest;
+  if(!q||typeof q.depositAddress!=="string")throw gfWhy("NEAR sent no deposit address");
+  const dep=q.depositAddress;
+  if(!/^0x[0-9a-fA-F]{40}$/.test(dep)||/^0x0{40}$/.test(dep)||dep.toLowerCase()===W.address.toLowerCase()||[...mmWallets().evm].some(w=>w.address.toLowerCase()===dep.toLowerCase()))throw gfWhy("NEAR sent a deposit address that does not look right, so nothing was sent");
+  let amountIn,amountOut;
+  try{amountIn=BigInt(q.amountIn);amountOut=BigInt(q.amountOut);}catch{throw gfWhy("NEAR's quote has no amounts, so nothing was sent");}
+  if(amountIn<planned*995n/1000n||amountIn>planned*1005n/1000n)throw gfWhy("NEAR asked for a different amount than planned, so nothing was sent");
+  const dl=Date.parse(q.deadline);
+  if(!(dl>Date.now()+10*60*1000))throw gfWhy("NEAR's deposit window is too short, so nothing was sent");
+  if(rq){                                                        // the quote says what it was made for: it must be what was asked
+    if(rq.recipient!=null&&String(rq.recipient).toLowerCase()!==String(leg.addr).toLowerCase())throw gfWhy("NEAR's quote is for another recipient, so nothing was sent");
+    if(rq.destinationAsset!=null&&rq.destinationAsset!==to.assetId)throw gfWhy("NEAR's quote is for another coin, so nothing was sent");
+    if(rq.originAsset!=null&&rq.originAsset!==from.assetId)throw gfWhy("NEAR's quote is paid in another coin, so nothing was sent");
+  }
+  const inUsd=Number(q.amountInUsd)>0?Number(q.amountInUsd):Number(amountIn)/10**from.decimals*from.price;
+  const outUsd=Number(q.amountOutUsd)>0?Number(q.amountOutUsd):Number(amountOut)/10**to.decimals*to.price;
+  if(!(inUsd>0)||!(outUsd>0))throw gfWhy("the quote has no dollar values to check, so nothing was sent");
+  if(Math.abs(inUsd-leg.usd)>leg.usd*GF.GAP)throw gfWhy("the swap service's prices disagree with mine, so nothing was sent");
+  if(outUsd<inUsd*(1-GF.LOSS))throw gfWhy(`the swap would lose too much (${fmtUSD(inUsd)} in, ${fmtUSD(outUsd)} out), so nothing was sent`);
+  return {depositAddress:dep,amountIn:amountIn.toString(),amountOut:amountOut.toString(),inUsd,outUsd,deadline:new Date(dl).toISOString()};
+}
+// ── sending: exactly valueRaw, the fee on top ──
+// job: {chainKey, signer:{address,wallet}, to, valueRaw, maxFeeRaw}. onSigned({hash,raw,nonce,feeRaw}) is awaited after signing and BEFORE broadcasting.
+async function gfSend(job,onSigned){
+  const {ethers}=mmLibs(),ck=job.chainKey,chain=MM_CHAINS[ck],wallet=job.signer.wallet,from=wallet.address;
+  return MMDB.lock("send:"+ck+":"+from.toLowerCase(),async()=>{
+    const [balHex,nonceHex,gpHex]=await Promise.all([mmRpc(ck,"eth_getBalance",[from,"latest"]),mmRpc(ck,"eth_getTransactionCount",[from,"pending"]),mmRpc(ck,"eth_gasPrice",[])]);
+    const value=BigInt(job.valueRaw),m=chain.feeMult||[1,1];
+    if(value<=0n)throw new MmError("short","nothing to send");
+    const price=BigInt(gpHex)*(chain.type2?5n:11n)/(chain.type2?4n:10n);
+    if(price<=0n)throw new MmError("rpc","the network sent no fee price");
+    let gasLimit=21000n,est;
+    try{est=BigInt(await mmRpc(ck,"eth_estimateGas",[{from,to:job.to,value:"0x"+value.toString(16)}]));}
+    catch(e){
+      if(e instanceof MmError)throw e;
+      if(/insufficient funds/i.test(String(e&&e.message)))throw new MmError("short","the gas wallet holds less than this part needs");
+      throw new MmError("rejected",String(e.message).slice(0,160));
+    }
+    if(est>21000n){gasLimit=est*12n/10n;if(gasLimit>150000n)throw new MmError("rejected","the receiving address needs too much gas to accept a transfer");}
+    const feeRaw=gasLimit*price*BigInt(m[0])/BigInt(m[1]);
+    if(job.maxFeeRaw!=null&&feeRaw>BigInt(job.maxFeeRaw))throw new MmError("fee","the network fee went up too much, so nothing was sent");
+    if(BigInt(balHex)<value+feeRaw)throw new MmError("short","the gas wallet holds less than this part needs");
+    const nonce=Number(BigInt(nonceHex));
+    let tx;
+    if(chain.type2){
+      let tip;try{tip=BigInt(await mmRpc(ck,"eth_maxPriorityFeePerGas",[]));}catch{tip=price/10n;}
+      if(tip>price)tip=price;if(tip<1n)tip=1n;
+      tx={type:2,chainId:chain.chainId,nonce,to:job.to,value,data:"0x",gasLimit,maxFeePerGas:price,maxPriorityFeePerGas:tip};
+    }else tx={type:0,chainId:chain.chainId,nonce,to:job.to,value,data:"0x",gasLimit,gasPrice:price};
+    const raw=await wallet.signTransaction(tx),hash=ethers.keccak256(raw);
+    await onSigned({hash,raw,nonce,feeRaw:feeRaw.toString()});
+    await mmBroadcastEvm(ck,raw,hash);
+    return {hash,...(await mmWaitEvm(ck,hash,MM_SEND_WAIT_MS))};
+  });
+}
+// ── one part, step by step (the job is written after every step) ──
+async function gfLegStep(job,leg){
+  const g=gfSet(),W=gfWallet(),ck=job.chain;
+  const save=()=>MMDB.set("gas:j:"+job.id,job);
+  const end=async(state,why)=>{leg.state=state;if(why)leg.why=why;leg.endAt=Date.now();await save();};
+  const landed=async()=>{leg.state=leg.kind==="direct"?"done":"swapping";leg.sentAt=Date.now();if(leg.kind==="direct"){leg.endAt=leg.sentAt;gfDone(leg.to);}await save();};
+  if(!W||W.address!==job.from)return;                                     // (another middleman key than the one this job started with: it waits)
+  if(leg.state==="new"||leg.state==="quoted"){
+    if(!g.on)return end("skipped","the funder was switched off before this part was sent");
+    const addr=mmDepositAddress(leg.to);                                  // the address it pays must still be the bot's own wallet
+    if(!addr||!mmSigner(leg.to,addr)||String(addr).toLowerCase()!==String(leg.addr).toLowerCase())return end("skipped","the middleman address for it changed");
+  }
+  if(leg.state==="new"){
+    const st=await gfNeed(leg.to,leg.addr);
+    if(st.ok===true)return end("skipped","it has enough gas now");
+    if(leg.kind==="swap"){
+      try{leg.quote=await gfQuote(job,leg);}
+      catch(err){if(err&&err.why){gfFailed(leg.to);return end("failed",err.why);}throw err;}
+    }
+    leg.state="quoted";await save();
+  }
+  if(leg.state==="quoted"){
+    if(leg.kind==="swap"&&Date.parse(leg.quote.deadline)-Date.now()<5*60*1000){delete leg.quote;leg.state="new";await save();return;}      // it waited too long (a restart): the next pass asks again
+    const to=leg.kind==="direct"?leg.addr:leg.quote.depositAddress,value=String(leg.kind==="direct"?leg.valueRaw:leg.quote.amountIn);
+    let r;
+    try{
+      r=await gfSend({chainKey:ck,signer:W,to,valueRaw:value,maxFeeRaw:(BigInt(value)*BigInt(Math.round(GF.FEE_SHARE*100))/100n).toString()},async s=>{
+        leg.tx={hash:s.hash,raw:s.raw,nonce:s.nonce,fee:s.feeRaw,to,value,at:Date.now()};leg.state="signed";await save();});
+    }catch(err){
+      if(leg.state==="signed"){                                          // signed: the next pass looks the transaction up, and sends it again only if it never arrived
+        if(err instanceof MmError&&(err.code==="unknown"||err.code==="rpc"))return;
+        gfFailed(leg.to);
+        return end("failed",err instanceof MmError&&err.code==="reverted"?"the transfer was refused on the network":`the network refused the transfer (${String(err.message).slice(0,80)})`);
+      }
+      if(err instanceof MmError&&(err.code==="short"||err.code==="fee"||err.code==="rejected"))return end("failed",err.message);
+      throw err;                                                         // (the network did not answer: the next pass tries again)
+    }
+    if(!r.confirmed)return;
+    return landed();
+  }
+  if(leg.state==="signed"){
+    const tx=leg.tx,rc=await mmRpc(ck,"eth_getTransactionReceipt",[tx.hash],{nullNext:true,timeoutMs:6000}).catch(()=>undefined);
+    if(rc===undefined)return;
+    if(rc){if(rc.status!=="0x1"){gfFailed(leg.to);return end("failed","the transfer was refused on the network");}return landed();}
+    if(leg.kind==="swap"&&Date.parse(leg.quote.deadline)<Date.now())return end("failed","the swap window ended before the transfer arrived, so it was not sent again");
+    try{await mmBroadcastEvm(ck,tx.raw,tx.hash);}
+    catch(err){
+      if(err instanceof MmError&&(err.code==="nonce"||err.code==="rejected"||err.code==="no_gas")){gfFailed(leg.to);return end("failed",`the network refused the transfer (${String(err.message).slice(0,80)})`);}
+      return;
+    }
+    let w;
+    try{w=await mmWaitEvm(ck,tx.hash,MM_SEND_WAIT_MS);}
+    catch(err){if(err instanceof MmError&&err.code==="reverted"){gfFailed(leg.to);return end("failed","the transfer was refused on the network");}return;}
+    if(w.confirmed)return landed();
+    if(Date.now()-tx.at>GF.STUCK_MS)return end("stuck","the transfer has not confirmed for 3 hours");
+    return;
+  }
+  if(leg.state==="swapping"){
+    let s;
+    try{s=await gfApi("GET","/v0/status",{params:{depositAddress:leg.quote.depositAddress},timeoutMs:12000});}
+    catch(err){
+      if(err&&err.api&&err.status===404)s={status:"PENDING_DEPOSIT"};
+      else{if(Date.now()-leg.sentAt>GF.STUCK_MS)return end("stuck","the swap service has not answered for hours");return;}
+    }
+    leg.ns=String((s&&s.status)||"");
+    if(leg.ns==="SUCCESS"){
+      const sd=(s&&s.swapDetails)||{};
+      leg.out=sd.amountOut!=null&&/^\d+$/.test(String(sd.amountOut))?String(sd.amountOut):leg.quote.amountOut;
+      gfDone(leg.to);
+      return end("done");
+    }
+    if(leg.ns==="REFUNDED"||leg.ns==="FAILED"){gfFailed(leg.to);return end("failed",leg.ns==="REFUNDED"?"NEAR could not finish the swap and paid the money back to the gas wallet":"NEAR could not finish the swap");}
+    if(Date.now()-leg.sentAt>GF.STUCK_MS||Date.now()>Date.parse(leg.quote.deadline)+2*3600*1000)return end("stuck","the swap has not finished");
+    return save();
+  }
+}
+async function gfAdvance(job){
+  const save=()=>MMDB.set("gas:j:"+job.id,job);
+  for(const leg of job.legs){
+    if(GF_END.has(leg.state))continue;
+    try{await gfLegStep(job,leg);}
+    catch(err){
+      leg.errs=(leg.errs||0)+1;
+      console.error(`[gas] ${job.id} ${leg.to}: ${err&&err.message}`);
+      if(leg.errs>=5&&(leg.state==="new"||leg.state==="quoted")){leg.state="failed";leg.why=`it kept failing (${String((err&&err.message)||"error").slice(0,100)})`;leg.endAt=Date.now();gfFailed(leg.to);}
+      await save().catch(()=>{});
+    }
+    if(leg.state==="new"||leg.state==="quoted"||leg.state==="signed")break;        // the next part waits until this one's transfer is in (one transaction number at a time)
+  }
+  if(job.legs.every(l=>GF_END.has(l.state))){
+    job.state="done";job.doneAt=Date.now();await save();
+    await gfFinish(job).catch(err=>console.error("[gas] summary:",err.message));
+  }else await save();
+}
+// ── telling the owners ──
+const gfAmt=(raw,dec)=>{if(!/^\d+$/.test(String(raw)))return "?";const s=mmFmtUnits(BigInt(raw),dec);const [w,f]=s.split(".");return f?`${w}.${f.slice(0,6)}`:w;};
+function gfSkipLines(skipped){return (skipped||[]).map(s=>`${MM_CHAINS[s.chain].name}: ${s.why}`);}
+async function gfFinish(job){
+  const L=[],okN=job.legs.filter(l=>l.state==="done").length,badN=job.legs.filter(l=>l.state==="failed"||l.state==="stuck").length;
+  for(const l of job.legs){
+    const ch=MM_CHAINS[l.to];
+    if(l.state==="done"){
+      const raw=l.kind==="direct"?l.valueRaw:(l.out||l.quote.amountOut),st=await gfNeed(l.to,l.addr);
+      L.push(`**${ch.name}**  ·  +${gfAmt(raw,ch.decimals)} ${ch.native} (about ${fmtUSD(l.usd)})${st.ok===false?"  ·  still low: fees there are high right now":""}`);
+    }else if(l.state==="skipped")L.push(`${ch.name}: skipped, ${l.why}`);
+    else L.push(`**${ch.name}**: ${l.state==="stuck"?"not finished":"failed"}, ${l.why||"no reason given"}`+(l.tx&&l.state!=="failed"?`  ·  [transfer](${MM_CHAINS[job.chain].tx}${l.tx.hash})`:""));
+  }
+  const left=gfWallet()?await gfBalances():[],keep=left.filter(b=>b.bal&&b.bal>0n);
+  let keepTxt="";
+  for(const b of keep){const p=await gfPrice(b.chain).catch(()=>null);if(p>0){const usd=Number(b.bal)/1e18*p;if(usd>=0.05)keepTxt+=`${keepTxt?", ":""}${fmtUSD(usd)} on ${MM_CHAINS[b.chain].name}`;}}
+  const skip=gfSkipLines(job.skipped);
+  const emb=mmKE(badN?"warn":"ok").setTitle(badN&&!okN?"Gas Top-Up Failed":badN?"Gas Top-Up Partly Done":"Gas Top-Up Done")
+    .setDescription([L.join("\n"),skip.length?`\n**Not funded**\n${skip.join("\n")}`:"",keepTxt?`\n${kNote(`Still in the gas wallet: ${keepTxt}.`)}`:"",badN?`\n${kNote("Money that was not swapped is back in the gas wallet. Nothing from a deal was touched.")}`:""].filter(Boolean).join("\n").slice(0,3900)).setTimestamp();
+  await mmAlertOwners({embeds:[emb]});
+  console.log(`[gas] ${job.id} finished: ${okN} funded, ${badN} failed, ${job.legs.length-okN-badN} skipped`);
+}
+const _gfNoted=new Map();
+function gfNote(key,title,text,tone){
+  const now=Date.now();
+  if(now-(_gfNoted.get(key)||0)<6*3600*1000)return;
+  _gfNoted.set(key,now);
+  mmAlertOwners({embeds:[mmKE(tone||"warn").setTitle(title).setDescription(String(text).slice(0,3900)).setTimestamp()]});
+}
+// ── the loop ──
+let _gfBusyNow=false,_gfScanAt=0;const _gfSeen=new Map();
+async function gfStart(C,plan,bal){
+  const W=gfWallet(),id="G"+Date.now().toString(36)+crypto.randomBytes(2).toString("hex");
+  const job={id,at:Date.now(),state:"run",chain:C,from:W.address,price:plan.price,bal:bal.toString(),legs:plan.legs,skipped:plan.skipped};
+  if(!(await MMDB.add("gas:j:"+id,job)))throw new Error("job id taken");
+  const names=job.legs.map(l=>MM_CHAINS[l.to].name),tot=job.legs.reduce((s,l)=>s+l.usd,0);
+  console.log(`[gas] ${id}: ${job.legs.length} part(s) of about ${fmtUSD(job.legs[0].usd)} from ${MM_CHAINS[C].name}: ${job.legs.map(l=>l.to+":"+l.kind).join(" ")}`);
+  const skip=gfSkipLines(job.skipped);
+  mmAlertOwners({embeds:[mmKE("brand").setTitle("Gas Top-Up Started").setDescription(`Found money in the gas wallet on **${MM_CHAINS[C].name}**. Sharing about **${fmtUSD(tot)}** equally: ${names.join(", ")} (about ${fmtUSD(job.legs[0].usd)} each).${skip.length?`\n\n**Not this time**\n${skip.join("\n")}`:""}\n\n${kNote("I tell you when it is done.")}`).setTimestamp()]});
+  await gfAdvance(job);
+  return job;
+}
+// Runs about every minute. opts.fund = an owner asked for it now (no waiting for a deposit to settle). Returns {started} or {why}.
+async function gfTick(opts){
+  opts=opts||{};
+  if(_gfBusyNow)return {why:"it is busy with a top-up right now"};
+  _gfBusyNow=true;
+  try{return await MMDB.lock("gf:run",()=>gfTickRun(opts));}
+  catch(err){if(err instanceof MmError&&err.code==="busy")return {why:"another copy of the bot is working on it"};throw err;}
+  finally{_gfBusyNow=false;}
+}
+async function gfTickRun(opts){
+  const g=await gfLoad(),W=gfWallet();
+  if(!W)return {why:"the gas wallet could not be made (the bot has no middleman key)"};
+  let jobs=await gfJobs();
+  for(const job of jobs.filter(j=>j.state==="run"))await gfAdvance(job);
+  jobs=await gfJobs();
+  if(jobs.some(j=>j.state==="run"))return {why:"a top-up is still running"};
+  if(!g.on)return {why:"the gas funder is off (`$gas on` turns it on)"};
+  const now=Date.now();
+  if(!opts.fund&&now-_gfScanAt<GF.SCAN_MS)return {why:"idle",idle:true};
+  _gfScanAt=now;
+  const dep=[];
+  for(const b of await gfBalances()){
+    if(b.bal==null||b.bal<=0n){_gfSeen.delete(b.chain);continue;}
+    const p=await gfPrice(b.chain);if(!(p>0))continue;
+    const usd=Number(b.bal)/10**MM_CHAINS[b.chain].decimals*p,prev=_gfSeen.get(b.chain),since=prev&&prev.bal===b.bal?prev.since:now;
+    _gfSeen.set(b.chain,{bal:b.bal,since});
+    if(usd<GF.MIN)continue;
+    dep.push({chain:b.chain,bal:b.bal,usd,ready:!!opts.fund||now-since>=GF.SETTLE_MS});
+  }
+  if(!dep.length)return {why:"the gas wallet holds nothing worth sending yet",idle:true};
+  const ready=dep.filter(d=>d.ready).sort((a,b)=>b.usd-a.usd);
+  if(!ready.length)return {why:"the deposit is still settling",idle:true};
+  let last=null;
+  for(const d of ready){
+    const plan=await gfPlan(d.chain,d.bal);
+    if(plan.legs.length){const job=await gfStart(d.chain,plan,d.bal);return {started:job.id,legs:job.legs.length};}
+    last={why:plan.why,skipped:plan.skipped,dep:d};
+  }
+  if(last){
+    const sk=gfSkipLines(last.skipped);
+    if(last.why==="every chain has enough gas")gfNote(`idle:${last.dep.chain}:${last.dep.bal}`,"Gas Wallet Is Funded",`The gas wallet holds about **${fmtUSD(last.dep.usd)}** on ${MM_CHAINS[last.dep.chain].name}. Every chain has enough gas right now, so I keep it for the next time one runs low.`,"ok");
+    else gfNote(`why:${last.dep.chain}:${last.dep.bal}:${last.why}`,"Gas Wallet: Nothing Sent",`The gas wallet holds about **${fmtUSD(last.dep.usd)}** on ${MM_CHAINS[last.dep.chain].name}, but ${last.why}.${sk.length?`\n\n${sk.join("\n")}`:""}\n\n${kNote("The money stays in the gas wallet. Nothing was spent.")}`);
+  }
+  return last||{why:"nothing to do"};
+}
+// ── the notice an owner gets when a chain is low (replaces the one-per-chain notices) ──
+async function gfNotice(seed){
+  const W=gfWallet(),low=new Set(seed);
+  try{for(const t of gfTargets()){if((await gfNeed(t.chain,t.addr)).ok===false)low.add(t.chain);}}catch{}
+  const keys=[...low],names=keys.map(k=>MM_CHAINS[k].name),list=names.length>1?`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`:names[0];
+  const bnb=low.has("bsc");
+  await mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Wallet Is Low On Gas")
+    .setDescription([`The middleman wallet has too little gas on **${list}** to pay a payout fee, so USDT and USDC there are not offered right now.`,"",
+      `Send **one** amount to this address. I share it equally between ${keys.length>1?"those chains":"that chain"} and swap it myself with NEAR:`,"```"+W.address+"```",
+      `Send ETH (on Ethereum, Base, Arbitrum or Optimism), POL or AVAX. About **$1 per chain** is plenty: $6 covers 6 chains.${bnb?" BNB Chain only takes BNB sent on BNB Chain.":""}`,"",
+      kNote("What is left over stays here for next time. Progress: `$gas status`")].join("\n")).setTimestamp()]});
+}
+// ── owner commands: $gas status · fund · on · off · cap <usd> · day <usd> · key ──
+const GF_USAGE="`$gas status`  ·  `$gas fund` (look now)  ·  `$gas on` / `$gas off`  ·  `$gas cap 5` (most per chain)  ·  `$gas day 40` (most per day)  ·  `$gas key` (DM)";
+async function gfStatus(){
+  const g=gfSet(),W=gfWallet();
+  if(!W)return {embeds:[mmKE("warn").setTitle("Gas Wallet").setDescription("The bot has no middleman key, so it has no gas wallet.").setTimestamp()]};
+  const L=[`**Send gas here** (one address, any of ETH / POL / AVAX / BNB):`,"```"+W.address+"```"],hold=[];
+  let total=0;
+  for(const b of await gfBalances()){
+    if(b.bal==null){hold.push(`${MM_CHAINS[b.chain].name}: could not be read`);continue;}
+    if(b.bal<=0n)continue;
+    const p=await gfPrice(b.chain).catch(()=>null),usd=p>0?Number(b.bal)/1e18*p:null;if(usd)total+=usd;
+    hold.push(`${MM_CHAINS[b.chain].name}: ${gfAmt(b.bal,18)} ${MM_CHAINS[b.chain].native}${usd!=null?` (about ${fmtUSD(usd)})`:""}`);
+  }
+  L.push(hold.length?`**Holds** about ${fmtUSD(total)}\n${hold.join("\n")}`:"**Holds** nothing yet.");
+  const lows=[];
+  for(const t of gfTargets()){const s=await gfNeed(t.chain,t.addr);lows.push(`${MM_CHAINS[t.chain].name}: ${s.ok===true?"enough":s.ok===false?"LOW":"could not be asked"}`);}
+  L.push(`**Middleman wallet gas**\n${lows.join("\n")}`);
+  const jobs=await gfJobs(),run=jobs.filter(j=>j.state==="run"),spent=await gfSpent24h(jobs);
+  L.push(`**Funder** ${g.on?"ON":"OFF"}  ·  most per chain ${fmtUSD(g.cap)}  ·  today ${fmtUSD(spent)} of ${fmtUSD(g.day)}`);
+  if(run.length)L.push(`**Running:** ${run.map(j=>`${j.id} (${j.legs.filter(l=>GF_END.has(l.state)).length} of ${j.legs.length} parts finished)`).join(", ")}`);
+  const lastJob=jobs.filter(j=>j.state==="done").sort((a,b)=>b.at-a.at)[0];
+  if(lastJob)L.push(`**Last:** ${new Date(lastJob.at).toISOString().slice(0,16).replace("T"," ")} UTC, ${lastJob.legs.filter(l=>l.state==="done").length} of ${lastJob.legs.length} parts funded`);
+  return {embeds:[mmKE(g.on?"brand":"warn").setTitle("Gas Wallet").setDescription(L.join("\n\n").slice(0,3900)).setTimestamp()]};
+}
+async function gfCommand(sp,uid,dm){
+  const sub=String(sp[0]||"").toLowerCase(),g=await gfLoad();
+  if(sub==="status"||sub==="help")return dm(sub==="help"?{content:GF_USAGE}:await gfStatus());
+  if(sub==="fund"){
+    await dm({content:"Looking at the gas wallet now."});
+    const r=await gfTick({fund:true});
+    return dm({content:r.started?`Started ${r.started}: ${r.legs} part${r.legs===1?"":"s"}. I tell you when it is done.`:`Nothing started: ${r.why}.`});
+  }
+  mmOwnersOnly(uid,"change the gas funder");
+  if(sub==="on"||sub==="off"){g.on=sub==="on";await gfSave();return dm({content:g.on?"The gas funder is **on**. It shares what the gas wallet holds between the chains that are low.":"The gas funder is **off**. Nothing more is sent from the gas wallet (a transfer already signed still finishes)."});}
+  if(sub==="cap"||sub==="day"){
+    const n=Number(String(sp[1]||"").replace(/[$,]/g,""));
+    if(!(n>=1&&n<=1000))throw new MmError("no",`Use \`$gas ${sub} ${sub==="cap"?"5":"40"}\` (dollars, from 1 to 1000).`);
+    if(sub==="cap")g.cap=n;else g.day=n;
+    await gfSave();
+    return dm({content:sub==="cap"?`No chain gets more than **${fmtUSD(n)}** from one top-up now.`:`No more than **${fmtUSD(n)}** leaves the gas wallet in 24 hours now.`});
+  }
+  if(sub==="key"){
+    const W=gfWallet();if(!W)throw new MmError("no","The bot has no middleman key, so it has no gas wallet.");
+    console.log(`[gas] the gas wallet key was shown to ${uid}`);
+    await mmKeysDm(uid,{embeds:[mmKE("warn").setTitle("Gas Wallet Key").setDescription(`**Anyone who has this key can move the gas wallet's money.** This message deletes itself in 15 minutes.\n\`${W.address}\`\n||\`${W.wallet.privateKey}\`||\n\n${kNote("It is worked out from the middleman key, so it is always found again from that key.")}`).setTimestamp()]});
+    return;
+  }
+  throw new MmError("no",GF_USAGE);
 }
 // ── the short info cards ──
 function mmCoinsShort(){
@@ -7775,7 +8273,7 @@ async function mmRoute(interaction,cid){
 // "$mm" asks (or brings the card back) · "$mm help" pings the owners · "we need mm" asks too · the receiving person pastes their address here · owners run the
 // whole deal with "$mm release", "$mm refund", "$mm funded 0.1", "$mm sent <tx>", "$mm approve", "$mm panel" ... and, anywhere, "$mm wallet", "$mm deals", ...
 const MM_HELP_PARTY="`$mm` shows the card  ·  `$mm help` pings the owners  ·  `$mm status`  ·  `$mm release`  ·  `$mm refund`  ·  `$mm continue` (accept a shortfall)  ·  `$mm cancel`  ·  `$mm dispute <what went wrong>`  ·  `$mm address <your address>`\nYou can also just say **we need mm** to start it, and paste your address in the chat when the funds are released.";
-const MM_HELP_OWNER="**Owner, money:**  `$wallets` (every wallet and what it holds)  ·  `$move <MM-id|all> sender|root|<address>`  ·  `$rescan [MM-id|all]`  ·  `$keys [MM-id|all]` (DMs only)  ·  `$withdraw`  ·  `$gas`\n**Owner, this deal:**  `$mm panel`  ·  `$mm release`  ·  `$mm send <deal> <address>`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm funded <amount> [tx]`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm close <deal>`\n**Owner, other:**  `$mm status`  ·  `$mm deals`  ·  `$mm wallet`  ·  `$mm sweep <chain> <address>`  ·  `$mm history <deal>`  ·  `$mm log [find <address>]`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$mm help`";
+const MM_HELP_OWNER="**Owner, money:**  `$wallets` (every wallet and what it holds)  ·  `$move <MM-id|all> sender|root|<address>`  ·  `$rescan [MM-id|all]`  ·  `$keys [MM-id|all]` (DMs only)  ·  `$withdraw`  ·  `$gas` (one address that pays the gas of every chain; `$gas status`, `$gas fund`)\n**Owner, this deal:**  `$mm panel`  ·  `$mm release`  ·  `$mm send <deal> <address>`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm funded <amount> [tx]`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm close <deal>`\n**Owner, other:**  `$mm status`  ·  `$mm deals`  ·  `$mm wallet`  ·  `$mm sweep <chain> <address>`  ·  `$mm history <deal>`  ·  `$mm log [find <address>]`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$mm help`";
 const _mmIntentAt=new Map();
 async function mmMessage(message,ticket){
   if(!ticket||ticket.status!=="open")return false;
@@ -8155,6 +8653,7 @@ async function mmGlobalCommand(message,ticket){
       return true;
     }
     if(sub==="gas"){
+      if(/^(status|fund|on|off|cap|day|key|help)$/i.test(sp[0]||"")){await gfCommand(sp,uid,dm);if(/^key$/i.test(sp[0]))await message.react("✅").catch(()=>{});return true;}      // v47: the gas funder
       const ch=await mmGasRun(message);
       return await dm({content:ch?`The gas list is open in <#${ch.id}>. It updates by itself and closes when every wallet is funded.`:"I couldn't open the gas channel. Check my permissions, or use `$mm wallet`."}),true;
     }
@@ -8440,6 +8939,7 @@ async function mmStartup(){
   try{await mmReconcile();}catch(err){console.error("[mm] balance check:",err.message);}
   try{await mmBackupReminder();}catch(err){console.error("[mm] backup reminder:",err.message);}
   try{await mmFlowRebuild();}catch(err){console.error("[mm] flow rebuild:",err.message);}
+  try{const W=gfWallet(),jobs=await gfJobs();console.log(`[gas] funder ${gfSet().on?"on":"off"} · gas wallet ${W?W.address:"none"} · ${jobs.filter(j=>j.state==="run").length} top-up(s) in flight`);}catch(err){console.error("[gas] startup:",err.message);}
 }
 
 // ── The new banner on posts that were made with the old one ─────────────────────────────────────────────────
@@ -14776,6 +15276,8 @@ client.once(Events.ClientReady,async()=>{
     setInterval(()=>mmWatchdog().catch(e=>console.error("[mm] watchdog:",e.message)),30*1000);          // v29: its own timer, so a stuck sweep can't stop it
     setTimeout(()=>mmWatchdog().catch(e=>console.error("[mm] watchdog:",e.message)),45*1000);
     setInterval(()=>mmReconcile().catch(e=>console.error("[mm] balance check:",e.message)),60*60*1000);
+    setInterval(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),GF.TICK_MS);          // v47: one deposit pays for every chain that is low on gas
+    setTimeout(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),45*1000);
     setTimeout(()=>mmTick().catch(()=>{}),8*1000);
     setTimeout(()=>mmStartup().catch(e=>console.error("[mm] startup:",e.message)),20*1000);
     setTimeout(()=>fxWarm(),12*1000);                                                              // v35: the boot log shows which source the currency rates come from
