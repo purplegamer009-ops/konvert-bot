@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v45";
+const BOT_VERSION="v46";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -12089,6 +12089,96 @@ function supportTicketOf(channel){
   }catch{return null;}
 }
 
+// ══ TICKET CLOSER (v46) ═══════════════════════════════════════════════════════════════════════════════════════════
+// A role with no Discord permissions of its own. Its holders see every open ticket, can type in it, and may close it with `$close` or the Close Ticket
+// button. That is all: no middleman, no claiming, no $add/$remove/$purge/$remind, and never a ticket that has a middleman deal.
+// The bot finds the role by the id it remembers (so it can be renamed), else by the name "Ticket Closer", and makes it once if the server has none.
+const CLOSER_ROLE_NAME="Ticket Closer";
+const CLOSER_ALLOW=[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory];
+const CLOSER_MM_TEXT="This ticket has a middleman deal, so only staff can close it.";
+let _closerId=null;
+const _closerKey=s=>String(s||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+function closerRole(guild){
+  try{
+    const cache=guild&&guild.roles&&guild.roles.cache;
+    if(!cache)return null;
+    for(const id of [process.env.CLOSER_ROLE_ID,_closerId])if(id&&cache.has(id))return cache.get(id);
+    const want=_closerKey(CLOSER_ROLE_NAME);
+    return cache.find(r=>!r.managed&&r.id!==guild.id&&_closerKey(r.name)===want)||null;
+  }catch{return null;}
+}
+function isCloser(member){
+  try{const r=member&&member.guild?closerRole(member.guild):null;return !!(r&&member.roles.cache.has(r.id));}catch{return false;}
+}
+function closerRemember(role){
+  _closerId=role?role.id:null;
+  dbSet("konvert_closer",{roleId:_closerId,seen:true}).catch(()=>{});            // seen = the role has existed once, so a deleted one is not made again behind the owner's back
+}
+// Why this ticket is for staff only (text), or null. A ticket with a middleman deal that is running, not known, or still being set up is never closed by a closer.
+async function closerBlock(channelId){
+  try{
+    const t=mmTicketOf(channelId);
+    if(!t)return null;
+    if(t.mmFlow)return CLOSER_MM_TEXT;
+    if(t.mmId){const e=await mmGet(t.mmId).catch(()=>null);if(!e||!MM_TERMINAL.has(e.state))return CLOSER_MM_TEXT;}
+    return null;
+  }catch{return CLOSER_MM_TEXT;}
+}
+// The closer's place in a ticket's permissions (View, Send, Read History: no Manage Channel, nothing else)
+function closerOverwrite(guild){const r=closerRole(guild);return r?{id:r.id,allow:[...CLOSER_ALLOW]}:null;}
+// Gives the role its place in every ticket that is open now (tickets made before the role existed don't have it)
+async function closerSync(guild){
+  const role=closerRole(guild);
+  if(!role)return {role:null,done:0,failed:0};
+  const chans=new Map();
+  const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
+  for(const [cid,t] of Object.entries(tickets||{}))if(t&&t.status==="open"){const ch=guild.channels.cache.get(cid);if(ch)chans.set(cid,ch);}
+  for(const ch of guild.channels.cache.values())if(ch&&ch.type===ChannelType.GuildText&&!chans.has(ch.id)&&supportTicketOf(ch))chans.set(ch.id,ch);
+  let done=0,failed=0;
+  for(const ch of chans.values()){
+    try{
+      const cur=ch.permissionOverwrites.cache.get(role.id);
+      if(cur&&CLOSER_ALLOW.every(p=>cur.allow.has(p)))continue;
+      await ch.permissionOverwrites.edit(role.id,{ViewChannel:true,SendMessages:true,ReadMessageHistory:true},{type:0,reason:"Ticket Closer can see and close tickets"});
+      done++;
+    }catch(e){failed++;console.log(`[closer] could not add the role to #${ch.name}:`,e&&e.message);}
+  }
+  return {role,done,failed};
+}
+// At start: find the role (or make it, once) and put it in the open tickets
+async function closerEnsure(guild){
+  if(!guild)return null;
+  const saved=await dbGet("konvert_closer").catch(()=>null);
+  if(saved&&saved.roleId&&!_closerId)_closerId=saved.roleId;
+  await guild.roles.fetch().catch(()=>{});
+  let role=closerRole(guild);
+  if(!role){
+    if(saved&&saved.seen){console.log(`[closer] there is no "${CLOSER_ROLE_NAME}" role now (it was deleted). Make a role with that name to turn it on again.`);return null;}
+    try{
+      role=await guild.roles.create({name:CLOSER_ROLE_NAME,permissions:[],hoist:false,mentionable:false,reason:"Ticket Closer: can close tickets and nothing else (made by the Konvert bot)"});
+      log(guild,`CLOSER: made the "${role.name}" role. It can only close tickets ($close or the Close Ticket button). Give it to the people who should have it.`);
+    }catch(e){console.log("[closer] could not make the Ticket Closer role (the bot needs the Manage Roles permission):",e&&e.message);return null;}
+  }
+  closerRemember(role);
+  const r=await closerSync(guild);
+  console.log(`[closer] role "${role.name}" (${role.id}) is ready; open tickets updated: ${r.done}${r.failed?`, could not update: ${r.failed}`:""}`);
+  return role;
+}
+// A role made or renamed "Ticket Closer" by hand is picked up at once. Deleting the one in use switches the feature off until a role with that name exists again.
+function closerRoleSeen(role){
+  try{
+    const g=role&&role.guild;
+    if(!g||(CONFIG.GUILD_ID&&g.id!==CONFIG.GUILD_ID))return;
+    if(_closerKey(role.name)!==_closerKey(CLOSER_ROLE_NAME))return;
+    if((_closerId&&g.roles.cache.has(_closerId))||(process.env.CLOSER_ROLE_ID&&g.roles.cache.has(process.env.CLOSER_ROLE_ID)))return;     // a role is already in use
+    closerRemember(role);
+    closerSync(g).catch(()=>{});
+  }catch{}
+}
+client.on(Events.GuildRoleCreate,role=>closerRoleSeen(role));
+client.on(Events.GuildRoleUpdate,(_old,role)=>closerRoleSeen(role));
+client.on(Events.GuildRoleDelete,role=>{try{if(role&&_closerId&&role.id===_closerId){console.log("[closer] the Ticket Closer role was deleted");closerRemember(null);}}catch{}});
+
 async function createTicket(interaction,method,direction,amountUSD,coin,walletInfo,notes,recvCoin,methods){
   const guild=interaction.guild,user=interaction.user,m=getMethod(method)||(method==="crypto"?{label:"Crypto to Crypto",value:"crypto"}:null);
   if(!m){await interaction.editReply({content:"That payment method isn't available any more. Please start again.",embeds:[],components:[]});return null;}
@@ -12132,6 +12222,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   // Helpers take custom / buy-for-you orders (the embed pings them), so they have to be able to see the channel
   if((method==="custom"||method==="buyforyou")&&CONFIG.HELPER_ROLE&&guild.roles.cache.has(CONFIG.HELPER_ROLE))addOverwrite(perms,{id:CONFIG.HELPER_ROLE,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]});
   for(const o of await ownerOverwrites(guild))addOverwrite(perms,o);        // owners see and talk in every ticket
+  {const _co=closerOverwrite(guild);if(_co)addOverwrite(perms,_co);}        // v46: ticket closers see the ticket, can type in it and close it (nothing more)
   if(guild.roles.cache.has(OWNER_ROLE)&&OWNER_ROLE!==CONFIG.STAFF_ROLE&&!mRoleIds.includes(OWNER_ROLE))addOverwrite(perms,{id:OWNER_ROLE,allow:[...OWNER_CHANNEL_ALLOW]});
   let ch;
   try{ch=await guild.channels.create({name:ticketChannelName(rec,user.username.replace(/[^a-z0-9]/gi,"").toLowerCase().slice(0,4)),type:ChannelType.GuildText,parent:CONFIG.TICKET_CATEGORY||null,topic:d.hero,permissionOverwrites:perms});}
@@ -12474,10 +12565,12 @@ client.on(Events.MessageCreate,async message=>{
     if(/^\$close$/i.test(message.content.trim())&&(ticket?(ticket.status==="open"||isOwner(message.author.id,message.member)):!!_sup)){   // owners can close any ticket whatever its state; support tickets have no record
       const _isExRoles2=Object.values(CONFIG.ROLES).filter(Boolean);
       const _canClose=isOwner(message.author.id,message.member)||(CONFIG.STAFF_ROLE&&message.member?.roles.cache.has(CONFIG.STAFF_ROLE))||(CONFIG.EXCHANGER_ROLE&&message.member?.roles.cache.has(CONFIG.EXCHANGER_ROLE))||_isExRoles2.some(r=>message.member?.roles.cache.has(r));
-      if(_canClose){
+      const _closerOnly=!_canClose&&!isSuspended(message.author.id)&&isCloser(message.member);       // v46: only holds the Ticket Closer role: may close, nothing else (not while suspended)
+      if(_canClose||_closerOnly){
+        if(_closerOnly){const _cb=await closerBlock(message.channel.id);if(_cb){await message.reply({content:_cb,allowedMentions:{parse:[]}}).catch(()=>{});return;}}       // a ticket with a middleman deal is for staff
         {const _mw=await mmBeforeClose(message.channel,isOwner(message.author.id,message.member)||!!(CONFIG.STAFF_ROLE&&message.member?.roles.cache.has(CONFIG.STAFF_ROLE))).catch(()=>null);if(_mw){await message.reply({content:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return;}}
         await message.channel.send("Closing ticket...").catch(()=>{});
-        if(await doCloseTicket(message.channel,message.guild,message.author,"Closed by staff")===false)return;
+        if(await doCloseTicket(message.channel,message.guild,message.author,_closerOnly?"Closed by a ticket closer":"Closed by staff")===false)return;
         setTimeout(()=>message.channel.delete().catch(()=>{}),5000);
         return;
       }
@@ -14107,11 +14200,18 @@ This is active immediately and persists until revoked or the bot restarts.
           // Once claimed, only the claiming exchanger can close it (client, staff and owners always can)
           _canClose=!isSuspended(interaction.user.id)&&(!(_ct&&_ct.claimSystem&&_ct.claimedBy)||_ct.claimedBy===interaction.user.id);
         }
+        // v46: a Ticket Closer may close any open ticket (not one with a middleman deal, and not while suspended)
+        let _isCloserClose=false;
+        if(!_canClose&&!isSuspended(interaction.user.id)&&(_ct?_ct.status==="open":!!_supClose)&&isCloser(interaction.member)){
+          const _cb=await closerBlock(interaction.channel.id);
+          if(_cb)return interaction.reply({content:_cb,flags:64});
+          _canClose=true;_isCloserClose=true;
+        }
         if(!_canClose)return interaction.reply({content:"Only the client, the exchanger handling this ticket, or staff can close it.",flags:64});
         await interaction.deferReply();
         {const _mw=await mmBeforeClose(interaction.channel,_isOwnerClose||_isStaffClose).catch(()=>null);if(_mw)return interaction.editReply({content:_mw});}       // the built-in middleman bot holds funds (or its card waits for a deposit)
-        if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,_isClientClose?"Closed by client":"Closed by staff")===false)return interaction.editReply({content:"The ticket was not closed."}).catch(()=>{});
-        await interaction.editReply({embeds:[kEmbed("Ticket","mute").setTitle(`Ticket Closed`).setDescription((_isClientClose?"This ticket was closed by the client.":"This ticket has been closed by staff.")+"\nDeleting in 15 seconds.").setTimestamp()]});
+        if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,_isClientClose?"Closed by client":(_isCloserClose?"Closed by a ticket closer":"Closed by staff"))===false)return interaction.editReply({content:"The ticket was not closed."}).catch(()=>{});
+        await interaction.editReply({embeds:[kEmbed("Ticket","mute").setTitle(`Ticket Closed`).setDescription((_isClientClose?"This ticket was closed by the client.":(_isCloserClose?"This ticket has been closed by a ticket closer.":"This ticket has been closed by staff."))+"\nDeleting in 15 seconds.").setTimestamp()]});
         setTimeout(()=>interaction.channel.delete().catch(()=>{}),15000);return;
       }
 
@@ -14180,6 +14280,7 @@ This is active immediately and persists until revoked or the bot restarts.
         const _sPerms=[{id:guild.roles.everyone,deny:[PermissionFlagsBits.ViewChannel]},{id:user.id,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]}];
         if(CONFIG.STAFF_ROLE&&guild.roles.cache.has(CONFIG.STAFF_ROLE))addOverwrite(_sPerms,{id:CONFIG.STAFF_ROLE,allow:[...OWNER_CHANNEL_ALLOW]});
         for(const o of await ownerOverwrites(guild))addOverwrite(_sPerms,o);
+        {const _co=closerOverwrite(guild);if(_co)addOverwrite(_sPerms,_co);}       // v46: ticket closers see support tickets and can close them
         if(guild.roles.cache.has(OWNER_ROLE))addOverwrite(_sPerms,{id:OWNER_ROLE,allow:[...OWNER_CHANNEL_ALLOW]});
         try{ch=await guild.channels.create({name:`support-${user.username.replace(/[^a-z0-9]/gi,"").toLowerCase().slice(0,12)}`,type:ChannelType.GuildText,parent:CONFIG.TICKET_CATEGORY||null,topic:`${SUPPORT_TOPIC}${user.id}`,permissionOverwrites:_sPerms});}catch(e){console.error("[support] couldn't create the channel:",e.message);return interaction.reply({content:"Failed to create support channel.",flags:64});}
         await ch.send({content:`<@${user.id}>`,embeds:[kEmbed("Support").setTitle(`Support Ticket`).setThumbnail(IMG.LOGO).setDescription(`Welcome, <@${user.id}>! Staff will assist you shortly — please be patient.\n\u200b`).addFields({name:"Issue",value:issue,inline:false},{name:"What You Tried",value:tried,inline:false}).setTimestamp().setFooter(kFoot("Support ticket"))],components:[new ActionRowBuilder().addComponents(closeButton())]});
@@ -14687,6 +14788,8 @@ client.once(Events.ClientReady,async()=>{
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
+    // v46: the Ticket Closer role: found (or made, once) and given its place in every ticket that is open now
+    setTimeout(()=>closerEnsure(guild).catch(e=>console.log("[closer]",e&&e.message)),26*1000);
     // Says in the logs whether the price card can be drawn as a picture (if not, $COIN and /price answer with the embed, and priceLib has logged why)
     setTimeout(()=>{if(priceLib())console.log("[price] picture cards: on");},3000);
     // Shows in the logs which price services answer from this server (so a blocked one is easy to spot)
