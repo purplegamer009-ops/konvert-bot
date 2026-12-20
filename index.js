@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v53";
+const BOT_VERSION="v54";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -6920,14 +6920,14 @@ async function mmGhostCheck(){
   _mmGhostBusy=true;
   const acted=[];
   try{
-    const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id&&!x.kind&&(x.state==="funded"||x.state==="short")&&x.chain&&MM_CHAINS[x.chain]&&x.address&&x.gotRaw&&/^\d+$/.test(String(x.gotRaw))&&BigInt(x.gotRaw)>0n);
+    const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id&&(x.state==="funded"||x.state==="short")&&x.chain&&MM_CHAINS[x.chain]&&x.address&&x.gotRaw&&/^\d+$/.test(String(x.gotRaw))&&BigInt(x.gotRaw)>0n);
     for(const e of open){
       let f;
       try{f=await mmGhostFacts(e,open);}catch(err){const l=`the chain could not be read (${String((err&&err.message)||err).slice(0,80)})`;if(_mmGhostLog.get(e.id)!==l){_mmGhostLog.set(e.id,l);console.warn(`[mm] check ${e.id}: ${l}`);}continue;}
       if(f.held==null)continue;
       const line=mmGhostLine(e,f);
       if(_mmGhostLog.get(e.id)!==line){_mmGhostLog.set(e.id,line);console.log(`[mm] check ${e.id}: ${line}`);}
-      const now=Date.now(),ch=await mmChannelOf(e);
+      const now=Date.now(),ch=e.kind?null:await mmChannelOf(e);                    // (an owner's move or return, e.kind, has no ticket)
       if(f.held>=f.need){
         if(e.ghost)await mmUpdate(e.id,y=>{delete y.ghost;}).catch(()=>{});
         if(!f.signer&&!e.nokeyTold){
@@ -6954,9 +6954,10 @@ async function mmGhostCheck(){
           mmNote(y,`closed by the balance check: the wallet holds ${mmAmt(y,f.held.toString())}, the deal said ${mmAmt(y,y.gotRaw)}; ${why}`);
         }).catch(()=>null);
         if(!closed||closed.state!=="cancelled")continue;
-        mmSaveTicket(closed.channelId,t=>{if(t.mmId===closed.id)t.mmStage=null;});
+        if(closed.channelId)mmSaveTicket(closed.channelId,t=>{if(t.mmId===closed.id)t.mmStage=null;});
         acted.push({id:e.id,did:"closed"});console.log(`[mm] check ${e.id}: CLOSED — its ticket is gone and its wallet holds ${mmAmt(e,f.held.toString())} of ${mmAmt(e,e.gotRaw)} (${why})`);
-        mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal Closed: The Money Wasn't There").setDescription(`**${e.id}** said it held **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}, and its ticket is gone, so it could never be paid. I closed it: it no longer counts as holding anything.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nDepositor <@${e.depositorId}> · recipient <@${e.recipientId}>. If someone is still owed, pay them yourself.`).setFooter(kFoot(e.id)).setTimestamp()]});
+        if(e.kind)mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Move Closed: The Money Wasn't There").setDescription(`**${e.id}** (${e.hero||"an owner's move"}) was set to send **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**, so it could never go through. I closed it, so it stops retrying.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}`).setFooter(kFoot(e.id)).setTimestamp()]});
+        else mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal Closed: The Money Wasn't There").setDescription(`**${e.id}** said it held **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}, and its ticket is gone, so it could never be paid. I closed it: it no longer counts as holding anything.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nDepositor <@${e.depositorId}> · recipient <@${e.recipientId}>. If someone is still owed, pay them yourself.`).setFooter(kFoot(e.id)).setTimestamp()]});
       }else if(!e.ghostTold){
         await mmUpdate(e.id,y=>{y.ghostTold=now;}).catch(()=>{});
         acted.push({id:e.id,did:"told"});console.log(`[mm] check ${e.id}: the owners were told (its ticket is open, so it stays as it is)`);
