@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v50";
+const BOT_VERSION="v51";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -3015,19 +3015,14 @@ async function mmGasFilter(assets){
   return out;
 }
 const _mmGasWarnAt=new Map();
-let _gfLowSet=new Set(),_gfLowTimer=null;
+// v51: a chain low on gas is written to the log (once a day per chain) and never DM'd: no more refill reminders. Its tokens are simply not offered until it is topped up;
+// `$gas status` shows the one address that tops every chain up. (A deal whose own payout waits for gas is still told, once: someone is waiting for that money.)
 function mmGasLow(chainKey,address){
   const now=Date.now();
-  if(now-(_mmGasWarnAt.get(chainKey)||0)<60*60*1000)return;
+  if(now-(_mmGasWarnAt.get(chainKey)||0)<24*60*60*1000)return;
   _mmGasWarnAt.set(chainKey,now);
-  if(gfWallet()){                                                    // v47: ONE notice for every chain that is low, with the one address that fixes all of them (chains reported within 15 seconds share it)
-    _gfLowSet.add(chainKey);
-    if(!_gfLowTimer){_gfLowTimer=setTimeout(()=>{_gfLowTimer=null;const l=[..._gfLowSet];_gfLowSet=new Set();gfNotice(l).catch(err=>console.error("[gas] notice:",err.message));},15000);if(_gfLowTimer.unref)_gfLowTimer.unref();}
-    return;
-  }
-  const chain=MM_CHAINS[chainKey],coins=MM_ASSETS.filter(a=>a.chain===chainKey&&a.contract).map(a=>a.coin).join(" and ");
-  mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Wallet Is Low On Gas")
-    .setDescription(`The middleman wallet has too little ${chain.native} on **${chain.name}** to pay the network fee of a payout, so ${coins} on ${chain.name} is not offered right now.\n\nSend a small amount of ${chain.native} to:\n\`\`\`${address}\`\`\`\nIt is picked up within a minute.`).setTimestamp()]});
+  const chain=MM_CHAINS[chainKey];
+  console.log(`[mm] gas: ${chain.name} is low on ${chain.native} (${mmShort(address)}), so its tokens are not offered for now. $gas status shows the address that tops it up.`);
 }
 // ── v18: the coin menu, the shortfall error, the start question ──────────────────────────────────────────────
 // The coins the menu on the card offers (only the ones the bot can take right now are shown)
@@ -3097,7 +3092,7 @@ async function mmArm(id,chainKey){
   }
   if(byBot&&asset.contract&&(await mmGasReady(chainKey,address))===false){
     mmGasLow(chainKey,address);
-    throw new MmError("gas",`${asset.coin} on ${MM_CHAINS[chainKey].name} is paused for a moment: the middleman wallet needs a top-up of ${MM_CHAINS[chainKey].native} to pay network fees. J was alerted and nothing is lost. Pick another network, or try again soon.`);
+    throw new MmError("gas",`${asset.coin} on ${MM_CHAINS[chainKey].name} is paused for a moment: the middleman wallet needs a top-up of ${MM_CHAINS[chainKey].native} to pay network fees, so it is not offered right now. Nothing is lost. Pick another network.`);
   }
   const price=STABLE.has(asset.coin)?1:await Promise.race([getPrice(asset.coin),new Promise(r=>setTimeout(()=>r(null),8000))]).catch(()=>null);
   if(!(price>0))throw new MmError("price",`I can't get a live price for ${asset.coin} right now. Nothing changed. Try again in a moment.`);
@@ -3522,7 +3517,7 @@ async function mmAssetReady(a){
   if(a.contract&&!(await mmTokenCheck(a).catch(()=>false)))return {ok:false,text:`I couldn't verify ${a.coin} on ${chain.name} right now. Nothing changed. Try again in a moment or pick another network.`};
   if(a.contract&&mmSigner(a.chain,address)&&(await mmGasReady(a.chain,address))===false){
     mmGasLow(a.chain,address);
-    return {ok:false,text:`${a.coin} on ${chain.name} is paused for a moment: the middleman wallet needs a top-up of ${chain.native} to pay network fees. J was alerted and nothing is lost. Pick another network, or try again soon.`};
+    return {ok:false,text:`${a.coin} on ${chain.name} is paused for a moment: the middleman wallet needs a top-up of ${chain.native} to pay network fees, so it is not offered right now. Nothing is lost. Pick another network.`};
   }
   const price=STABLE.has(a.coin)?1:await Promise.race([getPrice(a.coin),new Promise(r=>setTimeout(()=>r(null),8000))]).catch(()=>null);
   if(!(price>0))return {ok:false,text:`I can't get a live price for ${a.coin} right now. Nothing changed. Try again in a moment.`};
@@ -4937,11 +4932,11 @@ async function gfFinish(job){
   console.log(`[gas] ${job.id} finished: ${okN} funded, ${badN} failed, ${job.legs.length-okN-badN} skipped`);
 }
 const _gfNoted=new Map();
+// v51: each note once (kept in the database: no repeat every 6 hours, none after a restart). Its key carries the balance, so a new deposit is a new note.
 function gfNote(key,title,text,tone){
-  const now=Date.now();
-  if(now-(_gfNoted.get(key)||0)<6*3600*1000)return;
-  _gfNoted.set(key,now);
-  mmAlertOwners({embeds:[mmKE(tone||"warn").setTitle(title).setDescription(String(text).slice(0,3900)).setTimestamp()]});
+  if(_gfNoted.has(key))return;
+  _gfNoted.set(key,Date.now());
+  MMDB.add("gfnote:"+String(key).slice(0,180),{at:Date.now()}).then(first=>{if(first)mmAlertOwners({embeds:[mmKE(tone||"warn").setTitle(title).setDescription(String(text).slice(0,3900)).setTimestamp()]});}).catch(()=>{});
 }
 // ── the loop ──
 let _gfBusyNow=false,_gfScanAt=0;const _gfSeen=new Map();
@@ -5000,18 +4995,6 @@ async function gfTickRun(opts){
     else gfNote(`why:${last.dep.chain}:${last.dep.bal}:${last.why}`,"Gas Wallet: Nothing Sent",`The gas wallet holds about **${fmtUSD(last.dep.usd)}** on ${MM_CHAINS[last.dep.chain].name}, but ${last.why}.${sk.length?`\n\n${sk.join("\n")}`:""}\n\n${kNote("The money stays in the gas wallet. Nothing was spent.")}`);
   }
   return last||{why:"nothing to do"};
-}
-// ── the notice an owner gets when a chain is low (replaces the one-per-chain notices) ──
-async function gfNotice(seed){
-  const W=gfWallet(),low=new Set(seed);
-  try{for(const t of gfTargets()){if((await gfNeed(t.chain,t.addr)).ok===false)low.add(t.chain);}}catch{}
-  const keys=[...low],names=keys.map(k=>MM_CHAINS[k].name),list=names.length>1?`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`:names[0];
-  const bnb=low.has("bsc");
-  await mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Wallet Is Low On Gas")
-    .setDescription([`The middleman wallet has too little gas on **${list}** to pay a payout fee, so USDT and USDC there are not offered right now.`,"",
-      `Send **one** amount to this address. I share it equally between ${keys.length>1?"those chains":"that chain"} and swap it myself with NEAR:`,"```"+W.address+"```",
-      `Send ETH (on Ethereum, Base, Arbitrum or Optimism), POL or AVAX. About **$1 per chain** is plenty: $6 covers 6 chains.${bnb?" BNB Chain only takes BNB sent on BNB Chain.":""}`,"",
-      kNote("What is left over stays here for next time. Progress: `$gas status`")].join("\n")).setTimestamp()]});
 }
 // ── owner commands: $gas status · fund · on · off · cap <usd> · day <usd> · key ──
 const GF_USAGE="`$gas status`  ·  `$gas fund` (look now)  ·  `$gas on` / `$gas off`  ·  `$gas cap 5` (most per chain)  ·  `$gas day 40` (most per day)  ·  `$gas key` (DM)";
@@ -5703,12 +5686,9 @@ function mmGasAlert(e,err){
     .setDescription(`**${e.id}**${held} is waiting on **${chain.name}** because the wallet that pays the network fee has too little ${chain.native}.\n\nSend ${err&&err.needRaw?`at least ${mmFmtUnits(err.needRaw,chain.decimals)}`:"a little"} ${chain.native}${gp?` (about ${gp.send} ${chain.native} covers many payouts)`:""} to:\n\`\`\`${(err&&err.gasAddr)||mmFeeAddr(e)}\`\`\`\nThe payout continues by itself within a couple of minutes of it arriving, or press Retry Payout. \`$wallets\` shows every wallet and what it needs.`).setTimestamp()],components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
 }
 // v39: told once, and again every 6 hours while the payout still waits for gas (per network and wallet)
-const _mmGasNagAt=new Map();
+// v51: told ONCE per deal and network (kept in the database, so restarts and other copies of the bot never repeat it)
 function mmGasNag(e,err){
-  const k=`${e.chain}:${(err&&err.gasAddr)||mmFeeAddr(e)}`,now=Date.now();
-  if(now-(_mmGasNagAt.get(k)||0)<6*60*60*1000)return;
-  _mmGasNagAt.set(k,now);
-  mmGasAlert(e,err);
+  MMDB.add(`gasnag:${e.id}:${e.chain}`,{at:Date.now()}).then(first=>{if(first)mmGasAlert(e,err);}).catch(()=>{});
 }
 const MM_SEND_FAIL_TEXT={
   no_gas:"The middleman wallet is out of gas for the network fee. J has been alerted, and it is tried again by itself once he has topped it up.",
@@ -6623,7 +6603,7 @@ async function mmScanStraySolNative(addr,expect,opt){
 
 // ── Background sweep: confirmations, payouts in flight, transactions being looked for, deals nobody paid into ──
 // The timer calls mmTick every few seconds: while a deal waits for a deposit everything runs every MM_FAST_MS (5 seconds), otherwise every MM_SWEEP_MS (20 seconds).
-let _mmSweeping=false,_mmOrphanAt=new Map(),_mmLastFull=0;
+let _mmSweeping=false,_mmLastFull=0,_mmOrphanReady=false;
 async function mmTick(){
   const now=Date.now();
   let waiting=false;
@@ -6767,10 +6747,11 @@ async function mmSweepOne(e){
     if(!((e.out&&e.out.txids)||[]).length&&now<(e.out.nextAt||0))return;      // a failed attempt is tried again after MM_PAY_GAP_MS (20 seconds)
     await mmDrive(id);return;
   }
-  // A deal that holds funds whose ticket channel is gone: the owners are told (once a day) so it is never forgotten
+  // A deal that holds funds whose ticket channel is gone: the owners are told ONCE (v51: kept on the deal, so restarts don't repeat it). Whether its money is really in its
+  // wallet is checked by mmGhostCheck, which closes and explains a deal whose money isn't there.
   if(MM_HOLDING.has(e.state)&&!e.kind&&!(await mmChannelOf(e))){
-    if(now-(_mmOrphanAt.get(id)||0)>24*60*60*1000){
-      _mmOrphanAt.set(id,now);
+    if(_mmOrphanReady&&!e.orphanTold){
+      await mmUpdate(id,y=>{y.orphanTold=now;}).catch(()=>{});
       mmAlertOwners({embeds:[mmKE("bad").setTitle("Middleman Funds Without A Ticket").setDescription(`**${id}** still holds **${mmAmt(e,e.gotRaw||"0")}** (${e.state}) but its ticket channel no longer exists.\nDepositor <@${e.depositorId}> · recipient <@${e.recipientId}>\n\nRun \`$mm send ${id} <address>\` to pay it out, or \`/mmadmin action:deal value:${id}\` for the controls.`).setTimestamp()]});
     }
     if(!(e.rel||e.ref))return;                                       // (a payout that was already decided is still carried out below)
@@ -6849,8 +6830,14 @@ async function mmReconcile(opts){
   opts=opts||{};
   let rows;
   try{rows=await mmWalletRows();}catch(err){console.error("[mm] balance check:",err.message);return null;}
-  const bad=rows.filter(r=>r.free!=null&&r.free<0n),sig=bad.map(r=>`${r.chain}:${r.coin}:${r.balance}:${r.reserved}`).join("|");
-  if(bad.length&&(opts.force||sig!==_mmMeta.reconSig||Date.now()-(_mmMeta.reconAt||0)>12*60*60*1000)){
+  const bad=[];
+  for(const r of rows.filter(r=>r.free!=null&&r.free<0n)){                          // v51: a shortfall made only by deals the balance check has caught (their money isn't there) is its business
+    let ghost=0n;
+    for(const d of r.deals||[]){const x=d&&d.id?await mmGet(d.id).catch(()=>null):null;if(x&&x.ghost&&MM_HOLDING.has(x.state))ghost+=BigInt(x.gotRaw||"0");}
+    if(ghost<-r.free)bad.push(r);
+  }
+  const sig=bad.map(r=>`${r.chain}:${r.coin}:${r.balance}:${r.reserved}`).join("|");
+  if(bad.length&&(opts.force||sig!==_mmMeta.reconSig)){                              // (v51: once per change, not again every 12 hours)
     _mmMeta.reconSig=sig;_mmMeta.reconAt=Date.now();mmSaveMeta().catch(()=>{});
     mmAlertOwners({embeds:[mmKE("bad").setTitle("Middleman Wallet Holds Less Than Expected").setDescription(`${bad.map(mmRowText).join("\n")}\n\nEither money is missing, or a deal that was confirmed by hand never really arrived. Look at \`$mm wallet\` and \`$mm deals\`. If a deal holds nothing, close it with \`$mm close <deal> confirm\`.`).setTimestamp()]});
   }else if(!bad.length&&_mmMeta.reconSig){_mmMeta.reconSig="";mmSaveMeta().catch(()=>{});}
@@ -6861,6 +6848,130 @@ async function mmReconcile(opts){
     if(addr&&mmSigner(ck,addr)&&(await mmGasReady(ck,addr))===false)mmGasLow(ck,addr);
   }
   return rows;
+}
+// ── v51: a deal that says it holds money: is the money really in its wallet? ─────────────────────────────────────────────────────────────────────────
+// At start-up and every 30 minutes, for every deal holding money with no payout in flight (funded or short): what its wallet holds on the chain, whether the bot has that wallet's
+// key, whether its deposit is on the chain, and (Solana) what left the wallet after the deposit. One line per deal goes to the log when it changes. Nothing is ever sent.
+//  · the money is there and the bot has the key: nothing to do.
+//  · the money is there but the bot has no key for that wallet (an old key): the owners are told once. Nothing is closed: the money exists.
+//  · the wallet holds LESS than the deal says, on two checks at least 10 minutes apart: a payout of this deal that did land finishes it; otherwise a deal whose ticket is
+//    gone is closed (it can never be paid from there, the money isn't there) and the owners are told once what the chain shows; a deal whose ticket is still open is only
+//    told once (an owner decides: `$mm close <deal> confirm`).
+let _mmGhostBusy=false;
+const _mmGhostLog=new Map();
+async function mmTxSeen(chainKey,txid){
+  const fam=MM_CHAINS[chainKey].family;
+  if(fam==="evm"){const r=await mmRpc(chainKey,"eth_getTransactionReceipt",[txid],{nullNext:true});return !!(r&&r.status==="0x1");}
+  if(fam==="sol"){const t=await mmRpc("sol","getTransaction",[txid,{encoding:"json",maxSupportedTransactionVersion:0,commitment:"confirmed"}],{nullNext:true});return !!(t&&t.meta&&t.meta.err==null);}
+  return !!(await mmApi(chainKey,"/tx/"+txid));
+}
+// Solana: what left a wallet (SOL, or one token) since a time: [{sig,t,raw,to}], newest first
+async function mmSolOutflows(address,mint,sinceSec){
+  const sigs=await mmRpc("sol","getSignaturesForAddress",[address,{limit:100,commitment:"confirmed"}]),out=[];
+  for(const s of (Array.isArray(sigs)?sigs:[]).filter(x=>x&&!x.err&&(!sinceSec||(Number(x.blockTime)||0)>=sinceSec)).slice(0,40)){
+    const tx=await mmRpc("sol","getTransaction",[s.signature,{encoding:"jsonParsed",maxSupportedTransactionVersion:0,commitment:"confirmed"}],{nullNext:true}).catch(()=>null);
+    if(!tx||!tx.meta||!tx.transaction||!tx.transaction.message)continue;
+    const keys=(tx.transaction.message.accountKeys||[]).map(k=>typeof k==="string"?k:k&&k.pubkey);
+    let d=0n,to=null,best=0n;
+    if(!mint){
+      const i=keys.indexOf(address);if(i<0)continue;
+      d=BigInt(tx.meta.postBalances[i])-BigInt(tx.meta.preBalances[i]);
+      if(d>-1000000n)continue;                                                       // fees and rent are not money leaving
+      keys.forEach((k,j)=>{if(j===i)return;const v=BigInt(tx.meta.postBalances[j])-BigInt(tx.meta.preBalances[j]);if(v>best){best=v;to=k;}});
+    }else{
+      const amt=(arr,o)=>(arr||[]).filter(b=>b&&b.mint===mint&&b.owner===o).reduce((x,b)=>x+BigInt((b.uiTokenAmount&&b.uiTokenAmount.amount)||"0"),0n);
+      d=amt(tx.meta.postTokenBalances,address)-amt(tx.meta.preTokenBalances,address);
+      if(d>=0n)continue;
+      for(const o of new Set((tx.meta.postTokenBalances||[]).filter(b=>b&&b.mint===mint&&b.owner!==address).map(b=>b.owner))){const v=amt(tx.meta.postTokenBalances,o)-amt(tx.meta.preTokenBalances,o);if(v>best){best=v;to=o;}}
+    }
+    out.push({sig:s.signature,t:Number(s.blockTime)||null,raw:(-d).toString(),to});
+  }
+  return out;
+}
+async function mmGhostFacts(e,open){
+  const chain=MM_CHAINS[e.chain],asset=e.contract?{contract:e.contract}:null;
+  const f={need:BigInt(e.gotRaw||"0"),signer:!!mmSigner(e.chain,e.address),held:null,others:0n,deps:[],out:null};
+  const b=await mmBalances(e.chain,asset,e.address);
+  f.held=asset?(b.token==null?null:BigInt(b.token)):BigInt(b.native);
+  for(const x of open)if(x.id!==e.id&&x.chain===e.chain&&(x.contract||null)===(e.contract||null)&&mmSameAddr(e.chain,x.address,e.address))f.others+=BigInt(x.gotRaw||"0");
+  for(const t of (e.txs||[]).filter(t=>t&&t.txid).slice(-3))f.deps.push({txid:t.txid,hand:!!t.hand,seen:await mmTxSeen(e.chain,t.txid).catch(()=>null)});
+  f.hand=(e.txs||[]).some(t=>t&&t.hand);
+  if(f.held!=null&&f.held<f.need&&chain.family==="sol"){
+    const first=Math.min(...(e.txs||[]).map(t=>Number(t&&t.at)||Infinity),Number(e.fundedAt)||Infinity);
+    f.out=await mmSolOutflows(e.address,e.contract||null,Number.isFinite(first)?Math.floor(first/1000)-60:null).catch(()=>null);
+  }
+  return f;
+}
+const mmGhostDay=t=>t?new Date(t*1000).toISOString().slice(0,10):"?";
+function mmGhostWhy(e,f){
+  if(f.deps.length&&f.deps.every(d=>d.seen===false))return `its deposit${f.deps.length>1?"s are":" is"} not on the chain${f.hand?" (it was confirmed by hand)":""}`;
+  if(!f.deps.length&&f.hand)return "it was confirmed by hand with no transaction, and the wallet doesn't have the money";
+  const o=(f.out||[]).slice().sort((x,y)=>(y.t||0)-(x.t||0));
+  if(o.length){const big=o.reduce((m,x)=>BigInt(x.raw)>BigInt(m.raw)?x:m,o[0]);return `${mmAmt(e,big.raw)} left that wallet on ${mmGhostDay(big.t)}${big.to?` to \`${mmShort(big.to)}\``:""}${o.length>1?` (${o.length} transfers out since the deposit)`:""}`;}
+  return `the wallet holds ${mmAmt(e,f.held.toString())}`;
+}
+function mmGhostLine(e,f){
+  const dep=f.deps.length?f.deps.map(d=>`${mmShort(d.txid)} ${d.seen===true?"on the chain":d.seen===false?"NOT on the chain":"unknown"}${d.hand?" (by hand)":""}`).join(", "):f.hand?"confirmed by hand, no transaction":"no deposit recorded";
+  const out=f.out&&f.out.length?` · out since: ${f.out.slice(0,3).map(o=>`${mmAmt(e,o.raw)} to ${o.to?mmShort(o.to):"?"} ${mmGhostDay(o.t)} (${mmShort(o.sig)})`).join(", ")}`:"";
+  return `${mmShort(e.address)} (${f.signer?"bot wallet":"NOT a bot wallet now"}) holds ${f.held==null?"unknown":mmAmt(e,f.held.toString())}, the deal says ${mmAmt(e,f.need.toString())}${f.others>0n?` (+${mmAmt(e,f.others.toString())} for other deals)`:""} · deposit: ${dep}${out}`;
+}
+async function mmGhostCheck(){
+  if(_mmGhostBusy)return [];
+  _mmGhostBusy=true;
+  const acted=[];
+  try{
+    const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id&&!x.kind&&(x.state==="funded"||x.state==="short")&&x.chain&&MM_CHAINS[x.chain]&&x.address&&x.gotRaw&&/^\d+$/.test(String(x.gotRaw))&&BigInt(x.gotRaw)>0n);
+    for(const e of open){
+      let f;
+      try{f=await mmGhostFacts(e,open);}catch(err){const l=`the chain could not be read (${String((err&&err.message)||err).slice(0,80)})`;if(_mmGhostLog.get(e.id)!==l){_mmGhostLog.set(e.id,l);console.warn(`[mm] check ${e.id}: ${l}`);}continue;}
+      if(f.held==null)continue;
+      const line=mmGhostLine(e,f);
+      if(_mmGhostLog.get(e.id)!==line){_mmGhostLog.set(e.id,line);console.log(`[mm] check ${e.id}: ${line}`);}
+      const now=Date.now(),ch=await mmChannelOf(e);
+      if(f.held>=f.need){
+        if(e.ghost)await mmUpdate(e.id,y=>{delete y.ghost;}).catch(()=>{});
+        if(!f.signer&&!e.nokeyTold){
+          await mmUpdate(e.id,y=>{y.nokeyTold=now;}).catch(()=>{});
+          acted.push({id:e.id,did:"nokey"});
+          mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Money In A Wallet The Bot Can't Use").setDescription(`**${e.id}**'s **${mmAmt(e,e.gotRaw)}** is still in \`${e.address}\` on ${MM_CHAINS[e.chain].name}, but that is not one of the bot's wallets any more (an old key), so the bot can't pay it out.\n\nThe money is safe there. Whoever has that wallet's key can move it.${ch?"":" Its ticket is gone."}`).setTimestamp()]});
+        }
+        continue;
+      }
+      if(!e.ghost||!e.ghost.first){await mmUpdate(e.id,y=>{y.ghost={first:now,held:f.held.toString()};}).catch(()=>{});continue;}
+      if(now-e.ghost.first<10*60*1000)continue;                                      // seen twice, at least ten minutes apart, before anything is done
+      const landed=await mmFindLanded(e).catch(()=>null);
+      if(landed){
+        const done=await mmFinish(e.id,landed,"its payout had landed (found by the balance check)").catch(()=>null);
+        if(done&&MM_TERMINAL.has(done.state)){acted.push({id:e.id,did:"landed"});await mmAnnounceDone(done).catch(()=>{});}
+        continue;
+      }
+      const why=mmGhostWhy(e,f),links=(f.out||[]).slice(0,2).map(o=>MM_CHAINS[e.chain].tx?`[${mmShort(o.sig)}](${MM_CHAINS[e.chain].tx}${o.sig})`:mmShort(o.sig)).join(" · ");
+      if(!ch){
+        const closed=await mmUpdate(e.id,y=>{
+          if(!(y.state==="funded"||y.state==="short"))throw new MmError("state","moved on");
+          y.state="cancelled";y.closedBy="balance check";y.ghostClosed={at:now,held:f.held.toString(),why};
+          mmNote(y,`closed by the balance check: the wallet holds ${mmAmt(y,f.held.toString())}, the deal said ${mmAmt(y,y.gotRaw)}; ${why}`);
+        }).catch(()=>null);
+        if(!closed||closed.state!=="cancelled")continue;
+        mmSaveTicket(closed.channelId,t=>{if(t.mmId===closed.id)t.mmStage=null;});
+        acted.push({id:e.id,did:"closed"});
+        mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal Closed: The Money Wasn't There").setDescription(`**${e.id}** said it held **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}, and its ticket is gone, so it could never be paid. I closed it: it no longer counts as holding anything.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nDepositor <@${e.depositorId}> · recipient <@${e.recipientId}>. If someone is still owed, pay them yourself.`).setFooter(kFoot(e.id)).setTimestamp()]});
+      }else if(!e.ghostTold){
+        await mmUpdate(e.id,y=>{y.ghostTold=now;}).catch(()=>{});
+        acted.push({id:e.id,did:"told"});
+        mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal: The Money Isn't In Its Wallet").setDescription(`**${e.id}** says it holds **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nIts ticket is still open, so I left it as it is. Once it's sorted: \`$mm close ${e.id} confirm\`.`).setFooter(kFoot(e.id)).setTimestamp()]});
+      }
+    }
+  }finally{_mmGhostBusy=false;}
+  return acted;
+}
+// v51: the first start of this version doesn't repeat "funds without a ticket" for deals the last start already told about
+async function mmOrphanSeed(){
+  try{
+    if(await MMDB.add("orphan:seeded",{at:Date.now()}))
+      for(const [,e] of await MMDB.list("e:"))if(e&&e.id&&MM_HOLDING.has(e.state)&&!e.kind&&!e.orphanTold&&!(await mmChannelOf(e)))await mmUpdate(e.id,y=>{y.orphanTold=Date.now();}).catch(()=>{});
+  }catch(err){console.error("[mm] orphan seed:",err.message);}
+  finally{_mmOrphanReady=true;}
 }
 // Once, after the first start with a wallet the bot made for itself: the owners are reminded to save the keys
 async function mmBackupReminder(){
@@ -9267,7 +9378,10 @@ async function mmRecover(){
 }
 async function mmStartup(){
   mmEmojiSync().catch(err=>console.warn("[mm] emoji sync:",err.message));                  // the coin logos for the picker: made once in the background, nothing waits for them
+  await mmOrphanSeed();
   try{await mmRecover();}catch(err){console.error("[mm] recovery:",err.message);}
+  try{await mmGhostCheck();}catch(err){console.error("[mm] deal money check:",err.message);}
+  {const t=setTimeout(()=>mmGhostCheck().catch(err=>console.error("[mm] deal money check:",err.message)),11*60*1000);if(t.unref)t.unref();}      // the second look (a deal is only settled on two)
   try{await mmReconcile();}catch(err){console.error("[mm] balance check:",err.message);}
   try{await mmBackupReminder();}catch(err){console.error("[mm] backup reminder:",err.message);}
   try{await mmFlowRebuild();}catch(err){console.error("[mm] flow rebuild:",err.message);}
@@ -16401,6 +16515,7 @@ client.once(Events.ClientReady,async()=>{
     setInterval(()=>mmWatchdog().catch(e=>console.error("[mm] watchdog:",e.message)),30*1000);          // v29: its own timer, so a stuck sweep can't stop it
     setTimeout(()=>mmWatchdog().catch(e=>console.error("[mm] watchdog:",e.message)),45*1000);
     setInterval(()=>mmReconcile().catch(e=>console.error("[mm] balance check:",e.message)),60*60*1000);
+    setInterval(()=>mmGhostCheck().catch(e=>console.error("[mm] deal money check:",e.message)),30*60*1000);          // v51: is each deal's money really in its wallet
     setInterval(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),GF.TICK_MS);          // v47: one deposit pays for every chain that is low on gas
     setTimeout(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),45*1000);
     setTimeout(()=>mmTick().catch(()=>{}),8*1000);
