@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v52";
+const BOT_VERSION="v53";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -6932,7 +6932,7 @@ async function mmGhostCheck(){
         if(e.ghost)await mmUpdate(e.id,y=>{delete y.ghost;}).catch(()=>{});
         if(!f.signer&&!e.nokeyTold){
           await mmUpdate(e.id,y=>{y.nokeyTold=now;}).catch(()=>{});
-          acted.push({id:e.id,did:"nokey"});
+          acted.push({id:e.id,did:"nokey"});console.log(`[mm] check ${e.id}: the money is in a wallet the bot has no key for: the owners were told`);
           mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Money In A Wallet The Bot Can't Use").setDescription(`**${e.id}**'s **${mmAmt(e,e.gotRaw)}** is still in \`${e.address}\` on ${MM_CHAINS[e.chain].name}, but that is not one of the bot's wallets any more (an old key), so the bot can't pay it out.\n\nThe money is safe there. Whoever has that wallet's key can move it.${ch?"":" Its ticket is gone."}`).setTimestamp()]});
         }
         continue;
@@ -6943,7 +6943,7 @@ async function mmGhostCheck(){
       const landed=await mmFindLanded(e).catch(()=>null);
       if(landed){
         const done=await mmFinish(e.id,landed,"its payout had landed (found by the balance check)").catch(()=>null);
-        if(done&&MM_TERMINAL.has(done.state)){acted.push({id:e.id,did:"landed"});await mmAnnounceDone(done).catch(()=>{});}
+        if(done&&MM_TERMINAL.has(done.state)){acted.push({id:e.id,did:"landed"});console.log(`[mm] check ${e.id}: its payout ${landed} had landed: finished as paid`);await mmAnnounceDone(done).catch(()=>{});}
         continue;
       }
       const why=mmGhostWhy(e,f),links=(f.out||[]).slice(0,2).map(o=>MM_CHAINS[e.chain].tx?`[${mmShort(o.sig)}](${MM_CHAINS[e.chain].tx}${o.sig})`:mmShort(o.sig)).join(" · ");
@@ -6955,11 +6955,11 @@ async function mmGhostCheck(){
         }).catch(()=>null);
         if(!closed||closed.state!=="cancelled")continue;
         mmSaveTicket(closed.channelId,t=>{if(t.mmId===closed.id)t.mmStage=null;});
-        acted.push({id:e.id,did:"closed"});
+        acted.push({id:e.id,did:"closed"});console.log(`[mm] check ${e.id}: CLOSED — its ticket is gone and its wallet holds ${mmAmt(e,f.held.toString())} of ${mmAmt(e,e.gotRaw)} (${why})`);
         mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal Closed: The Money Wasn't There").setDescription(`**${e.id}** said it held **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}, and its ticket is gone, so it could never be paid. I closed it: it no longer counts as holding anything.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nDepositor <@${e.depositorId}> · recipient <@${e.recipientId}>. If someone is still owed, pay them yourself.`).setFooter(kFoot(e.id)).setTimestamp()]});
       }else if(!e.ghostTold){
         await mmUpdate(e.id,y=>{y.ghostTold=now;}).catch(()=>{});
-        acted.push({id:e.id,did:"told"});
+        acted.push({id:e.id,did:"told"});console.log(`[mm] check ${e.id}: the owners were told (its ticket is open, so it stays as it is)`);
         mmAlertOwners({embeds:[mmKE("warn").setTitle("Middleman Deal: The Money Isn't In Its Wallet").setDescription(`**${e.id}** says it holds **${mmAmt(e,e.gotRaw)}**, but its wallet \`${mmShort(e.address)}\` holds **${mmAmt(e,f.held.toString())}**${f.others>0n?` (other deals count on ${mmAmt(e,f.others.toString())} of it)`:""}.\n\nWhat the chain shows: ${why}.${links?`\n${links}`:""}\n\nIts ticket is still open, so I left it as it is. Once it's sorted: \`$mm close ${e.id} confirm\`.`).setFooter(kFoot(e.id)).setTimestamp()]});
       }
     }
