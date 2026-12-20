@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v51";
+const BOT_VERSION="v52";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -6939,6 +6939,7 @@ async function mmGhostCheck(){
       }
       if(!e.ghost||!e.ghost.first){await mmUpdate(e.id,y=>{y.ghost={first:now,held:f.held.toString()};}).catch(()=>{});continue;}
       if(now-e.ghost.first<10*60*1000)continue;                                      // seen twice, at least ten minutes apart, before anything is done
+      if(f.held*2n>=f.need)continue;                                                // most of it is there (a fee or rent difference): in the log, nothing done
       const landed=await mmFindLanded(e).catch(()=>null);
       if(landed){
         const done=await mmFinish(e.id,landed,"its payout had landed (found by the balance check)").catch(()=>null);
