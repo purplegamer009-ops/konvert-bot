@@ -46,7 +46,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v49";
+const BOT_VERSION="v50";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -12050,7 +12050,7 @@ async function priceSelfCheck(){
   }
 }
 
-const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent,GatewayIntentBits.GuildMembers,GatewayIntentBits.GuildInvites],partials:[Partials.Channel]});
+const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent,GatewayIntentBits.GuildMembers,GatewayIntentBits.GuildInvites,GatewayIntentBits.DirectMessages],partials:[Partials.Channel]});      // (v50: DMs, for $bal only)
 const state={pending:{},mineGames:{},cooldowns:{},alerts:[],passes:{},c2cSelections:{},feedChannel:null,feedEnabled:false,volumeAdj:{},feeMode:"standard",referralDMsEnabled:true,liveLbMessageId:null,liveLbChannelId:null,promos:{},konvTagUsers:new Set(),exchangerWallets:{},personalWallets:{"SOL":"BKvzCkm4VuKHSwJp9r2ETC1gUxmLxXiFzAxtDrD3a4GP","ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-BNB":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","BTC":"bc1quegp7cr4ulek6aq2aher8mgflfm8r7smpzmk3l","LTC":"Lcdmd7GoVYiHgFit1NajGftM8pwXmr4YNk"},activeGiveaway:null,dualPromo:null};
 
 function buildLeaderboardVolumes(){
@@ -13275,8 +13275,712 @@ async function completeTrade(interaction,ticket,tickets){
   setTimeout(()=>{_postOnce().catch(()=>{});},90*1000);
 }
 
+// ═══ v50: Hawk's own SOL: $bal ════════════════════════════════════════════════════════════════════════════════════════════════════
+// Read-only: the bot only READS the public Solana chain for these addresses (no key, nothing is ever signed or sent). For one person: BAL_OWNER_ID (Hawk).
+//  · $bal: live SOL in the wallet and staked, in USD and CAD, profit or loss today / 7 days / 1 year, and what staking earned. Typed in the server, the
+//    command is removed and the answer goes to DMs; typed in the bot's DMs, it answers there. A Refresh button reads it all again.
+//  · Every morning (09:00 Toronto; `$bal daily 8:30`, `$bal daily off`) the same card arrives by DM.
+//  · A DM when something unusual happens: SOL or tokens leave, the stake is changed (unstaking, withdrawn, new authority, new validator), the wallet gives
+//    a token permission or signs something, the validator stops voting or raises its fee, a staking reward is missed, SOL moves 10% in a day, or the
+//    balance drops with no transaction to explain it.
+//  Profit and loss is what the price and staking did: SOL added or taken out is not profit or loss (each move is valued at the price of its time).
+//  Stake accounts this wallet controls are found by themselves; an address that turns out to be a validator's vote account is watched as the validator,
+//  never counted as money.
+const BAL_OWNER_ID=String(process.env.BAL_OWNER_ID||"1203760586379370601").replace(/\D/g,"")||"1203760586379370601";
+const BAL_ADDRS0=["3jGmmr6EidxrM46evgHSLrm7JNcGrS8VU5EqmpN97MP7","4qPDxjd9QoRn2j1eddPL3sMdM1Fs1VZzLVTf8DaKkVcB"];
+const BAL_TZ="America/Toronto",BAL_STAKE="Stake11111111111111111111111111111111111111",BAL_VOTE="Vote111111111111111111111111111111111111111",BAL_SYS="11111111111111111111111111111111",BAL_JITO="4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7";
+let BAL_POLL_MS=60*1000,BAL_CHECK_MS=10*60*1000,BAL_HIST_MS=20*1000,BAL_FIND_MS=6*60*60*1000,BAL_HIST_CAP=3000,BAL_YEAR_S=365*86400,BAL_PX_MOVE=10,BAL_DROP_LAM=5000000;
+const _bal={cfg:null,state:null,kinds:{},found:{},hist:{},rwh:{},tx:new Map(),rw:new Map(),bt:new Map(),px:new Map(),pxBusy:new Map(),warnAt:new Map(),
+  loaded:null,started:false,polling:null,histBusy:false,checking:null,ei:null,sched:null,sinceCheck:0,lastTotal:null,dropHits:0,delinq:{},stakeTxAt:{},dailyDone:null,refreshAt:0,histLogged:false,findAt:0,pruneAt:0};
+const balB58=a=>typeof a==="string"&&/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a);
+const balShort=a=>a?`${String(a).slice(0,4)}…${String(a).slice(-4)}`:"?";
+const balSol=l=>(Number(l||0)/1e9).toLocaleString("en-US",{minimumFractionDigits:4,maximumFractionDigits:4});
+const balNum=n=>Number(n).toLocaleString("en-US",{maximumFractionDigits:Math.abs(n)>=1000?0:Math.abs(n)>=1?2:6});
+const balSigned=(code,n)=>(n<0?"−":"+")+fxMoney(code,Math.abs(n));
+const balPct=p=>(p<0?"−":"+")+Math.abs(p).toFixed(Math.abs(p)<10?2:1)+"%";
+const balAgo=s=>{const d=Math.max(0,Date.now()/1000-s);return d<3600?`${Math.max(1,Math.round(d/60))}m ago`:d<172800?`${Math.round(d/3600)}h ago`:`${Math.round(d/86400)}d ago`;};
+const balIcon=s=>({active:"✅",starting:"⏳",unstaking:"🟠",unstaked:"⚪",idle:"⚪"})[s]||"▫️";
+const balStatusWord=s=>({active:"active, earning",starting:"starting (earns from next epoch)",unstaking:"unstaking",unstaked:"unstaked (can be withdrawn)",idle:"not delegated"})[s]||s;
+function balWarn(key,e){const now=Date.now();if(now-(_bal.warnAt.get(key)||0)<30*60*1000)return;_bal.warnAt.set(key,now);console.warn(`[bal] ${key}: ${String(e&&e.message||e).slice(0,160)}`);}
+const balRpc=(method,params,opts)=>mmRpc("sol",method,params,{timeoutMs:20000,...(opts||{})});
+// a node that refuses (not just a busy one) is not the last word: each node is asked in turn
+async function balRpcAny(method,params,opts){
+  const n=mmRpcUrls("sol").length;let last=null;
+  for(let i=0;i<n;i++){try{return await balRpc(method,params,{...(opts||{}),start:i,one:true});}catch(e){last=e;}}
+  throw last||new Error("no node");
+}
+async function balDm(payload){try{const u=await client.users.fetch(BAL_OWNER_ID);await u.send(payload);return true;}catch(e){balWarn("dm",e);return false;}}
+const balSave=k=>MMDB.set("bal:"+k,_bal[k]).catch(e=>balWarn("save "+k,e));
+
+async function balLoad(){
+  if(_bal.loaded)return _bal.loaded;
+  _bal.loaded=(async()=>{
+    const [cfg,st,kinds,found,hist,rwh]=await Promise.all(["cfg","state","kinds","found","hist","rwh"].map(k=>MMDB.get("bal:"+k)));
+    _bal.cfg={addrs:BAL_ADDRS0.slice(),daily:"09:00",alerts:true,minOut:0.01,...(cfg&&typeof cfg==="object"?cfg:{})};
+    _bal.cfg.addrs=[...new Set((Array.isArray(_bal.cfg.addrs)?_bal.cfg.addrs:[]).filter(balB58))];
+    _bal.state={since:Math.floor(Date.now()/1000),stake:{},val:{},rwEpoch:null,...(st&&typeof st==="object"?st:{})};      // since = the first start: nothing older ever alerts
+    if(!st)await MMDB.set("bal:state",_bal.state);
+    const obj=x=>x&&typeof x==="object"&&!Array.isArray(x)?x:{};
+    _bal.kinds=obj(kinds);_bal.found=obj(found);_bal.hist=obj(hist);_bal.rwh=obj(rwh);
+    for(const [k,v] of await MMDB.list("bal:tx:"))if(v&&typeof v==="object")_bal.tx.set(k.slice(7),v);
+    for(const [k,v] of await MMDB.list("bal:rw:"))if(v&&typeof v==="object")_bal.rw.set(k.slice(7),v);
+    return true;
+  })().catch(e=>{_bal.loaded=null;throw e;});
+  return _bal.loaded;
+}
+// what an account is: a wallet, a stake account (with its stake), a validator's vote account, something else, or nothing (no SOL, never made or closed)
+const balEp=x=>{if(x==null)return null;const s=String(x);return s.length>15?Infinity:Number(s);};
+function balParse(a,v,epoch){
+  if(!v)return {a,kind:"none",lamports:0};
+  const lam=Number(v.lamports)||0;
+  if(v.owner===BAL_STAKE){
+    const p=(v.data&&v.data.parsed)||{},info=p.info||{},meta=info.meta||{},auth=meta.authorized||{},del=(info.stake&&info.stake.delegation)||null;
+    const st={type:p.type||null,staker:auth.staker||null,withdrawer:auth.withdrawer||null,voter:del?del.voter:null,stake:del?Number(del.stake)||0:0,act:del?balEp(del.activationEpoch):null,deact:del?balEp(del.deactivationEpoch):null};
+    st.status=st.type!=="delegated"||!st.voter?"idle":st.deact!=null&&st.deact!==Infinity?(epoch>st.deact?"unstaked":"unstaking"):st.act!=null&&st.act>=epoch?"starting":"active";
+    return {a,kind:"stake",lamports:lam,stake:st};
+  }
+  if(v.owner===BAL_VOTE){const info=(v.data&&v.data.parsed&&v.data.parsed.info)||{};return {a,kind:"vote",lamports:lam,vote:{commission:info.commission,node:info.nodePubkey}};}
+  if(v.owner===BAL_SYS)return {a,kind:"wallet",lamports:lam};
+  return {a,kind:"other",lamports:lam,owner:v.owner};
+}
+function balTracked(){
+  const W=[],S=[],V=[];
+  for(const a of _bal.cfg.addrs){const k=_bal.kinds[a];if(k==="stake")S.push(a);else if(k==="vote")V.push(a);else if(k!=="other")W.push(a);}
+  for(const a of Object.keys(_bal.found))if(!S.includes(a)&&!W.includes(a)&&!V.includes(a))S.push(a);
+  return {wallets:W,stakes:S,votes:V,watch:[...W,...S]};
+}
+async function balEnsure(){
+  await balLoad();
+  const need=_bal.cfg.addrs.filter(a=>!_bal.kinds[a]||_bal.kinds[a]==="none");
+  if(need.length){
+    const r=await balRpc("getMultipleAccounts",[need,{encoding:"jsonParsed",commitment:"confirmed"}]);
+    let changed=false;
+    need.forEach((a,i)=>{const p=balParse(a,r&&Array.isArray(r.value)?r.value[i]:null,0);const k=p.kind==="none"?(_bal.kinds[a]||"none"):p.kind;if(_bal.kinds[a]!==k){_bal.kinds[a]=k;changed=true;}});
+    if(changed)await balSave("kinds");
+  }
+  if(!_bal.findAt)await balDiscover().catch(e=>balWarn("finding stake accounts",e));
+}
+// every stake account a watched wallet can withdraw from (the stake program, by withdraw authority at byte 44)
+async function balDiscover(){
+  _bal.findAt=Date.now();
+  let added=0;
+  for(const w of balTracked().wallets){
+    const res=await balRpcAny("getProgramAccounts",[BAL_STAKE,{encoding:"jsonParsed",commitment:"confirmed",filters:[{dataSize:200},{memcmp:{offset:44,bytes:w}}]}],{timeoutMs:45000});
+    for(const x of Array.isArray(res)?res:[]){const a=x&&x.pubkey;if(balB58(a)&&!_bal.found[a]&&!_bal.cfg.addrs.includes(a)){_bal.found[a]={by:w,at:Date.now()};added++;}}
+  }
+  if(added){await balSave("found");_bal.lastTotal=null;}
+  return added;
+}
+async function balEpochInfo(fresh){
+  if(!fresh&&_bal.ei&&Date.now()-_bal.ei.at<60*1000)return _bal.ei;
+  const ei=await balRpc("getEpochInfo",[{commitment:"confirmed"}]);
+  _bal.ei={epoch:Number(ei.epoch),slotIndex:Number(ei.slotIndex),slotsInEpoch:Number(ei.slotsInEpoch),absoluteSlot:Number(ei.absoluteSlot),at:Date.now()};
+  return _bal.ei;
+}
+async function balSchedule(){
+  if(_bal.sched)return _bal.sched;
+  const s=await balRpc("getEpochSchedule",[]);
+  _bal.sched={spe:Number(s&&s.slotsPerEpoch)||432000,fne:Number(s&&s.firstNormalEpoch)||0,fns:Number(s&&s.firstNormalSlot)||0};
+  return _bal.sched;
+}
+const balFirstSlot=(sc,e)=>e>=sc.fne?sc.fns+(e-sc.fne)*sc.spe:0;
+// seconds in an epoch, from rewards whose time is known (about two days)
+function balEpochSecs(){
+  let lo=null,hi=null;
+  for(const [k,r] of _bal.rw){if(!r.t)continue;const e=Number(k.slice(k.lastIndexOf(":")+1));if(!lo||e<lo.e)lo={e,t:r.t};if(!hi||e>hi.e)hi={e,t:r.t};}
+  return lo&&hi&&hi.e-lo.e>=3?Math.min(4*86400,Math.max(86400,(hi.t-lo.t)/(hi.e-lo.e))):432000*0.4;
+}
+async function balBlockTime(slot){
+  if(_bal.bt.has(slot))return _bal.bt.get(slot);
+  const t=Number(await balRpc("getBlockTime",[slot]))||null;
+  if(t){_bal.bt.set(slot,t);if(_bal.bt.size>3000)_bal.bt.delete(_bal.bt.keys().next().value);}
+  return t;
+}
+
+// ── transactions ──
+const BAL_KEEP={system:["source","destination","lamports","newAccount"],
+  stake:["stakeAccount","source","destination","newSplitAccount","voteAccount","lamports","newAuthority","authorityType","authority","stakeAuthority","withdrawAuthority","authorized","staker","withdrawer"],
+  "spl-token":["source","destination","owner","authority","delegate","mint","newAuthority","authorityType","account","amount","tokenAmount"]};
+function balTxRec(tx,W){
+  const m=tx&&tx.transaction&&tx.transaction.message,meta=tx&&tx.meta;
+  if(!m||!meta)return null;
+  const keys=(m.accountKeys||[]).map(k=>typeof k==="string"?{pubkey:k}:(k||{})),pre=meta.preBalances||[],post=meta.postBalances||[];
+  const d={};let nz=0;
+  keys.forEach((k,i)=>{const v=Number(post[i])-Number(pre[i]);if(k.pubkey&&v&&Number.isFinite(v)&&nz<40){d[k.pubkey]=(d[k.pubkey]||0)+v;nz++;}});
+  const rec={t:Number(tx.blockTime)||Math.floor(Date.now()/1000),sl:Number(tx.slot)||0,d,f:Number(meta.fee)||0};
+  if(meta.err)rec.e=1;
+  const signers=keys.filter(k=>k.signer).map(k=>k.pubkey);if(signers.length)rec.s=signers.slice(0,4);
+  const all=[...(m.instructions||[])];for(const g of meta.innerInstructions||[])for(const x of (g&&g.instructions)||[])all.push(x);
+  const k=[];let jito=false;
+  for(const ins of all){
+    if(!ins)continue;
+    if(ins.programId===BAL_JITO)jito=true;
+    const prog=ins.program==="spl-token-2022"?"spl-token":ins.program;
+    if(!ins.parsed||typeof ins.parsed!=="object"||!BAL_KEEP[prog])continue;
+    const info=ins.parsed.info||{},i={};
+    for(const f of BAL_KEEP[prog])if(info[f]!=null)i[f]=f==="tokenAmount"?String(info[f].uiAmountString??info[f].amount??""):f==="authorized"?{w:info[f].withdrawer||null,s:info[f].staker||null}:info[f];
+    if(k.length<24)k.push({p:prog,t:String(ins.parsed.type||""),i});
+  }
+  if(k.length)rec.k=k;
+  if(jito)rec.j=1;
+  const tk={},add=(arr,sg)=>{for(const b of arr||[]){if(!b||!W.has(b.owner))continue;const ua=b.uiTokenAmount||{},amt=Number(ua.uiAmountString??ua.uiAmount)||0,key=b.owner+"|"+b.mint;tk[key]=(tk[key]||0)+sg*amt;}};
+  add(meta.preTokenBalances,-1);add(meta.postTokenBalances,1);
+  const tkl=Object.entries(tk).filter(([,v])=>Math.abs(v)>1e-12).map(([key,v])=>{const [o,mint]=key.split("|");return [o,mint,v];});
+  if(tkl.length)rec.tk=tkl.slice(0,8);
+  return rec;
+}
+// a stake account the wallet just made (or split off one it already has) is followed from now on
+function balLearn(rec,tr){
+  const W=new Set(tr.wallets),S=new Set(tr.stakes);let added=false;
+  for(const x of rec.k||[]){
+    if(x.p!=="stake")continue;
+    const i=x.i||{};let acct=null;
+    if(/^initialize/.test(x.t)&&(W.has(i.withdrawer)||(i.authorized&&W.has(i.authorized.w))))acct=i.stakeAccount;
+    else if(x.t==="split"&&S.has(i.stakeAccount))acct=i.newSplitAccount;
+    if(balB58(acct)&&!_bal.found[acct]&&!_bal.cfg.addrs.includes(acct)){_bal.found[acct]={by:"tx",at:Date.now()};added=true;}
+  }
+  return added;
+}
+async function balFetchTxs(sigs){
+  const out=new Map();
+  for(let i=0;i<sigs.length;i+=5){
+    const part=sigs.slice(i,i+5);
+    const res=await mmRpcBatch("sol",part.map(s=>({method:"getTransaction",params:[s,{encoding:"jsonParsed",maxSupportedTransactionVersion:0,commitment:"confirmed"}]})),{timeoutMs:30000});
+    part.forEach((s,j)=>out.set(s,res[j]||null));
+  }
+  return out;
+}
+async function balKeep(sig,rec){_bal.tx.set(sig,rec);await MMDB.set("bal:tx:"+sig,rec).catch(e=>balWarn("save transaction",e));}
+// a transaction from after the watch began is judged, and told once (whichever copy of the bot gets there first)
+async function balJudge(sig,rec,tr,out){
+  if(!(rec.t>=_bal.state.since)||!_bal.cfg.alerts)return;
+  const items=balEvalTx(sig,rec,tr);
+  if(items.length&&await MMDB.add("bal:al:"+sig,{at:Date.now()}).catch(()=>false))out.push(...items);
+}
+const balMine=(rec,W)=>(rec.s||[]).some(x=>W.has(x));
+// the change one transaction made to everything watched, in lamports; mev = Jito tips paid into a stake account (staking profit, not money put in)
+function balTxMove(rec,tr){
+  const W=new Set(tr.wallets),S=new Set(tr.stakes),mine=balMine(rec,W);let d=0,mev=0;
+  for(const [a,v] of Object.entries(rec.d||{})){if(W.has(a)||S.has(a))d+=v;if(rec.j&&!mine&&S.has(a)&&v>0)mev+=v;}
+  return {d,mev,flow:d-mev,mine};
+}
+// what the owner is told about one transaction: [{lvl:"bad"|"warn"|"info",text}]
+function balEvalTx(sig,rec,tr){
+  const W=new Set(tr.wallets),S=new Set(tr.stakes),T=new Set([...W,...S]),mv=balTxMove(rec,tr),items=[],say=(lvl,text)=>items.push({lvl,text,sig});
+  const min=Math.max(1,Math.round((Number(_bal.cfg.minOut)||0)*1e9)),notMe=mv.mine?"":" — **your wallet did not sign this**";
+  let withdrew=false;
+  for(const x of rec.k||[]){
+    const i=x.i||{};
+    if(x.p==="stake"){
+      if(![i.stakeAccount,i.source,i.destination,i.newSplitAccount].some(a=>a&&S.has(a)))continue;
+      const acct=i.stakeAccount||i.destination||i.source;
+      if(x.t==="deactivate"||x.t==="deactivateDelinquent"){_bal.stakeTxAt[acct]=Date.now();say(mv.mine?"warn":"bad",`**Unstaking started** on stake \`${balShort(acct)}\`${x.t==="deactivateDelinquent"?" (the validator was down, so anyone could do this)":notMe}. It stops earning; it can be withdrawn after this epoch.`);}
+      else if(x.t==="withdraw"){withdrew=true;say(W.has(i.destination)&&mv.mine?"warn":"bad",`**${balSol(i.lamports)} SOL withdrawn** from stake \`${balShort(acct)}\` to \`${balShort(i.destination)}\`${W.has(i.destination)?" (your wallet)":""}${notMe}`);}
+      else if(/^authorize/.test(x.t)){const ok=W.has(i.newAuthority);say(ok?"info":"bad",`**Stake control changed**: the ${String(i.authorityType||"authority").toLowerCase()} of \`${balShort(acct)}\` is now \`${balShort(i.newAuthority)}\`${ok?" (your wallet)":" — **not your wallet**. If this wasn't you, your stake is at risk."}`);}
+      else if(x.t==="delegate"){_bal.stakeTxAt[acct]=Date.now();say(mv.mine?"info":"warn",`Stake \`${balShort(acct)}\` delegated to validator \`${balShort(i.voteAccount)}\`${notMe}`);}
+      else if(x.t==="split")say("warn",`Stake split: **${balSol(i.lamports)} SOL** moved from \`${balShort(i.stakeAccount)}\` to \`${balShort(i.newSplitAccount)}\`${notMe}`);
+      else if(x.t==="merge")say("warn",`Stake \`${balShort(i.source)}\` merged into \`${balShort(i.destination)}\`${notMe}`);
+      else if(/^setLockup/.test(x.t))say("bad",`**Lockup changed** on stake \`${balShort(acct)}\`${notMe}`);
+      else if(!/^initialize/.test(x.t))say("warn",`Stake action \`${x.t}\` on \`${balShort(acct)}\`${notMe}`);
+    }else if(x.p==="spl-token"){
+      const owner=i.owner||i.authority;
+      if(!owner||!W.has(owner))continue;
+      if(/^approve/.test(x.t))say("bad",`**Token permission given**: \`${balShort(i.delegate)}\` can now move your tokens${i.mint?` (\`${balShort(i.mint)}\`)`:""}. If that wasn't on purpose, revoke it now.`);
+      else if(x.t==="setAuthority")say("bad",`**Token account control changed** to \`${balShort(i.newAuthority)}\``);
+    }
+  }
+  if(mv.flow<=-min&&!withdrew){
+    let to=null,best=0;for(const [a,v] of Object.entries(rec.d||{}))if(!T.has(a)&&v>best){best=v;to=a;}
+    const fromStake=!Object.entries(rec.d||{}).some(([a,v])=>W.has(a)&&v<0);
+    say("bad",`**${balSol(-mv.flow)} SOL left your ${fromStake?"stake":"wallet"}**${to?` to \`${balShort(to)}\``:""}${notMe}`);
+  }else if(mv.flow>=min){
+    let from=null,best=0;for(const [a,v] of Object.entries(rec.d||{}))if(!T.has(a)&&v<best){best=v;from=a;}
+    say("info",`Received **${balSol(mv.flow)} SOL**${from?` from \`${balShort(from)}\``:""}`);
+  }else{
+    const staked=Object.entries(rec.d||{}).filter(([a,v])=>S.has(a)&&v>0).reduce((s,[,v])=>s+v,0);
+    if(mv.mine&&staked>=min&&!mv.mev)say("info",`You moved **${balSol(staked)} SOL** into stake`);
+  }
+  for(const [o,mint,v] of rec.tk||[]){
+    if(!W.has(o))continue;
+    if(v<0)say("warn",`**${balNum(-v)} tokens left** your wallet (\`${balShort(mint)}\`)${notMe}`);
+    else if(mv.mine)say("info",`Got ${balNum(v)} tokens (\`${balShort(mint)}\`)`);
+  }
+  if(!items.length&&mv.mine&&Math.abs(mv.flow)<=1000000)say("warn",rec.e?"A transaction from your wallet **failed** (only the fee was paid)":"Your wallet **signed a transaction** (no SOL moved). If that wasn't you, check it.");
+  return items;
+}
+function balAlertEmbed(items,title){
+  const tone=items.some(x=>x.lvl==="bad")?"bad":items.some(x=>x.lvl==="warn")?"warn":"brand";
+  const lines=items.slice(0,8).map(x=>`${x.lvl==="bad"?"🔴":x.lvl==="warn"?"🟠":"🔵"} ${x.text}${x.sig?`  ·  [view](https://solscan.io/tx/${x.sig})`:""}`);
+  if(items.length>8)lines.push(`…and ${items.length-8} more`);
+  return kEmbed("My SOL",tone).setTitle(title||(tone==="bad"?"🚨 Check your wallet":tone==="warn"?"⚠️ Heads up":"Wallet activity"))
+    .setDescription(lines.join("\n").slice(0,4000)).setFooter(kFoot("Only you get these  ·  $bal alerts off to pause")).setTimestamp();
+}
+// new transactions on the watched addresses: kept for the history, and anything unusual DM'd (each transaction once, whichever copy of the bot sees it first)
+async function balPoll(){
+  if(_bal.polling)return _bal.polling;
+  _bal.polling=(async()=>{
+    await balLoad();
+    let tr=balTracked();
+    const fresh=new Map();
+    for(const a of tr.watch){
+      let before=null;
+      for(let k=0;k<4;k++){
+        let page;try{page=await balRpc("getSignaturesForAddress",[a,{limit:25,commitment:"confirmed",...(before?{before}:{})}]);}catch(e){balWarn("watch "+balShort(a),e);break;}
+        if(!Array.isArray(page))break;
+        let known=false;
+        for(const s of page){if(!s||!s.signature)continue;if(_bal.tx.has(s.signature))known=true;else fresh.set(s.signature,s);}
+        if(known||page.length<25||!_bal.hist[a])break;                                    // reached what is already read
+        before=page[page.length-1].signature;
+      }
+    }
+    if(!fresh.size)return [];
+    const list=[...fresh.values()].sort((x,y)=>(Number(x.slot)||0)-(Number(y.slot)||0));
+    const got=await balFetchTxs(list.map(s=>s.signature));
+    const alerts=[];let learned=false;
+    for(const s of list){
+      const tx=got.get(s.signature);if(!tx)continue;                                     // not readable yet: the next look tries again
+      const rec=balTxRec(tx,new Set(tr.wallets));if(!rec)continue;
+      if(balLearn(rec,tr)){learned=true;tr=balTracked();}
+      await balKeep(s.signature,rec);
+      _bal.sinceCheck+=balTxMove(rec,tr).d;
+      await balJudge(s.signature,rec,tr,alerts);
+    }
+    if(learned)await balSave("found");
+    if(alerts.length)await balDm({embeds:[balAlertEmbed(alerts)]});
+    return alerts;
+  })().catch(e=>{balWarn("watch",e);return [];}).finally(()=>{_bal.polling=null;});
+  return _bal.polling;
+}
+
+// ── history: every transaction of the last year (a stake account's whole life) and every staking reward, read once and kept ──
+async function balHistTick(){
+  if(_bal.histBusy)return null;
+  _bal.histBusy=true;
+  try{
+    await balEnsure();
+    let tr=balTracked(),budget=25,changed=false,learned=false;const alerts=[];
+    for(const a of tr.watch){
+      const h=_bal.hist[a]||(_bal.hist[a]={done:false,before:null,oldestT:null,n:0});
+      while(!h.done&&budget>0){
+        let page;
+        try{page=await balRpcAny("getSignaturesForAddress",[a,{limit:100,commitment:"confirmed",...(h.before?{before:h.before}:{})}]);}
+        catch(e){h.errs=(h.errs||0)+1;balWarn("history "+balShort(a),e);budget=0;break;}
+        if(!Array.isArray(page))break;
+        const need=page.filter(s=>s&&s.signature&&!_bal.tx.has(s.signature)),take=need.slice(0,budget);
+        if(take.length){
+          let got;try{got=await balFetchTxs(take.map(s=>s.signature));}catch(e){balWarn("history read",e);budget=0;break;}
+          for(const s of take){
+            const tx=got.get(s.signature),rec=tx?balTxRec(tx,new Set(tr.wallets)):null;
+            if(rec){if(balLearn(rec,tr)){learned=true;tr=balTracked();}await balKeep(s.signature,rec);await balJudge(s.signature,rec,tr,alerts);}
+            else{h.miss=(h.miss||0)+1;await balKeep(s.signature,{t:Number(s.blockTime)||0,sl:Number(s.slot)||0,d:{},miss:1});}
+          }
+          budget-=take.length;
+          if(take.length<need.length)break;                                               // out of budget: the rest of this page next time
+        }
+        const last=page[page.length-1];
+        if(last){h.before=last.signature;h.oldestT=Number(last.blockTime)||h.oldestT;h.born=Number(last.slot)||h.born;}
+        h.n+=page.length;changed=true;
+        if(page.length<100){h.done=true;h.full=true;}
+        else if(!tr.stakes.includes(a)&&h.oldestT&&h.oldestT<Date.now()/1000-BAL_YEAR_S-4*86400)h.done=true;   // a wallet needs one year; a stake account its whole (short) life
+        else if(h.n>=BAL_HIST_CAP){h.done=true;h.cap=true;}
+      }
+      if(budget<=0)break;
+    }
+    if(learned){await balSave("found");_bal.lastTotal=null;}
+    if(changed)await balSave("hist");
+    if(alerts.length)await balDm({embeds:[balAlertEmbed(alerts)]});
+    const fresh=await balRewardsTick().catch(e=>{balWarn("rewards",e);return null;});
+    if(!_bal.histLogged&&balAllRead()){_bal.histLogged=true;console.log(`[bal] history read: ${_bal.tx.size} transaction(s), ${[..._bal.rw.values()].filter(r=>r.a>0).length} staking reward(s)`);}
+    return fresh;
+  }finally{_bal.histBusy=false;}
+}
+function balAllRead(){const tr=balTracked();return tr.watch.every(a=>_bal.hist[a]&&_bal.hist[a].done)&&tr.stakes.every(a=>_bal.rwh[a]&&_bal.rwh[a].done);}
+// staking rewards, one epoch at a time (one call covers every stake account): the newest first, then back to the account's start or a year
+async function balRewardsTick(o){
+  const tr=balTracked();if(!tr.stakes.length)return [];
+  const ei=await balEpochInfo(),sc=await balSchedule();
+  const top=ei.epoch-1,maxE=ei.slotIndex>=9000?top:top-1;                                   // an epoch's rewards are paid in the first minutes of the next: wait an hour
+  const yearLow=ei.epoch-Math.ceil(BAL_YEAR_S/balEpochSecs())-2,want=new Map(),put=(e,a)=>{if(e>=0)(want.get(e)||want.set(e,[]).get(e)).push(a);};
+  for(const a of tr.stakes){
+    const p=_bal.rwh[a]||(_bal.rwh[a]={hi:null,lo:null,done:false});
+    if(p.hi==null){put(maxE,a);continue;}
+    for(let e=p.hi+1;e<=maxE&&e<=p.hi+8;e++)put(e,a);
+    if(!p.done&&!(o&&o.top)){
+      const h=_bal.hist[a],born=h&&h.full&&h.born?h.born:null,stop=e=>e<0||e<yearLow||(born!=null&&balFirstSlot(sc,e+1)<born);   // before the account existed, or over a year back
+      if(stop(p.lo-1))p.done=true;
+      else for(let e=p.lo-1;e>=p.lo-8&&!stop(e);e--)put(e,a);
+    }
+  }
+  const epochs=[...want.keys()].sort((x,y)=>y-x).slice(0,8),fresh=[];
+  for(const e of epochs){
+    const list=want.get(e);let res;
+    try{res=await balRpcAny("getInflationReward",[list,{epoch:e,commitment:"finalized"}],{timeoutMs:30000});}
+    catch(err){balWarn("rewards",err);for(const a of list)_bal.rwh[a].fails=(_bal.rwh[a].fails||0)+1;await balSave("rwh");break;}
+    for(const a of list)_bal.rwh[a].fails=0;
+    for(let i=0;i<list.length;i++){
+      const a=list[i],r=Array.isArray(res)?res[i]:null,key=a+":"+e;let rec={a:0,z:1};
+      if(r&&Number(r.amount)>0){
+        rec={a:Number(r.amount),p:Number(r.postBalance)||0,c:r.commission!=null?Number(r.commission):null,s:Number(r.effectiveSlot)||0};
+        rec.t=(await balBlockTime(rec.s).catch(()=>null))||Math.round(Date.now()/1000-(ei.absoluteSlot-rec.s)*0.4);
+      }
+      _bal.rw.set(key,rec);await MMDB.set("bal:rw:"+key,rec).catch(()=>{});
+      const p=_bal.rwh[a];p.hi=p.hi==null?e:Math.max(p.hi,e);p.lo=p.lo==null?e:Math.min(p.lo,e);
+      if(e===top)fresh.push({a,e,amt:rec.a});
+    }
+  }
+  if(epochs.length)await balSave("rwh");
+  return fresh;
+}
+
+// ── prices: SOL now (the bot's usual price lookup and Google's CAD rate), and its history (CoinGecko, CryptoCompare, Kraken) ──
+async function balPrices(){
+  const [q,fx]=await Promise.all([quoteCoin("SOL").catch(()=>null),fxRate("USD","CAD").catch(()=>null)]);
+  const okQ=!!(q&&q.usd>0&&!(q.stale&&Date.now()-(q.ts||0)>PRICE_USABLE_MS));
+  const usd=okQ?Number(q.usd):null,fxr=fx&&fx.rate>0?Number(fx.rate):null;
+  return {usd,cad:usd&&fxr?usd*fxr:null,fx:fxr,change:okQ&&Number.isFinite(Number(q.change))&&q.change!==null?Number(q.change):null};
+}
+async function balSeries(vs,days){
+  const key=vs+":"+days,c=_bal.px.get(key),ttl=days<=8?20*60*1000:3*60*60*1000;
+  if(c&&Date.now()-c.at<ttl)return c.s;
+  if(_bal.pxBusy.has(key))return _bal.pxBusy.get(key);
+  const p=(async()=>{
+    const hour=days<=8,tries=[
+      async()=>{const j=await _getJSON(`https://api.coingecko.com/api/v3/coins/solana/market_chart?vs_currency=${vs}&days=${days}`,_cgHeaders());return ((j&&j.prices)||[]).map(x=>[Number(x[0]),Number(x[1])]);},
+      async()=>{const j=await _getJSON(`https://min-api.cryptocompare.com/data/v2/${hour?"histohour":"histoday"}?fsym=SOL&tsym=${vs.toUpperCase()}&limit=${hour?days*24:days}`);return ((j&&j.Data&&j.Data.Data)||[]).map(x=>[Number(x.time)*1000,Number(x.close)]);}];
+    if(vs==="usd")tries.push(async()=>{const j=await _getJSON(`https://api.kraken.com/0/public/OHLC?pair=SOLUSD&interval=${hour?60:1440}`),arr=Object.values((j&&j.result)||{}).find(Array.isArray)||[];return arr.map(x=>[Number(x[0])*1000,Number(x[4])]);});
+    for(const t of tries){
+      try{const s=(await t()).filter(x=>x[0]>0&&x[1]>0).sort((a,b)=>a[0]-b[0]);if(s.length>=2&&s[s.length-1][0]>Date.now()-3*86400*1000&&s[0][0]<Date.now()-(days-2)*86400*1000){_bal.px.set(key,{at:Date.now(),s});return s;}}catch{}
+    }
+    return c?c.s:null;
+  })().finally(()=>_bal.pxBusy.delete(key));
+  _bal.pxBusy.set(key,p);
+  return p;
+}
+function balAt(s,tSec){
+  if(!s||!s.length)return null;
+  const ms=tSec*1000;
+  if(ms<s[0][0]-2*86400*1000)return null;
+  if(ms<=s[0][0])return s[0][1];
+  let lo=0,hi=s.length-1;
+  if(ms>=s[hi][0])return s[hi][1];
+  while(hi-lo>1){const mid=(lo+hi)>>1;if(s[mid][0]<=ms)lo=mid;else hi=mid;}
+  return s[lo][1];
+}
+
+// ── the numbers ──
+// every change to the watched total: d = the change, f = money put in (+) or taken out (−), r = staking profit
+function balEvents(tr){
+  const S=new Set(tr.stakes),ev=[];
+  for(const rec of _bal.tx.values()){if(rec.miss)continue;const mv=balTxMove(rec,tr);if(mv.d)ev.push({t:rec.t,d:mv.d,f:mv.flow,r:mv.mev});}
+  for(const [k,rw] of _bal.rw){if(!(rw.a>0)||!rw.t)continue;if(S.has(k.slice(0,k.lastIndexOf(":"))))ev.push({t:rw.t,d:rw.a,f:0,r:rw.a});}
+  return ev.sort((x,y)=>x.t-y.t);
+}
+// is everything since t0 read? "ok", "approx" (a reward or a transaction could not be read) or "no" (still reading)
+function balCoverage(tr,t0){
+  let exact=true;
+  for(const a of tr.watch){const h=_bal.hist[a];if(!h||!(h.full||(h.oldestT&&h.oldestT<=t0)))return "no";if(h.miss)exact=false;}
+  const ei=_bal.ei,es=balEpochSecs();
+  for(const a of tr.stakes){
+    const p=_bal.rwh[a];
+    if(p&&p.hi!=null&&(p.done||(ei&&Date.now()/1000-(ei.epoch-p.lo)*es<=t0)))continue;
+    if(p&&(p.fails||0)>=10){exact=false;continue;}                                       // no node will give the rewards right now: go on without them (marked ≈)
+    return "no";
+  }
+  return exact?"ok":"approx";
+}
+// profit or loss since t0: value now − value then − every move in or out at the price of its time
+function balPnl(ev,total,t0,P0,Pn,priceAt){
+  if(!(P0>0)||!(Pn>0))return null;
+  let after=0,flowV=0,inV=0;
+  for(const e of ev){
+    if(e.t<=t0)continue;
+    after+=e.d;
+    if(e.f){const p=priceAt(e.t);if(!(p>0))return null;flowV+=e.f/1e9*p;if(e.f>0)inV+=e.f/1e9*p;}
+  }
+  const S0=total-after;
+  if(S0<-1000000)return {bad:true};
+  const V0=Math.max(0,S0)/1e9*P0,pnl=total/1e9*Pn-V0-flowV,base=V0+inV;
+  return {pnl,pct:base>0?pnl/base*100:null};
+}
+function balStakeStats(live,ev,tr){
+  const W=new Set(tr.wallets),S=new Set(tr.stakes),now=Date.now()/1000;
+  let all=0,exact=true;
+  for(const a of tr.stakes){
+    const row=live.rows.find(r=>r.a===a),h=_bal.hist[a];let net=0,mev=0;
+    for(const rec of _bal.tx.values()){const v=rec.d&&rec.d[a];if(!v)continue;if(rec.j&&v>0&&!balMine(rec,W)){mev+=v;continue;}net+=v;}
+    if(h&&h.full&&!h.cap){all+=(row?row.lamports:0)-net;if(h.miss)exact=false;}
+    else{exact=false;let r=mev;for(const [k,x] of _bal.rw)if(x.a>0&&k.slice(0,k.lastIndexOf(":"))===a)r+=x.a;all+=r;}
+  }
+  const win=s=>ev.filter(e=>e.t>now-s).reduce((x,e)=>x+e.r,0);
+  let lastE=null;const byE=new Map();
+  for(const [k,r] of _bal.rw){
+    const a=k.slice(0,k.lastIndexOf(":")),e=Number(k.slice(k.lastIndexOf(":")+1));
+    if(!S.has(a)||!(r.a>0))continue;
+    const g=byE.get(e)||{a:0,base:0,t:0};g.a+=r.a;g.base+=Math.max(0,(r.p||0)-r.a);g.t=Math.max(g.t,r.t||0);byE.set(e,g);
+    if(lastE==null||e>lastE)lastE=e;
+  }
+  let apy=null;
+  const es=[...byE.keys()].sort((x,y)=>y-x).slice(0,10).filter(e=>byE.get(e).base>0);
+  if(es.length>=2){
+    const rate=es.reduce((s,e)=>s+byE.get(e).a/byE.get(e).base,0)/es.length,secs=balEpochSecs();
+    const mevRate=live.staked>0?win(es.length*secs)-es.reduce((s,e)=>s+byE.get(e).a,0):0;
+    const extra=live.staked>0&&mevRate>0?mevRate/live.staked/es.length:0;
+    apy=((1+rate+extra)**(BAL_YEAR_S/secs)-1)*100;
+  }
+  const partial=tr.stakes.some(a=>{const p=_bal.rwh[a];return p&&!p.done&&(p.fails||0)>=10;});
+  return {all:Math.max(0,all),exact,partial,d1:win(86400),d7:win(7*86400),y1:win(BAL_YEAR_S),last:lastE!=null?{e:lastE,a:byE.get(lastE).a,t:byE.get(lastE).t}:null,apy};
+}
+async function balRead(){
+  const tr=balTracked(),addrs=tr.watch;
+  const [ei,acc]=await Promise.all([balEpochInfo(true),addrs.length?balRpc("getMultipleAccounts",[addrs,{encoding:"jsonParsed",commitment:"confirmed"}]):Promise.resolve({value:[]})]);
+  const rows=addrs.map((a,i)=>balParse(a,acc&&Array.isArray(acc.value)?acc.value[i]:null,ei.epoch));
+  let kc=false;
+  for(const r of rows)if(r.kind!=="none"&&_bal.cfg.addrs.includes(r.a)&&_bal.kinds[r.a]!==r.kind){_bal.kinds[r.a]=r.kind;kc=true;}
+  if(kc)await balSave("kinds");
+  let wallet=0,staked=0;
+  for(const r of rows){if(r.kind==="wallet")wallet+=r.lamports;else if(r.kind==="stake")staked+=r.lamports;}
+  return {at:Date.now(),ei,tr,rows,wallet,staked,total:wallet+staked};
+}
+async function balValidators(live){
+  const vs=[...new Set([...live.rows.filter(r=>r.kind==="stake"&&r.stake.voter&&r.stake.status!=="unstaked").map(r=>r.stake.voter),...live.tr.votes])].slice(0,3),out=[];
+  for(const v of vs){
+    try{
+      const va=await balRpcAny("getVoteAccounts",[{votePubkey:v,commitment:"confirmed"}]);
+      const cur=((va&&va.current)||[]).find(x=>x.votePubkey===v),del=((va&&va.delinquent)||[]).find(x=>x.votePubkey===v),x=cur||del;
+      out.push({v,c:x?Number(x.commission):null,down:!!del,gone:!x});
+    }catch(e){balWarn("validator",e);}
+  }
+  return out;
+}
+async function balView(){
+  await balEnsure();
+  await balPoll();
+  const [live,px]=await Promise.all([balRead(),balPrices()]);
+  await balRewardsTick({top:true}).catch(()=>null);
+  const tr=live.tr,ev=balEvents(tr),now=Date.now()/1000;
+  const [u8,c8,uy,cy]=await Promise.all([balSeries("usd",8),balSeries("cad",8),balSeries("usd",365),balSeries("cad",365)]);
+  const mk=(su,scad)=>({u:t=>balAt(su,t),c:t=>{const v=balAt(scad,t);if(v>0)return v;const x=balAt(su,t);return x>0&&px.fx?x*px.fx:null;}});
+  const pnl=[["Today",86400,mk(u8,c8)],["7 days",7*86400,mk(u8,c8)],["1 year",BAL_YEAR_S,mk(uy,cy)]].map(([label,secs,f])=>{
+    const t0=now-secs,cov=balCoverage(tr,t0);
+    if(cov==="no")return {label,wait:true};
+    let P0u=f.u(t0),P0c=f.c(t0);
+    if(secs===86400&&px.change!=null&&px.usd){P0u=px.usd/(1+px.change/100);if(px.fx)P0c=P0u*px.fx;}       // today: the same 24-hour change every price site shows
+    const u=balPnl(ev,live.total,t0,P0u,px.usd,f.u);
+    if(!u)return {label,nopx:true};
+    if(u.bad)return {label,bad:true};
+    const c=px.cad?balPnl(ev,live.total,t0,P0c,px.cad,f.c):null;
+    return {label,u,c:c&&!c.bad?c:null,approx:cov==="approx"};
+  });
+  const day=ev.filter(e=>e.t>now-86400);
+  return {live,px,pnl,stake:balStakeStats(live,ev,tr),vals:await balValidators(live),tr,day:{inn:day.filter(e=>e.f>0).reduce((s,e)=>s+e.f,0),out:-day.filter(e=>e.f<0).reduce((s,e)=>s+e.f,0)}};
+}
+function balEmbed(v,o){
+  const {live,px}=v,L=[],usd=px.usd?live.total/1e9*px.usd:null,cad=px.cad?live.total/1e9*px.cad:null;
+  L.push(kHero(`${balSol(live.total)} SOL`));
+  L.push(usd!=null?`**${fxMoney("USD",usd)} USD**${cad!=null?`  ·  **${fxMoney("CAD",cad)}**`:""}`:"*No SOL price right now*");
+  L.push(kLedger([["Wallet",`${balSol(live.wallet)} SOL`],["Staked",`${balSol(live.staked)} SOL`],["SOL price",px.usd?`${fxMoney("USD",px.usd)}${px.change!=null?`  ${balPct(px.change)}`:""}`:"—"]],28).trimEnd());
+  L.push("","**Profit / loss**");
+  for(const p of v.pnl){
+    if(p.wait){L.push(`⏳ ${p.label}  ·  reading your history (first time only)`);continue;}
+    if(p.nopx){L.push(`▫️ ${p.label}  ·  price history unavailable right now`);continue;}
+    if(p.bad){L.push(`▫️ ${p.label}  ·  still matching up your history`);continue;}
+    L.push(`${p.u.pnl>=0?"🟢":"🔴"} ${p.label}${p.approx?" ≈":""}  **${balSigned("USD",p.u.pnl)}**${p.c?`  ·  ${balSigned("CAD",p.c.pnl)}`:""}${p.u.pct!=null?`  ·  ${balPct(p.u.pct)}`:""}`);
+  }
+  if(v.tr.stakes.length){
+    const s=v.stake,val=x=>px.usd?`  ·  ${fxMoney("USD",x/1e9*px.usd)}${px.cad?`  ·  ${fxMoney("CAD",x/1e9*px.cad)}`:""}`:"";
+    L.push("","**Staking**");
+    L.push(`Earned all time  **${balSol(s.all)} SOL**${s.exact?"":" (at least)"}${val(s.all)}`);
+    L.push(`Today ${balSol(s.d1)}  ·  7 days ${balSol(s.d7)}  ·  1 year ${balSol(s.y1)} SOL${s.partial?"  *(some rewards can't be read right now)*":""}`);
+    if(s.last)L.push(`Last payout **+${balSol(s.last.a)} SOL** ${s.last.t?balAgo(s.last.t):""}${s.apy!=null&&s.apy>0&&s.apy<100?`  ·  ~${s.apy.toFixed(1)}% a year`:""}`);
+    for(const x of v.vals)L.push(`Validator \`${balShort(x.v)}\`${x.c!=null?`  ·  fee ${x.c}%`:""}  ·  ${x.gone?"⚪ not a validator now":x.down?"🔴 **not voting**":"✅ voting"}`);
+    for(const r of live.rows.filter(r=>r.kind==="stake").slice(0,4))L.push(`Stake \`${balShort(r.a)}\`  ${balIcon(r.stake.status)} ${balStatusWord(r.stake.status)}`);
+  }
+  if(o&&o.daily&&(v.day.inn>=1000000||v.day.out>=1000000))L.push("",`Last 24 hours: received ${balSol(v.day.inn)} SOL  ·  sent ${balSol(v.day.out)} SOL`);
+  const e=kEmbed(o&&o.daily?"Daily Balance":"My SOL").setDescription(L.join("\n").slice(0,4000))
+    .setFooter(kFoot("Live from the Solana chain  ·  profit/loss leaves out SOL you added or took out")).setTimestamp();
+  if(o&&o.daily)e.setTitle("☀️ Good morning, here's your SOL");
+  return e;
+}
+function balRows(v){
+  const row=new ActionRowBuilder().addComponents(kBtn("bal_refresh","Refresh",ButtonStyle.Secondary,{name:"🔄"}));
+  const w=v&&v.tr&&v.tr.wallets[0],s=v&&v.tr&&v.tr.stakes[0];
+  if(w)row.addComponents(kLink("Wallet",`https://solscan.io/account/${w}`));
+  if(s)row.addComponents(kLink("Stake",`https://solscan.io/account/${s}`));
+  return [row];
+}
+async function balCardPayload(o){const v=await balView();return {embeds:[balEmbed(v,o)],components:balRows(v)};}
+
+// ── every 10 minutes: the stake, the validator, missed rewards, a big price move, a drop no transaction explains ──
+async function balCheck(){
+  if(_bal.checking)return _bal.checking;
+  _bal.checking=(async()=>{
+    await balEnsure();
+    await balPoll();
+    const live=await balRead(),st=_bal.state,items=[];
+    for(const r of live.rows){
+      if(!live.tr.stakes.includes(r.a))continue;
+      const key=r.kind==="stake"?`${r.stake.status}|${r.stake.voter||""}`:"closed",prev=st.stake[r.a];
+      st.stake[r.a]=key;
+      if(!prev||prev===key||Date.now()-(_bal.stakeTxAt[r.a]||0)<60*60*1000)continue;       // a transaction alert already said it
+      const [ps,pv]=prev.split("|");
+      if(key==="closed")items.push({lvl:"warn",text:`Stake account \`${balShort(r.a)}\` is now **empty / closed**`});
+      else if(r.stake.status==="unstaked"&&ps!=="unstaked")items.push({lvl:"info",text:`Stake \`${balShort(r.a)}\` finished unstaking: **${balSol(r.lamports)} SOL** can be withdrawn`});
+      else if(r.stake.status==="unstaking"&&ps!=="unstaking")items.push({lvl:"warn",text:`Stake \`${balShort(r.a)}\` is **unstaking** (it stops earning)`});
+      else if(r.stake.status==="active"&&ps==="starting")items.push({lvl:"info",text:`Stake \`${balShort(r.a)}\` is now **active** and earning`});
+      else if((r.stake.voter||"")!==(pv||""))items.push({lvl:"warn",text:`Stake \`${balShort(r.a)}\` now points to validator \`${balShort(r.stake.voter)}\``});
+    }
+    for(const x of await balValidators(live)){
+      if(x.gone)continue;
+      const was=st.val[x.v];
+      _bal.delinq[x.v]=x.down?(_bal.delinq[x.v]||0)+1:0;
+      if(!was){st.val[x.v]={d:false,c:x.c};continue;}
+      if(!was.d&&_bal.delinq[x.v]>=2){was.d=true;items.push({lvl:"bad",text:`Your validator \`${balShort(x.v)}\` **stopped voting**. Your stake earns nothing while it's down.`});}
+      else if(was.d&&!x.down){was.d=false;items.push({lvl:"info",text:`Your validator \`${balShort(x.v)}\` is voting again`});}
+      if(x.c!=null&&was.c!=null&&x.c!==was.c)items.push({lvl:x.c>was.c?"warn":"info",text:`Your validator's fee changed: ${was.c}% → **${x.c}%**`});
+      if(x.c!=null)was.c=x.c;
+    }
+    await balRewardsTick({top:true}).catch(e=>balWarn("rewards",e));
+    const top=live.ei.epoch-1,got=live.tr.stakes.map(a=>({a,r:_bal.rw.get(a+":"+top)}));
+    if(got.length&&got.every(x=>x.r)&&(st.rwEpoch==null||top>st.rwEpoch)){
+      if(st.rwEpoch!=null)for(const x of got){
+        const r=live.rows.find(y=>y.a===x.a&&y.kind==="stake");
+        const earning=r&&r.stake.voter&&r.stake.act!=null&&r.stake.act<top&&(r.stake.deact===Infinity||r.stake.deact==null||r.stake.deact>=top);
+        if(earning&&!(x.r.a>0))items.push({lvl:"bad",text:`**No staking reward** for epoch ${top} on stake \`${balShort(x.a)}\`. Your validator may have been down.`});
+      }
+      st.rwEpoch=top;
+    }
+    const px=await balPrices();
+    if(px.change!=null&&Math.abs(px.change)>=BAL_PX_MOVE){
+      const dir=px.change>0?"up":"down";
+      if(await MMDB.add(`bal:al:px:${dir}:${Math.floor(Date.now()/(12*3600*1000))}`,{at:Date.now()}).catch(()=>false))
+        items.push({lvl:dir==="down"?"warn":"info",text:`SOL is **${dir} ${Math.abs(px.change).toFixed(1)}%** in 24 hours, now ${fxMoney("USD",px.usd)}${px.usd?`. Your SOL: ${fxMoney("USD",live.total/1e9*px.usd)}`:""}`});
+    }
+    if(_bal.lastTotal!=null){
+      const expect=_bal.lastTotal+_bal.sinceCheck;
+      if(live.total<expect-BAL_DROP_LAM){_bal.dropHits++;if(_bal.dropHits===2)items.push({lvl:"bad",text:`Your SOL dropped by **${balSol(expect-live.total)} SOL** and no transaction I can see explains it. Check your wallet now.`});}
+      else _bal.dropHits=0;
+    }
+    if(_bal.lastTotal==null||_bal.dropHits===0||_bal.dropHits>=2){_bal.lastTotal=live.total;_bal.sinceCheck=0;if(_bal.dropHits>=2)_bal.dropHits=0;}
+    await balSave("state");
+    if(items.length&&_bal.cfg.alerts){
+      const k="bal:al:chk:"+crypto.createHash("sha256").update(items.map(x=>x.text).join("|")+"|"+Math.floor(Date.now()/(30*60*1000))).digest("hex").slice(0,24);
+      if(await MMDB.add(k,{at:Date.now()}).catch(()=>false))await balDm({embeds:[balAlertEmbed(items)]});
+    }
+    if(Date.now()-_bal.pruneAt>24*3600*1000){_bal.pruneAt=Date.now();await balPrune().catch(e=>balWarn("tidy",e));}
+    return items;
+  })().finally(()=>{_bal.checking=null;});
+  return _bal.checking;
+}
+// wallet transactions older than the year (and old alert marks) are let go; a stake account's own transactions stay, they make "earned all time"
+async function balPrune(){
+  const S=new Set(balTracked().stakes),old=Date.now()/1000-BAL_YEAR_S-30*86400;
+  for(const [sig,rec] of [..._bal.tx]){if(rec.t&&rec.t<old&&!Object.keys(rec.d||{}).some(a=>S.has(a))){_bal.tx.delete(sig);await MMDB.del("bal:tx:"+sig).catch(()=>{});}}
+  for(const [k,v] of await MMDB.list("bal:al:"))if(v&&v.at&&Date.now()-v.at>60*86400*1000)await MMDB.del(k).catch(()=>{});
+}
+function balTzNow(){
+  const p=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:BAL_TZ,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+  return {date:`${p.year}-${p.month}-${p.day}`,mins:Number(p.hour)*60+Number(p.minute)};
+}
+async function balDailyTick(){
+  await balLoad();
+  const m=/^(\d{1,2}):(\d{2})$/.exec(String(_bal.cfg.daily||""));if(!m)return false;
+  const due=Number(m[1])*60+Number(m[2]),{date,mins}=balTzNow();
+  if(mins<due||mins>due+6*60||_bal.dailyDone===date)return false;
+  _bal.dailyDone=date;
+  if(!await MMDB.add("bal:daily:"+date,{at:Date.now()}).catch(()=>false))return false;
+  let p;
+  try{p=await balCardPayload({daily:true});}
+  catch(e){p={embeds:[kEmbed("Daily Balance","warn").setDescription(`I couldn't read the chain for your morning balance (${String(e&&e.message||e).slice(0,120)}). Type \`$bal\` to try again.`)]};}
+  return balDm(p);
+}
+
+// ── $bal and its button ──
+function balHelpEmbed(note){
+  return kEmbed("My SOL").setTitle("$bal").setDescription([note?`*${note}*\n`:"",
+    "`$bal`  your SOL now (wallet + staked) in USD and CAD, profit/loss today · 7 days · 1 year, and staking earned",
+    "`$bal daily 9:00`  ·  `$bal daily off`  the morning DM (Toronto time)",
+    "`$bal alerts on`  ·  `$bal alerts off`  DMs when something unusual happens",
+    "`$bal alerts min 0.5`  only tell me about SOL moves of 0.5 or more",
+    "`$bal add <address>`  ·  `$bal remove <address>`  watch another wallet or stake account",
+    "",`Watching: ${_bal.cfg?_bal.cfg.addrs.map(a=>`\`${balShort(a)}\``).join(", "):"…"}  ·  alerts ${_bal.cfg&&_bal.cfg.alerts?"on":"off"}  ·  daily ${(_bal.cfg&&_bal.cfg.daily)||"off"}`].join("\n"))
+    .setFooter(kFoot("Read-only: nothing is ever signed or sent"));
+}
+async function balSettings(sub,args){
+  await balLoad();
+  const c=_bal.cfg,say=t=>kEmbed("My SOL","ok").setDescription(t);
+  if(sub==="daily"){
+    const a=String(args.join(" ")||"").trim().toLowerCase();
+    if(/^(off|stop|no)$/.test(a)){c.daily=null;await balSave("cfg");return say("Morning DM **off**. `$bal daily 9:00` turns it back on.");}
+    const m=/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/.exec(a);
+    if(!m)return balHelpEmbed("Say a time, like `$bal daily 9:00` or `$bal daily 8:30am`.");
+    let h=Number(m[1]);const mi=Number(m[2]||0);
+    if(m[3]==="pm"&&h<12)h+=12;if(m[3]==="am"&&h===12)h=0;
+    if(h>23||mi>59)return balHelpEmbed("That isn't a time of day.");
+    c.daily=`${String(h).padStart(2,"0")}:${String(mi).padStart(2,"0")}`;_bal.dailyDone=null;await balSave("cfg");
+    return say(`Morning DM at **${c.daily}** Toronto time.`);
+  }
+  if(sub==="alerts"){
+    const a=(args[0]||"").toLowerCase();
+    if(a==="on"||a==="off"){c.alerts=a==="on";await balSave("cfg");return say(`Alerts **${a}**.`);}
+    if(a==="min"){const n=Number(args[1]);if(!(n>=0&&n<=1e6))return balHelpEmbed("Say an amount of SOL, like `$bal alerts min 0.5`.");c.minOut=n;await balSave("cfg");return say(`I'll tell you about SOL moves of **${n} SOL** or more (stake changes and permissions always).`);}
+    return balHelpEmbed();
+  }
+  if(sub==="add"||sub==="remove"){
+    const a=String(args[0]||"").trim();
+    if(!balB58(a))return balHelpEmbed("That isn't a Solana address.");
+    if(sub==="add"){if(!c.addrs.includes(a))c.addrs.push(a);delete _bal.kinds[a];}
+    else{c.addrs=c.addrs.filter(x=>x!==a);delete _bal.found[a];await balSave("found");}
+    await balSave("cfg");_bal.lastTotal=null;_bal.findAt=0;
+    await balEnsure().catch(()=>{});
+    return say(`${sub==="add"?"Now watching":"Stopped watching"} \`${a}\`${sub==="add"&&_bal.kinds[a]?` (${_bal.kinds[a]==="vote"?"a validator":_bal.kinds[a]==="stake"?"a stake account":_bal.kinds[a]==="none"?"empty for now":_bal.kinds[a]})`:""}.`);
+  }
+  return null;
+}
+async function balCommand(message){
+  const m=/^\s*\$(?:bal|balance|pnl)(?:\s+([\s\S]*))?$/i.exec(String(message.content||""));
+  if(!m||message.author.id!==BAL_OWNER_ID)return false;
+  const inServer=!!(message.guild||message.guildId);
+  if(inServer)message.delete().catch(()=>{});                                            // private: the command goes, the answer comes by DM
+  else if(message.channel&&message.channel.sendTyping)message.channel.sendTyping().catch(()=>{});
+  const args=String(m[1]||"").trim().split(/\s+/).filter(Boolean),sub=(args[0]||"").toLowerCase();
+  let payload;
+  try{
+    if(!sub||sub==="now")payload=await balCardPayload({});
+    else if(sub==="help")payload={embeds:[(await balLoad(),balHelpEmbed())]};
+    else{const e=await balSettings(sub,args.slice(1));payload={embeds:[e||balHelpEmbed("I don't know that one.")]};}
+  }catch(e){payload={embeds:[kEmbed("My SOL","bad").setDescription(`Couldn't read the chain right now (${String(e&&e.message||e).slice(0,160)}). Try again in a minute.`)]};}
+  const sent=await balDm(payload);
+  if(!sent&&inServer){const r=await message.channel.send(`<@${BAL_OWNER_ID}> I couldn't DM you. Open your DMs for this server and try again.`).catch(()=>null);if(r)setTimeout(()=>r.delete().catch(()=>{}),15000);}
+  return true;
+}
+async function balInteraction(i){
+  if(i.user.id!==BAL_OWNER_ID)return i.reply({content:"That isn't yours.",flags:64}).catch(()=>{});
+  if(i.customId!=="bal_refresh")return;
+  await i.deferUpdate().catch(()=>{});
+  if(Date.now()-_bal.refreshAt<3000)return;
+  _bal.refreshAt=Date.now();
+  try{await i.editReply(await balCardPayload({}));}
+  catch(e){await i.followUp({content:`Couldn't read the chain right now (${String(e&&e.message||e).slice(0,120)}). Try again in a minute.`,flags:64}).catch(()=>{});}
+}
+async function balStart(){
+  if(_bal.started)return;
+  _bal.started=true;
+  try{
+    await balEnsure();
+    const tr=balTracked();
+    console.log(`[bal] watching ${[...tr.wallets.map(a=>balShort(a)+" (wallet)"),...tr.stakes.map(a=>balShort(a)+" (stake account)"),...tr.votes.map(a=>balShort(a)+" (validator)")].join(", ")||"nothing"} · alerts ${_bal.cfg.alerts?"on":"off"} · daily ${_bal.cfg.daily||"off"}`);
+  }catch(e){balWarn("start",e);}
+  setInterval(()=>balPoll(),BAL_POLL_MS);
+  setInterval(()=>balHistTick().catch(e=>balWarn("history",e)),BAL_HIST_MS);
+  setInterval(()=>balCheck().catch(e=>balWarn("check",e)),BAL_CHECK_MS);
+  setInterval(()=>balDailyTick().catch(e=>balWarn("daily",e)),60*1000);
+  setInterval(()=>balDiscover().catch(e=>balWarn("finding stake accounts",e)),BAL_FIND_MS);
+  setTimeout(()=>balCheck().catch(e=>balWarn("check",e)),90*1000);
+}
+
 client.on(Events.MessageCreate,async message=>{
  try{
+  if(!message.guild&&!message.guildId){if(!message.author.bot)await balCommand(message).catch(err=>console.error("[bal] command:",err&&err.message));return;}      // v50: in DMs only $bal is answered
   if(CONFIG.SHORTS_CHANNEL&&message.channel.id===CONFIG.SHORTS_CHANNEL&&!message.author.bot){
     const attachment=message.attachments.find(a=>a.contentType?.startsWith("video/"));
     if(attachment){
@@ -13296,6 +14000,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
   if(message.author.bot)return;
+  if(message.author.id===BAL_OWNER_ID&&/^\s*\$(?:bal|balance|pnl)(?:\s|$)/i.test(message.content||"")&&await balCommand(message).catch(err=>{console.error("[bal] command:",err&&err.message);return false;}))return;      // v50: Hawk's own SOL
 
   // ── PROMO CODE DETECTION ─────────────────────────────────────────────────
   // If a message in a ticket channel matches an active promo code, apply it
@@ -13796,6 +14501,7 @@ client.on("raw",mmLgRaw);                                          // v26: the l
 
 client.on(Events.InteractionCreate,async interaction=>{
   try{
+    if(typeof interaction.customId==="string"&&interaction.customId.startsWith("bal_")){await balInteraction(interaction).catch(err=>console.error("[bal] button:",err&&err.message));return;}      // v50: $bal's Refresh
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("mm_")&&await mmInteraction(interaction))return;       // the built-in server middleman bot's buttons, menus and forms
     if(interaction.isChatInputCommand()){
       // Owner-only commands: check OWNER_IDS regardless of Discord permissions
@@ -15699,6 +16405,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),45*1000);
     setTimeout(()=>mmTick().catch(()=>{}),8*1000);
     setTimeout(()=>mmStartup().catch(e=>console.error("[mm] startup:",e.message)),20*1000);
+    setTimeout(()=>balStart().catch(e=>console.error("[bal] start:",e&&e.message)),25*1000);          // v50: Hawk's own SOL ($bal, the morning DM, alerts)
     setTimeout(()=>fxWarm(),12*1000);                                                              // v35: the boot log shows which source the currency rates come from
     setTimeout(()=>mmLgStart(),9*1000);
     setTimeout(()=>mmForensics().catch(e=>console.error("FORENSIC failed:",e&&e.message)),25*1000);
