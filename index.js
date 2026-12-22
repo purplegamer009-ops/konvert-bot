@@ -13,6 +13,7 @@ const {
 } = require("discord.js");
 const { REST }   = require("@discordjs/rest");
 const { Routes } = require("discord-api-types/v10");
+const zlib=require("zlib"),http=require("http");
 
 // v29: Discord refuses a whole message when its mention list names the same person twice ("Invalid Form Body: allowed_mentions.users[2][SET_TYPE_ALREADY_CONTAINS_VALUE]"), and a refused
 // message is simply not sent. That is what kept the owner notice out of the tickets while the middleman was paused. One wrapper under every send, reply and edit removes repeats from the
@@ -46,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v54";
+const BOT_VERSION="v55";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -418,37 +419,101 @@ const save=(k,d)=>{
   }
   // Write to Postgres (primary persistent storage)
   dbSet(`konvert_${k}`, d).catch(e=>console.error(`[save pg ERROR] ${k}:`,e.message));
-  // Discord backup (secondary redundancy)
-  if(k==="tickets"&&process.env.BACKUP_CHANNEL_ID){_backupToDiscord(d).catch(()=>{});}
-  if(k==="referrals"&&process.env.BACKUP_CHANNEL_ID){_backupReferralsToDiscord(d).catch(()=>{});}
+  // Discord backup (secondary redundancy): v55: at most once an hour, compressed, only when it changed (it was the whole file on every save)
+  if(k==="tickets"||k==="referrals")bkMark(k);
 };
 
-async function _backupToDiscord(data){
-  if(!client.isReady()){console.log("[backup] skipped - client not ready");return;}
-  if(!process.env.BACKUP_CHANNEL_ID){console.log("[backup] skipped - no BACKUP_CHANNEL_ID");return;}
+// ═══ v55: backups ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// The ticket and referral files go to the backup channel at most once an hour, gzip-compressed, and only when they changed (before, the whole file went on every
+// single ticket change, often several times a minute). The whole database goes there once a day after 4:30 a.m. Toronto, gzip-compressed, WITHOUT the middleman
+// wallet keys: those are never posted anywhere (`$keys` in DMs shows them). The newest 24 copies of each file and 14 daily database copies are kept.
+// `$backup` (owners): when each was last made · `$backup now`: one of each right now.
+const BK_EVERY_MS=60*60*1000,BK_KEEP_FILE=24,BK_KEEP_DB=14,BK_MAX_BYTES=9.5*1024*1024;
+const _bk={dirty:new Set(),timer:null,lastAt:0,last:{},busy:false,dbDone:null,dbFails:0};
+function bkMark(k){
+  if(!process.env.BACKUP_CHANNEL_ID)return;
+  _bk.dirty.add(k);
+  if(_bk.timer)return;
+  const wait=Math.max(5000,_bk.lastAt+BK_EVERY_MS-Date.now());                       // a burst of changes is one backup; never more than one an hour
+  _bk.timer=setTimeout(()=>{_bk.timer=null;bkFlush().catch(e=>console.error("[backup] failed:",e.message));},wait);
+  if(_bk.timer.unref)_bk.timer.unref();
+}
+async function bkChannel(){
+  if(!process.env.BACKUP_CHANNEL_ID||!client.isReady())return null;
+  return client.channels.fetch(process.env.BACKUP_CHANNEL_ID).catch(()=>null);
+}
+// keeps the newest `keep` of the bot's own messages carrying a file whose name starts with `prefix` (older ones are deleted)
+async function bkPrune(ch,prefix,keep){
+  const mine=[];let before=null;
+  for(let i=0;i<5;i++){
+    const page=await ch.messages.fetch({limit:100,...(before?{before}:{})}).catch(()=>null);
+    if(!page||!page.size)break;
+    for(const m of page.values())if(m.author&&client.user&&m.author.id===client.user.id&&m.attachments&&[...m.attachments.values()].some(a=>String(a.name||"").startsWith(prefix)))mine.push(m);
+    before=[...page.values()].pop().id;
+    if(page.size<100)break;
+  }
+  mine.sort((a,b)=>b.createdTimestamp-a.createdTimestamp);
+  for(const m of mine.slice(keep))await m.delete().catch(()=>{});
+}
+async function bkSendFile(ch,name,obj,label){
+  const json=JSON.stringify(obj),gz=zlib.gzipSync(Buffer.from(json,"utf8"),{level:9});
+  if(gz.length>BK_MAX_BYTES)throw new Error(`${name} is ${(gz.length/1048576).toFixed(1)} MB even compressed: too big for Discord`);
+  await ch.send({content:`${label}  ·  \`${new Date().toISOString()}\`  ·  ${Math.round(json.length/1024)} KB → ${Math.round(gz.length/1024)} KB`,files:[{attachment:gz,name}],allowedMentions:{parse:[]}});
+  return gz.length;
+}
+async function bkFlush(force){
+  if(_bk.busy)return [];
+  _bk.busy=true;
+  const done=[];
   try{
-    const ch=await client.channels.fetch(process.env.BACKUP_CHANNEL_ID).catch(e=>{console.error("[backup] CANNOT FETCH CHANNEL:",process.env.BACKUP_CHANNEL_ID,"error:",e.message);return null;});
-    if(!ch){return;}
-    const json=JSON.stringify(data,null,2);
-    const buf=Buffer.from(json,"utf8");
-    try{const msgs=await ch.messages.fetch({limit:10});for(const m of msgs.values()){if(m.author?.id===client.user.id&&m.attachments.find(a=>a.name==="konvert_tickets.json"))await m.delete().catch(()=>{});}}catch{}
-    await ch.send({content:`**Backup** \`${new Date().toISOString()}\` — ${Object.keys(data).length} entries`,files:[{attachment:buf,name:"konvert_tickets.json"}]});
-    console.log(`[backup] SUCCESS — ${Object.keys(data).length} tickets`);
-  }catch(e){console.error("[backup] FAILED:",e.message);}
+    const ch=await bkChannel();
+    if(!ch){if(!force)_bk.dirty.clear();return done;}
+    const keys=force?["tickets","referrals"]:[..._bk.dirty];
+    _bk.dirty.clear();
+    for(const k of keys){
+      try{
+        const d=_mem[k]&&Object.keys(_mem[k]).length?_mem[k]:load(k);
+        if(!d||!Object.keys(d).length)continue;
+        await bkSendFile(ch,`konvert_${k}.json.gz`,d,`**${k==="tickets"?"Tickets":"Referrals"} backup**  ·  ${Object.keys(d).length} entries`);
+        await bkPrune(ch,`konvert_${k}.json`,BK_KEEP_FILE).catch(()=>{});
+        _bk.last[k]=Date.now();done.push(k);
+        console.log(`[backup] ${k}: ${Object.keys(d).length} entries`);
+      }catch(e){console.error(`[backup] ${k} failed:`,e.message);if(!force)bkMark(k);}
+    }
+    _bk.lastAt=Date.now();
+    return done;
+  }finally{_bk.busy=false;}
+}
+// the whole database, minus the middleman wallet keys
+async function bkDatabase(){
+  const ch=await bkChannel();
+  if(!ch)throw new Error("no backup channel");
+  if(!pgPool)throw new Error("no database");
+  const r=await dbQuery(`SELECT key,value,updated_at FROM kv_store WHERE key<>$1 AND key NOT LIKE $2 ORDER BY key`,[MM_PREFIX+"keys",MM_PREFIX+"keys:%"]);
+  if(!r||!Array.isArray(r.rows))throw new Error("the database could not be read");
+  const rows=r.rows.map(x=>({k:x.key,v:x.value,u:x.updated_at}));
+  if(rows.some(x=>x.k===MM_PREFIX+"keys"||x.k.startsWith(MM_PREFIX+"keys:")))throw new Error("refused: the wallet keys were in it");      // (never posted, whatever the query did)
+  const date=balTzNow().date;
+  const size=await bkSendFile(ch,`konvert_database_${date}.json.gz`,{at:new Date().toISOString(),version:BOT_VERSION,rows},`**Daily database backup**  ·  ${rows.length} records (the middleman wallet keys are left out on purpose)`);
+  await bkPrune(ch,"konvert_database_",BK_KEEP_DB).catch(()=>{});
+  _bk.last.db=Date.now();
+  console.log(`[backup] database: ${rows.length} records, ${Math.round(size/1024)} KB compressed`);
+  return rows.length;
+}
+async function bkDailyTick(){
+  if(!process.env.BACKUP_CHANNEL_ID||!pgPool)return false;
+  const {date,mins}=balTzNow();
+  if(mins<4*60+30||_bk.dbDone===date)return false;
+  _bk.dbDone=date;
+  if(!await MMDB.add("bk:db:"+date,{at:Date.now()}).catch(()=>false))return false;     // one copy of the bot makes it
+  try{await bkDatabase();_bk.dbFails=0;return true;}
+  catch(e){
+    console.error("[backup] database failed:",e.message);
+    if(++_bk.dbFails<3){await MMDB.del("bk:db:"+date).catch(()=>{});_bk.dbDone=null;}  // tried again at the next tick, up to three times a day
+    return false;
+  }
 }
 
-async function _backupReferralsToDiscord(data){
-  if(!client.isReady())return;
-  if(!process.env.BACKUP_CHANNEL_ID)return;
-  try{
-    const ch=await client.channels.fetch(process.env.BACKUP_CHANNEL_ID).catch(()=>null);
-    if(!ch)return;
-    const json=JSON.stringify(data,null,2);
-    const buf=Buffer.from(json,"utf8");
-    try{const msgs=await ch.messages.fetch({limit:20});for(const m of msgs.values()){if(m.author?.id===client.user.id&&m.attachments.find(a=>a.name==="konvert_referrals.json"))await m.delete().catch(()=>{});}}catch{}
-    await ch.send({content:`**Referral Backup** \`${new Date().toISOString()}\``,files:[{attachment:buf,name:"konvert_referrals.json"}]});
-  }catch(e){console.error("[referral backup] FAILED:",e.message);}
-}
 
 async function restoreFromDiscord(){
   if(!process.env.BACKUP_CHANNEL_ID)return;
@@ -9722,7 +9787,7 @@ async function claimTicket(interaction,opts={}){
   if(!ticket.panelMessageId&&interaction.message&&!fromEphemeral)ticket.panelMessageId=interaction.message.id;
   // Lock synchronously, before any await, so two simultaneous clicks can't both claim it
   ticket.claimedBy=interaction.user.id;
-  ticket.claimedAt=Date.now();
+  ticket.claimedAt=Date.now();if(!ticket.firstClaimedAt)ticket.firstClaimedAt=ticket.claimedAt;          // v55: kept from the first claim (time to claim)
   if(chosen)lockTicketMethod(ticket,chosen);
   ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:{amount:lim.amount}):null;
   if(owner)ticket.ownerClaim=true;else delete ticket.ownerClaim;   // owners are trusted: no limits, no middleman wording
@@ -11827,18 +11892,20 @@ function fxDailyTable(){
   return _fxDailyBusy;
 }
 const fxDailyRate=(t,from,to)=>{const a=t&&(from==="USD"?1:_pos(t[from])),b=t&&(to==="USD"?1:_pos(t[to]));return a&&b?b/a:null;};
+let _fxGoogleOffUntil=0;
 async function fxLookup(from,to){
   const k=from+"-"+to,now=Date.now();
-  const [tbl,g]=await Promise.all([fxDailyTable().catch(()=>null),fxGoogle(from,to).then(v=>({v}),e=>({e}))]);
-  const ref=fxDailyRate(tbl,from,to),near=v=>!ref||Math.abs(v/ref-1)<=FX_DEVIATION;
-  let why;
-  if(g.v){if(near(g.v.rate))return {rate:g.v.rate,src:"google",at:now,tick:g.v.at};why=`Google said ${g.v.rate} but the daily table says ${ref}, so it was not used`;}
-  else why="Google: "+String((g.e&&g.e.message)||g.e).slice(0,140);
-  fxWarn("g:"+k,`${k}: ${why}`);
+  const tbl=await fxDailyTable().catch(()=>null),ref=fxDailyRate(tbl,from,to),near=v=>!ref||Math.abs(v/ref-1)<=FX_DEVIATION,why=[];
+  // v55: Yahoo first; Google (it blocks this server most of the time) only when Yahoo can't answer, and not again for 6 hours after it refused; the daily table last.
+  // Each live number is checked against the daily table. Nothing is logged while a live source answers.
+  try{const y=await fxYahoo(from,to);if(near(y.rate))return {rate:y.rate,src:"yahoo",at:now,tick:y.at};why.push(`Yahoo said ${y.rate} but the daily table says ${ref}, so it was not used`);}
+  catch(e){why.push("Yahoo: "+String((e&&e.message)||e).slice(0,120));}
+  if(now>=_fxGoogleOffUntil){
+    try{const g=await fxGoogle(from,to);if(near(g.rate))return {rate:g.rate,src:"google",at:now,tick:g.at};why.push(`Google said ${g.rate} but the daily table says ${ref}, so it was not used`);}
+    catch(e){_fxGoogleOffUntil=now+6*60*60*1000;why.push("Google: "+String((e&&e.message)||e).slice(0,120));}
+  }
+  fxWarn("fx:"+k,`${k}: ${why.join(" · ")}`);
   const c=_fx.get(k);
-  if(c&&c.src==="google"&&now-c.at<FX_RECENT_MS)return c;                       // Google's own number from a few minutes ago is better than another service's number
-  try{const y=await fxYahoo(from,to);if(near(y.rate))return {rate:y.rate,src:"yahoo",at:now,tick:y.at};fxWarn("y:"+k,`${k}: Yahoo said ${y.rate} but the daily table says ${ref}, so it was not used`);}
-  catch(e){fxWarn("y:"+k,`${k}: Yahoo: ${String((e&&e.message)||e).slice(0,140)}`);}
   if(ref)return {rate:ref,src:"daily",at:now,tick:_fxDaily?_fxDaily.at:null};
   if(c&&now-c.at<FX_STALE_MS)return {...c,stale:true};
   return null;
@@ -13391,6 +13458,278 @@ async function completeTrade(interaction,ticket,tickets){
   setTimeout(()=>{_postOnce().catch(()=>{});},90*1000);
 }
 
+// ═══ v55: business numbers — the weekly report and the live dashboard ═══════════════════════════════════════════════════════
+// One source of truth for both. A finished exchange is exactly what the server counter counts (exchangeStats: vouched or completed, not an "adjustment", amount
+// above 0), dated by its completedAt; its fee is ticketFee (what the daily digest uses). Days and weeks are Toronto time, summer time included.
+// Tickets: every ticket channel opened in a period (adjustments left out), and how each ended: traded, closed without a trade, or still open.
+// Time to claim: from the ticket opening to its first claim. Every report checks its all-time line against the server counter.
+const BIZ_TZ="America/Toronto";
+const bizDone=t=>!!t&&["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0;
+const bizAmt=t=>parseFloat(t.amountUSD)||0;
+const bizIsTicket=(key,t)=>!!t&&/^\d{15,22}$/.test(String(key))&&t.method!=="adjustment"&&t.method!=="adjustment_deal"&&Number(t.createdAt)>0;
+function bizRows(){const m=_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets");return Object.entries(m||{});}
+const _bizFmt=new Intl.DateTimeFormat("en-US",{timeZone:BIZ_TZ,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23",weekday:"short"});
+function bizParts(ms){
+  const p=Object.fromEntries(_bizFmt.formatToParts(new Date(ms)).map(x=>[x.type,x.value]));
+  return {y:+p.year,m:+p.month,d:+p.day,h:+p.hour,mi:+p.minute,wd:["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].indexOf(p.weekday)+1};
+}
+// the moment a Toronto wall-clock time happens (EST or EDT, whichever is in force that day)
+function bizUtc(y,m,d,h=0,mi=0){
+  const want=Date.UTC(y,m-1,d,h,mi);let t=want;
+  for(let i=0;i<3;i++){const p=bizParts(t);const seen=Date.UTC(p.y,p.m-1,p.d,p.h,p.mi);if(seen===want)break;t+=want-seen;}
+  return t;
+}
+const bizDayStart=ms=>{const p=bizParts(ms);return bizUtc(p.y,p.m,p.d);};
+function bizAddDays(dayStartMs,n){const p=bizParts(dayStartMs+12*3600*1000);const x=new Date(Date.UTC(p.y,p.m-1,p.d)+n*86400000);return bizUtc(x.getUTCFullYear(),x.getUTCMonth()+1,x.getUTCDate());}
+function bizWeekStart(ms){const p=bizParts(ms);return bizAddDays(bizUtc(p.y,p.m,p.d),-(p.wd-1));}      // Monday 00:00
+const bizDayKey=ms=>{const p=bizParts(ms);return `${p.y}-${String(p.m).padStart(2,"0")}-${String(p.d).padStart(2,"0")}`;};
+const bizDayLabel=ms=>new Date(ms).toLocaleDateString("en-CA",{timeZone:BIZ_TZ,month:"short",day:"numeric"});
+// everything that happened in [from, to)
+function bizStats(from,to,rows){
+  rows=rows||bizRows();
+  const s={from,to,exchanges:0,volume:0,fees:0,methods:{},exchangers:{},clients:0,newClients:0,opened:0,traded:0,noTrade:0,stillOpen:0,completion:null,claimed:0,claimMedian:null,claimAvg:null,avgDeal:0};
+  const who=new Set(),first=new Map();
+  for(const [,t] of rows){
+    if(!bizDone(t))continue;
+    const at=Number(t.completedAt)||0;
+    if(t.userId&&at){const f=first.get(t.userId);if(f==null||at<f)first.set(t.userId,at);}
+    if(!(at>=from&&at<to))continue;
+    const a=bizAmt(t),fee=ticketFee(t)||0;
+    s.exchanges++;s.volume+=a;s.fees+=fee;
+    const m=bizMethod(t.method);(s.methods[m]=s.methods[m]||{count:0,volume:0,fees:0}).count++;s.methods[m].volume+=a;s.methods[m].fees+=fee;
+    if(t.completedBy){const e=(s.exchangers[t.completedBy]=s.exchangers[t.completedBy]||{count:0,volume:0});e.count++;e.volume+=a;}
+    if(t.userId)who.add(t.userId);
+  }
+  s.clients=who.size;
+  s.newClients=[...who].filter(u=>{const f=first.get(u);return f!=null&&f>=from&&f<to;}).length;
+  const waits=[];
+  for(const [k,t] of rows){
+    if(!bizIsTicket(k,t))continue;
+    const at=Number(t.createdAt);
+    if(!(at>=from&&at<to))continue;
+    s.opened++;
+    if(bizDone(t))s.traded++;else if(t.status==="open"||t.status==="dispute")s.stillOpen++;else s.noTrade++;
+    const c=Number(t.firstClaimedAt||t.claimedAt)||0;
+    if(c&&c>=at)waits.push((c-at)/60000);
+  }
+  s.completion=s.traded+s.noTrade>0?s.traded/(s.traded+s.noTrade)*100:null;
+  waits.sort((a,b)=>a-b);
+  s.claimed=waits.length;
+  if(waits.length){const n=waits.length;s.claimMedian=n%2?waits[(n-1)/2]:(waits[n/2-1]+waits[n/2])/2;s.claimAvg=waits.reduce((a,b)=>a+b,0)/n;}
+  s.avgDeal=s.exchanges?s.volume/s.exchanges:0;
+  return s;
+}
+const BIZ_METHOD={paypal:"PayPal",cashapp:"Cash App",zelle:"Zelle",venmo:"Venmo",applepay:"Apple Pay",googlepay:"Google Pay",chime:"Chime",bank:"Bank",wire:"Wire",iban:"IBAN",interac:"Interac",revolut:"Revolut",skrill:"Skrill",upi:"UPI",giftcard:"Gift Card",crypto:"Crypto",custom:"Custom",manual:"Manual",adjustment_deal:"Adjustment"};
+function bizMethod(m){const k=String(m||"other").toLowerCase().replace(/[^a-z_]/g,"");return BIZ_METHOD[k]||(k?k[0].toUpperCase()+k.slice(1):"Other");}
+// all time: exactly the server counter (no date needed), plus its fees
+function bizAllTime(rows){
+  rows=rows||bizRows();
+  let count=0,volume=0,fees=0;
+  for(const [,t] of rows)if(bizDone(t)){count++;volume+=bizAmt(t);fees+=ticketFee(t)||0;}
+  const c=exchangeStats(),ok=c.count===count&&Math.abs(c.volume-volume)<0.005;
+  if(!ok)console.error(`[biz] all-time mismatch: counter ${c.count} · $${c.volume} vs ${count} · $${volume}`);
+  return {count,volume,fees,ok};
+}
+const bizMoney=n=>fmtUSD(Math.round((Number(n)||0)*100)/100);
+const bizN=n=>`${Number(n).toLocaleString("en-US")} ${n===1?"exchange":"exchanges"}`;
+const bizMin=m=>m==null?"—":m<1?"under 1 min":m<90?`${Math.round(m)} min`:m<48*60?`${(m/60).toFixed(1)} h`:`${(m/1440).toFixed(1)} days`;
+function bizDelta(a,b){if(!(b>0))return a>0?"  (new)":"";const p=(a-b)/b*100;return `  (${p>=0?"▲":"▼"} ${Math.abs(p).toFixed(0)}%)`;}
+function bizTop(obj,n,label){return Object.entries(obj).sort((a,b)=>b[1].volume-a[1].volume||b[1].count-a[1].count).slice(0,n).map(([k,v],i)=>`${i+1}. ${label(k)}  ·  ${bizMoney(v.volume)}  ·  ${v.count}`).join("\n")||"—";}
+function bizReportEmbed(cur,prev,title,span){
+  const all=bizAllTime();
+  const fun=cur.opened?`${cur.opened} opened  ·  **${cur.traded} traded**  ·  ${cur.noTrade} closed without a trade${cur.stillOpen?`  ·  ${cur.stillOpen} still open`:""}`:"none opened";
+  const rate=cur.completion==null?"—":`**${cur.completion.toFixed(0)}%** of the finished tickets were trades${prev.completion!=null?` (was ${prev.completion.toFixed(0)}%)`:""}`;
+  const e=kEmbed("Weekly Report").setTitle(title).setDescription([
+    `**${bizN(cur.exchanges)}**${bizDelta(cur.exchanges,prev.exchanges)}  ·  **${bizMoney(cur.volume)}**${bizDelta(cur.volume,prev.volume)}`,
+    `Fees **${bizMoney(cur.fees)}**${bizDelta(cur.fees,prev.fees)}  ·  average deal ${bizMoney(cur.avgDeal)}`,
+    `Clients ${cur.clients} (${cur.newClients} new)  ·  ${span}: ${bizN(prev.exchanges)} · ${bizMoney(prev.volume)}`,
+    "","**Tickets**",fun,rate,
+    `Time to claim: median **${bizMin(cur.claimMedian)}**  ·  average ${bizMin(cur.claimAvg)}${prev.claimMedian!=null?`  (was ${bizMin(prev.claimMedian)})`:""}`,
+    "","**Payment methods**",bizTop(cur.methods,5,k=>k),
+    "","**Exchangers**",bizTop(cur.exchangers,5,id=>`<@${id}>`),
+    "",`All time: **${bizN(all.count)} · ${bizMoney(all.volume)}** · fees ${bizMoney(all.fees)}${all.ok?"  ✓ matches the server counter":"  ⚠ does not match the server counter"}`
+  ].join("\n").slice(0,4000)).setFooter(kFoot("Toronto time  ·  amounts in USD")).setTimestamp();
+  return e;
+}
+const bizRange=(a,b)=>`${bizDayLabel(a)} – ${bizDayLabel(b-1)}`;
+// the last full week (Monday to Sunday) against the week before it
+function bizLastWeek(now){
+  const thisMon=bizWeekStart(now||Date.now()),lastMon=bizWeekStart(thisMon-1),prevMon=bizWeekStart(lastMon-1);
+  return {cur:bizStats(lastMon,thisMon),prev:bizStats(prevMon,lastMon),from:lastMon,to:thisMon};
+}
+async function bizSendOwners(payload){
+  for(const id of [...new Set(CONFIG.OWNER_IDS)]){try{const u=await client.users.fetch(id);await u.send(payload);}catch{}}
+}
+// Monday from 9:00 Toronto: last week's report to the owners, once
+async function bizWeeklyTick(){
+  const p=bizParts(Date.now());
+  if(p.wd!==1||p.h<9||p.h>=21)return false;
+  const w=bizLastWeek();
+  if(!await MMDB.add("weekly:"+bizDayKey(w.from),{at:Date.now()}).catch(()=>false))return false;
+  await bizSendOwners({embeds:[bizReportEmbed(w.cur,w.prev,`Weekly Report · ${bizRange(w.from,w.to)}`,"week before")]});
+  console.log(`[weekly] sent: ${w.cur.exchanges} exchanges · $${w.cur.volume.toFixed(2)} (${bizRange(w.from,w.to)})`);
+  return true;
+}
+
+// ── the live dashboard: a private page the bot serves itself (secret link, `$dash` in DMs; `$dash new` makes a new link and the old one stops working) ──
+let _dashServer=null,_dashTok=null,_dashTokAt=0;
+const _dashBad=new Map();
+async function dashToken(rotate){
+  let t=rotate?null:await MMDB.get("dash:token").catch(()=>null);
+  if(!t){t=crypto.randomBytes(24).toString("base64url");await MMDB.set("dash:token",t);}
+  _dashTok=t;_dashTokAt=Date.now();
+  return t;
+}
+async function dashTokOk(t){
+  if(!_dashTok||Date.now()-_dashTokAt>60*1000){const s=await MMDB.get("dash:token").catch(()=>null);if(s){_dashTok=s;_dashTokAt=Date.now();}}     // a new link made by another copy of the bot counts within a minute
+  if(!_dashTok)return false;
+  const a=Buffer.from(String(t)),b=Buffer.from(_dashTok);
+  return a.length===b.length&&crypto.timingSafeEqual(a,b);
+}
+const dashHost=()=>process.env.DASH_HOST||process.env.RAILWAY_PUBLIC_DOMAIN||null;
+async function dashData(){
+  const rows=bizRows(),now=Date.now(),day0=bizDayStart(now),all=bizAllTime(rows);
+  const days=[];
+  for(let i=29;i>=0;i--){const a=bizAddDays(day0,-i),b=bizAddDays(a,1),s=bizStats(a,b,rows);days.push({day:bizDayKey(a),label:bizDayLabel(a),exchanges:s.exchanges,volume:+s.volume.toFixed(2),fees:+s.fees.toFixed(2)});}
+  const pick=s=>({exchanges:s.exchanges,volume:+s.volume.toFixed(2),fees:+s.fees.toFixed(2),avgDeal:+s.avgDeal.toFixed(2),clients:s.clients,newClients:s.newClients,opened:s.opened,traded:s.traded,noTrade:s.noTrade,stillOpen:s.stillOpen,completion:s.completion,claimMedian:s.claimMedian,claimAvg:s.claimAvg,claimed:s.claimed});
+  const today=bizStats(day0,now+1,rows),d7=bizStats(now-7*86400000,now+1,rows),d30=bizStats(now-30*86400000,now+1,rows),p7=bizStats(now-14*86400000,now-7*86400000,rows);
+  const g=client.guilds&&(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
+  const nameOf=id=>{const m=g&&g.members.cache.get(id);const u=client.users.cache.get(id);return (m&&(m.nickname||m.user.username))||(u&&u.username)||`…${String(id).slice(-4)}`;};
+  const list=(o,f)=>Object.entries(o).sort((a,b)=>b[1].volume-a[1].volume||b[1].count-a[1].count).map(([k,v])=>({name:f(k),count:v.count,volume:+v.volume.toFixed(2)}));
+  let openT=0,unclaimed=0;
+  for(const [k,t] of rows)if(bizIsTicket(k,t)&&t.status==="open"){openT++;if(!t.claimedBy)unclaimed++;}
+  let mmOpen=0;
+  try{for(const [,e] of await MMDB.list("e:"))if(e&&!e.kind&&MM_HOLDING.has(e.state))mmOpen++;}catch{}
+  return {at:now,tz:BIZ_TZ,allTime:{count:all.count,volume:+all.volume.toFixed(2),fees:+all.fees.toFixed(2),matchesCounter:all.ok},
+    today:pick(today),last7:pick(d7),prev7:pick(p7),last30:pick(d30),days,methods30:list(d30.methods,k=>k),exchangers30:list(d30.exchangers,nameOf),
+    now:{openTickets:openT,unclaimed,middlemanDealsHoldingMoney:mmOpen}};
+}
+function dashStart(){
+  if(_dashServer)return;
+  const port=Number(process.env.PORT)||8080;
+  _dashServer=http.createServer((req,res)=>{dashHandle(req,res).catch(e=>{console.error("[dash]",e.message);try{res.writeHead(500,{"Content-Type":"text/plain"});res.end("error");}catch{}});});
+  _dashServer.on("error",e=>console.error("[dash] server:",e.message));
+  _dashServer.listen(port,()=>console.log(`[dash] listening on port ${port} · ${dashHost()?`https://${dashHost()}`:"no public address yet"}`));
+}
+async function dashHandle(req,res){
+  const H={"Cache-Control":"no-store","X-Robots-Tag":"noindex, nofollow","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"};
+  const u=new URL(req.url||"/","http://x"),ip=String(req.headers["x-forwarded-for"]||(req.socket&&req.socket.remoteAddress)||"?").split(",")[0].trim();
+  if(req.method!=="GET"&&req.method!=="HEAD"){res.writeHead(405,H);return res.end();}
+  if(u.pathname==="/health"){res.writeHead(200,{...H,"Content-Type":"text/plain"});return res.end("ok");}
+  const b=_dashBad.get(ip);
+  if(b&&b.n>=20&&Date.now()-b.at<10*60*1000){res.writeHead(429,{...H,"Content-Type":"text/plain"});return res.end("Too many tries");}
+  const m=/^\/d\/([A-Za-z0-9_-]{16,64})(\/data)?$/.exec(u.pathname);
+  if(!m||!(await dashTokOk(m[1]))){
+    const x=_dashBad.get(ip)||{n:0,at:Date.now()};if(Date.now()-x.at>10*60*1000){x.n=0;x.at=Date.now();}x.n++;_dashBad.set(ip,x);
+    if(_dashBad.size>5000)_dashBad.clear();
+    res.writeHead(404,{...H,"Content-Type":"text/plain"});return res.end("Not found");
+  }
+  if(m[2]){const d=await dashData();res.writeHead(200,{...H,"Content-Type":"application/json"});return res.end(JSON.stringify(d));}
+  res.writeHead(200,{...H,"Content-Type":"text/html; charset=utf-8","Content-Security-Policy":"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
+  return res.end(DASH_HTML);
+}
+const DASH_HTML=`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Konvert · Live</title>
+<style>
+:root{--bg:#0b0b12;--card:#15151f;--line:#26263a;--t:#ececf4;--m:#9a9ab3;--a:#8b5cf6;--g:#22c55e;--r:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:16px;max-width:980px;margin:auto}
+h1{font-size:20px;margin:4px 0 2px}.sub{color:var(--m);font-size:13px;margin-bottom:14px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--g);margin-right:6px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}@media(min-width:720px){.grid{grid-template-columns:repeat(4,1fr)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:10px}.k{color:var(--m);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.v{font-size:22px;font-weight:700;margin-top:2px}.s{color:var(--m);font-size:13px}.up{color:var(--g)}.down{color:var(--r)}
+h2{font-size:15px;margin:18px 0 8px;color:var(--t)}table{width:100%;border-collapse:collapse;font-size:14px}td{padding:7px 4px;border-top:1px solid var(--line)}td.n{text-align:right;white-space:nowrap}
+.bar{height:6px;background:var(--a);border-radius:3px;opacity:.85}.chart{width:100%;height:170px;display:block}.foot{color:var(--m);font-size:12px;margin:18px 0 6px}
+.ok{color:var(--g)}.warn{color:#f59e0b}
+</style></head><body>
+<h1>Konvert Exchange · Live</h1><div class="sub"><span class="dot" id="dot"></span><span id="upd">Loading…</span></div>
+<div class="grid" id="kpis"></div>
+<div class="card"><div class="k">Volume per day · last 30 days</div><svg class="chart" id="chart" viewBox="0 0 600 170" preserveAspectRatio="none"></svg><div class="s" id="chartnote"></div></div>
+<div class="grid" id="funnel"></div>
+<h2>Payment methods · last 30 days</h2><div class="card"><table id="methods"></table></div>
+<h2>Exchangers · last 30 days</h2><div class="card"><table id="ex"></table></div>
+<div class="foot" id="foot"></div>
+<script>
+const $=id=>document.getElementById(id);
+const usd=n=>"$"+Number(n||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const usd0=n=>"$"+Math.round(Number(n||0)).toLocaleString("en-US");
+const mins=m=>m==null?"—":m<1?"under 1 min":m<90?Math.round(m)+" min":m<2880?(m/60).toFixed(1)+" h":(m/1440).toFixed(1)+" days";
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
+function delta(a,b){if(!(b>0))return a>0?'<span class="up">new</span>':"";const p=(a-b)/b*100;return '<span class="'+(p>=0?"up":"down")+'">'+(p>=0?"▲":"▼")+" "+Math.abs(p).toFixed(0)+"%</span>";}
+function card(k,v,s){return '<div class="card"><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+(s||"")+"</div></div>";}
+function render(d){
+  $("upd").textContent="Updated "+new Date(d.at).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})+" · refreshes every minute";
+  $("dot").style.background="var(--g)";
+  $("kpis").innerHTML=card("Today",d.today.exchanges+" · "+usd0(d.today.volume),"fees "+usd(d.today.fees))
+    +card("Last 7 days",d.last7.exchanges+" · "+usd0(d.last7.volume),"fees "+usd(d.last7.fees)+" · "+delta(d.last7.volume,d.prev7.volume))
+    +card("Last 30 days",d.last30.exchanges+" · "+usd0(d.last30.volume),"fees "+usd(d.last30.fees)+" · avg "+usd0(d.last30.avgDeal))
+    +card("All time",d.allTime.count.toLocaleString("en-US")+" · "+usd0(d.allTime.volume),"fees "+usd(d.allTime.fees)+(d.allTime.matchesCounter?' · <span class="ok">✓ matches the counter</span>':' · <span class="warn">⚠ check</span>'));
+  const max=Math.max(1,...d.days.map(x=>x.volume)),w=600/d.days.length;let svg="";
+  d.days.forEach((x,i)=>{const h=Math.round(x.volume/max*150);svg+='<rect x="'+(i*w+1).toFixed(1)+'" y="'+(160-h)+'" width="'+(w-2).toFixed(1)+'" height="'+Math.max(h,x.volume>0?2:0)+'" rx="2" fill="#8b5cf6"><title>'+esc(x.label)+": "+x.exchanges+" · "+usd(x.volume)+"</title></rect>";});
+  svg+='<line x1="0" y1="160.5" x2="600" y2="160.5" stroke="#26263a"/>';$("chart").innerHTML=svg;
+  const best=d.days.reduce((a,b)=>b.volume>a.volume?b:a,d.days[0]);
+  $("chartnote").textContent=best&&best.volume>0?"Best day: "+best.label+" · "+best.exchanges+" exchanges · "+usd(best.volume):"No exchanges in the last 30 days";
+  const f=(t,s)=>card(t,s.completion==null?"—":Math.round(s.completion)+"% traded",s.opened+" opened · "+s.traded+" traded · "+s.noTrade+" no trade"+(s.stillOpen?" · "+s.stillOpen+" open":""));
+  $("funnel").innerHTML=f("Tickets · 7 days",d.last7)+f("Tickets · 30 days",d.last30)
+    +card("Time to claim · 7 days",mins(d.last7.claimMedian),"median · average "+mins(d.last7.claimAvg))
+    +card("Right now",d.now.openTickets+" open tickets",d.now.unclaimed+" unclaimed · "+d.now.middlemanDealsHoldingMoney+" middleman deals holding money");
+  const tot=d.methods30.reduce((a,b)=>a+b.volume,0)||1;
+  $("methods").innerHTML=d.methods30.length?d.methods30.map(m=>'<tr><td>'+esc(m.name)+'<div class="bar" style="width:'+Math.max(2,m.volume/tot*100).toFixed(1)+'%"></div></td><td class="n">'+m.count+'</td><td class="n">'+usd(m.volume)+"</td></tr>").join(""):"<tr><td>No exchanges</td></tr>";
+  $("ex").innerHTML=d.exchangers30.length?d.exchangers30.map(m=>'<tr><td>'+esc(m.name)+'</td><td class="n">'+m.count+'</td><td class="n">'+usd(m.volume)+"</td></tr>").join(""):"<tr><td>No exchanges</td></tr>";
+  $("foot").textContent="Private link. Anyone with it can see this page, so don't share it. $dash new in the bot's DMs makes a new link. Toronto time · USD.";
+}
+async function load(){try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/data",{cache:"no-store"});if(!r.ok)throw 0;render(await r.json());}catch(e){$("dot").style.background="var(--r)";$("upd").textContent="Couldn't refresh, trying again in a minute";}}
+load();setInterval(load,60000);
+</script></body></html>`;
+
+// ── $weekly · $dash · $backup · $rates (owners) ──
+async function bizCommand(message){
+  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates)(?:\s+(\S+))?\s*$/i.exec(raw);
+  if(!m)return false;
+  const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
+  if(!isOwner(message.author.id,message.member))return false;
+  const dm=async p=>{try{await message.author.send(p);return true;}catch{return false;}};
+  const inServer=!!(message.guild||message.guildId);
+  if(cmd==="weekly"){
+    if(inServer)message.delete().catch(()=>{});
+    const now=Date.now();let e;
+    if(arg==="last"){const w=bizLastWeek(now);e=bizReportEmbed(w.cur,w.prev,`Weekly Report · ${bizRange(w.from,w.to)}`,"week before");}
+    else{const cur=bizStats(now-7*86400000,now+1),prev=bizStats(now-14*86400000,now-7*86400000);e=bizReportEmbed(cur,prev,"Last 7 Days","7 days before");}
+    if(!await dm({embeds:[e]})&&inServer){const r=await message.channel.send(`<@${message.author.id}> open your DMs, I couldn't send it.`).catch(()=>null);if(r)setTimeout(()=>r.delete().catch(()=>{}),15000);}
+    return true;
+  }
+  if(cmd==="dash"){
+    if(inServer)message.delete().catch(()=>{});
+    const tok=await dashToken(arg==="new"),host=dashHost();
+    const text=host?`${arg==="new"?"New private link (the old one no longer works):":"Your private dashboard:"}\nhttps://${host}/d/${tok}\n\nIt updates every minute. Don't share it: anyone with the link can see the page. \`$dash new\` makes a new link.`:"The dashboard has no public address yet. It goes live once the bot's web address is set up on Railway.";
+    if(!await dm({content:text})&&inServer){const r=await message.channel.send(`<@${message.author.id}> open your DMs, I couldn't send it.`).catch(()=>null);if(r)setTimeout(()=>r.delete().catch(()=>{}),15000);}
+    return true;
+  }
+  if(cmd==="backup"){
+    if(arg==="now"){
+      const a=await bkFlush(true).catch(e=>({err:e.message})),b=await bkDatabase().catch(e=>({err:e.message}));
+      await message.reply({content:`Backup made: ${Array.isArray(a)?a.join(" + ")||"nothing to back up":"files failed ("+a.err+")"} · database ${typeof b==="number"?`${b} records`:"failed ("+(b&&b.err)+")"}. The middleman wallet keys are never in it.`,allowedMentions:{parse:[]}}).catch(()=>{});
+      return true;
+    }
+    const t=x=>x?`<t:${Math.floor(x/1000)}:R>`:"not yet since the last restart";
+    await message.reply({content:`Backups go to <#${process.env.BACKUP_CHANNEL_ID||"?"}>: tickets ${t(_bk.last.tickets)} · referrals ${t(_bk.last.referrals)} · whole database ${t(_bk.last.db)} (once a day). \`$backup now\` makes one right now.`,allowedMentions:{parse:[]}}).catch(()=>{});
+    return true;
+  }
+  if(cmd==="rates"){
+    if(!message.guild){await message.reply("Type it in the server channel the live rates should go to.").catch(()=>{});return true;}
+    if(arg==="here"){
+      await dbSet("konvert_rates",{channelId:message.channel.id,msgId:null,by:message.author.id,at:Date.now()});
+      _ratesMeta=null;ratesMsgId=null;
+      message.delete().catch(()=>{});
+      await autoRates(message.guild).catch(()=>{});
+      return true;
+    }
+    if(arg==="off"){await dbSet("konvert_rates",{off:true,by:message.author.id,at:Date.now()});_ratesMeta=null;await message.reply("Live rates are off. `$rates here` in a channel turns them back on there.").catch(()=>{});return true;}
+    const r=await ratesChannel(message.guild).catch(()=>null);
+    await message.reply(r&&r.off?"Live rates are off. `$rates here` in a channel turns them on there.":r&&r.ch?`Live rates update in <#${r.ch.id}> every 30 minutes. \`$rates here\` moves them, \`$rates off\` stops them.`:"There's no live rates channel. Type `$rates here` in the channel they should go to.").catch(()=>{});
+    return true;
+  }
+  return false;
+}
+
 // ═══ v50: Hawk's own SOL: $bal ════════════════════════════════════════════════════════════════════════════════════════════════════
 // Read-only: the bot only READS the public Solana chain for these addresses (no key, nothing is ever signed or sent). For one person: BAL_OWNER_ID (Hawk).
 //  · $bal: live SOL in the wallet and staked, in USD and CAD, profit or loss today / 7 days / 1 year, and what staking earned. Typed in the server, the
@@ -14096,7 +14435,7 @@ async function balStart(){
 
 client.on(Events.MessageCreate,async message=>{
  try{
-  if(!message.guild&&!message.guildId){if(!message.author.bot)await balCommand(message).catch(err=>console.error("[bal] command:",err&&err.message));return;}      // v50: in DMs only $bal is answered
+  if(!message.guild&&!message.guildId){if(!message.author.bot){if(!(await balCommand(message).catch(err=>{console.error("[bal] command:",err&&err.message);return true;})))await bizCommand(message).catch(err=>console.error("[cmd]",err&&err.message));}return;}      // v50/v55: in DMs only $bal and the owners' $weekly / $dash / $backup are answered
   if(CONFIG.SHORTS_CHANNEL&&message.channel.id===CONFIG.SHORTS_CHANNEL&&!message.author.bot){
     const attachment=message.attachments.find(a=>a.contentType?.startsWith("video/"));
     if(attachment){
@@ -14359,7 +14698,6 @@ client.on(Events.MessageCreate,async message=>{
     if(ticket&&ticket.status==="open"&&ticket.userId===message.author.id){
       const typed=message.content.trim().toLowerCase();
       const activeCodes=Object.entries(state.promos||{}).filter(([,p])=>p.active).map(([c])=>c);
-      if(activeCodes.length>0)console.log(`[promo] msg "${typed}" checked against active codes: ${activeCodes.join(", ")}`);
       const promo=Object.entries(state.promos||{}).find(([code,p])=>code.toLowerCase()===typed&&p.active);
       if(promo){
         const [code,p]=promo;
@@ -14428,6 +14766,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
+  if(/^\s*\$(?:weekly|dash|backup|rates)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -14786,7 +15125,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(cmd==="howto"){return interaction.reply({embeds:[base("How to Use Konvert").setThumbnail(IMG.LOGO).setDescription("New to Konvert? Here's how an exchange works step by step.\n\u200b").addFields({name:"1.  Check Rates",value:"Use **Live Rates** or type `$BTC` / `$ETH` etc. in any channel to see the current price.",inline:false},{name:"2.  Calculate Fee",value:"Use **Calculate Fee** to estimate your cost. Fees range from **5% - 10%** depending on amount.",inline:false},{name:"3.  Open a Ticket",value:"Click **Exchange Now** and choose your payment method. You can select more than one to speed it up: exchangers for each are pinged at once, so whoever is online first can take your ticket. Fill in the details and confirm. A private ticket opens instantly.",inline:false},{name:"4.  Built-In Middleman",value:"Your exchanger's go-first limit is in their name (like **Up To $50**). Above it, Konvert's **built-in server middleman bot** holds the crypto inside your ticket, so nobody has to go first. You can also ask for it any time with `$mm`.",inline:false},{name:"5.  Send & Confirm",value:"Staff confirms the deal. You send funds and share proof. Once confirmed, you receive your crypto or payment.",inline:false},{name:"Stay Safe",value:"Staff never DM you first. Anyone doing so is an impersonator. All communication stays in your ticket.",inline:false}).setFooter({text:"Konvert Exchange  ·  Questions? Ask in your ticket"})],flags:64});}
       if(cmd==="ping"){const sent=Date.now();await interaction.deferReply({flags:64});return interaction.editReply({embeds:[base("Bot Status").setThumbnail(IMG.LOGO).setDescription("**All systems operational.** Konvert is online and ready.\n\u200b").addFields({name:"Status",value:"**Online**",inline:true},{name:"Latency",value:`**${Date.now()-sent}ms**`,inline:true},{name:"API Latency",value:client.ws.ping>=0?`**${client.ws.ping}ms**`:"**—**",inline:true}).setFooter({text:`Konvert Exchange  ·  Bot Status  ·  ${BUILD_TEXT}`})]});}
 
-      if(cmd==="calc"){await interaction.deferReply({flags:64});if(!CONFIG.RATES_CHANNEL)return interaction.editReply("RATES_CHANNEL_ID not configured.");const ch=interaction.guild.channels.cache.get(CONFIG.RATES_CHANNEL);if(!ch)return interaction.editReply("Rates channel not found.");const embed=await buildRatesEmbed();if(ratesMsgId){const msg=await ch.messages.fetch(ratesMsgId).catch(()=>null);if(msg){await msg.edit({embeds:[embed]});}else{const s=await ch.send({embeds:[embed]});ratesMsgId=s.id;}}else{const s=await ch.send({embeds:[embed]});ratesMsgId=s.id;}return interaction.editReply("Rates posted.");}
+      if(cmd==="calc"){await interaction.deferReply({flags:64});const rc=await ratesChannel(interaction.guild).catch(()=>({}));if(!rc.ch)return interaction.editReply(rc.off?"Live rates are off. `$rates here` in a channel turns them on there.":"There's no live rates channel. Type `$rates here` in the channel they should go to.");await autoRates(interaction.guild);return interaction.editReply(`Rates posted in <#${rc.ch.id}>.`);}
       if(cmd==="setwallet"){const coin=interaction.options.getString("coin").toUpperCase(),addr=interaction.options.getString("address");const w=load("wallets");w[coin]=addr;save("wallets",w);log(interaction.guild,`WALLET: ${interaction.user.tag} set ${coin} to ${addr}`);return interaction.reply({content:`**${coin}** deposit address updated to \`${addr}\``,flags:64});}
       if(cmd==="announce"){const message=interaction.options.getString("message"),channelId=interaction.options.getString("channel"),ping=interaction.options.getString("ping")||"none",ch=interaction.guild.channels.cache.get(channelId);if(!ch)return interaction.reply({content:"Channel not found.",flags:64});const pingStr=ping==="everyone"?"@everyone ":ping==="here"?"@here ":"";await ch.send({content:pingStr||undefined,embeds:[base("Konvert Announcement").setThumbnail(IMG.LOGO).setDescription(message).setFooter({text:`Konvert Exchange  ·  Announced by ${interaction.user.tag}  ·  Konvert`})]});return interaction.reply({content:"Announced.",flags:64});}
       if(cmd==="blacklist"){const target=interaction.options.getUser("user"),reason=interaction.options.getString("reason")||"No reason given";if(isOwner(target.id))return interaction.reply({content:"Owners can't be blacklisted.",flags:64});const bl=load("blacklist");bl[target.id]={tag:target.tag,reason,by:interaction.user.tag,at:Date.now()};save("blacklist",bl);log(interaction.guild,`BLACKLIST: ${target.tag} -- ${reason}`);return interaction.reply({content:`**${target.tag}** blacklisted. Reason: ${reason}`,flags:64});}
@@ -16127,18 +16466,43 @@ async function updateLiveLeaderboard(guild){
 }
 
 
-let ratesMsgId=null;
+let ratesMsgId=null,_ratesMeta=null,_ratesWarnDay=null;
+// v55: where the live rates go: the channel an owner picked with `$rates here`, else RATES_CHANNEL_ID, else (only when exactly one exists) a channel named like
+// "rates" that members can't write in. The message id is kept in the database, so a restart edits the same message instead of posting another one.
+async function ratesChannel(guild){
+  if(!_ratesMeta)_ratesMeta=(await dbGet("konvert_rates").catch(()=>null))||{};
+  const meta=_ratesMeta;
+  if(meta.off)return {off:true,meta};
+  const get=async id=>{if(!id)return null;const ch=guild.channels.cache.get(id)||await guild.channels.fetch(id).catch(()=>null);return ch&&typeof ch.send==="function"?ch:null;};
+  for(const id of [meta.channelId,RATES_CHANNEL_ID,CONFIG.RATES_CHANNEL]){const ch=await get(id);if(ch)return {ch,meta};}
+  const everyone=guild.roles&&guild.roles.everyone;
+  const cand=[...guild.channels.cache.values()].filter(c=>c&&c.type===ChannelType.GuildText&&/(^|[^a-z])rates?([^a-z]|$)/i.test(String(c.name||""))&&everyone&&typeof c.permissionsFor==="function"&&(()=>{const p=c.permissionsFor(everyone);return p&&!p.has(PermissionFlagsBits.SendMessages);})());
+  if(cand.length===1){
+    Object.assign(meta,{channelId:cand[0].id,msgId:null,auto:true,at:Date.now()});await dbSet("konvert_rates",meta).catch(()=>{});
+    console.log(`[autoRates] the rates channel was gone, so the live rates now go to #${cand[0].name} (the one channel named like "rates" that members can't write in)`);
+    return {ch:cand[0],meta};
+  }
+  return {none:true,cand:cand.length,meta};
+}
 async function autoRates(guild){
   if(!guild)return;
-  const channelId=RATES_CHANNEL_ID||CONFIG.RATES_CHANNEL;
-  if(!channelId){console.log("[autoRates] disabled — no RATES_CHANNEL_ID set");return;}
+  const r=await ratesChannel(guild).catch(e=>({err:e.message}));
+  if(r.off)return;
+  if(!r.ch){
+    const day=balTzNow().date;
+    if(_ratesWarnDay!==day){_ratesWarnDay=day;console.log(`[autoRates] no live rates channel${r.cand>1?` (${r.cand} channels look like one, so none was picked)`:""}: an owner can type $rates here in the right channel`);}
+    ratesMsgId=null;return;
+  }
+  const ch=r.ch,meta=r.meta;
   try{
-    const ch=guild.channels.cache.get(channelId)||await guild.channels.fetch(channelId).catch(()=>null);
-    if(!ch){console.log("[autoRates] channel not found or deleted — skipping");ratesMsgId=null;return;}
     const embed=await buildRatesEmbed();
-    if(ratesMsgId){const msg=await ch.messages.fetch(ratesMsgId).catch(()=>null);if(msg){await msg.edit({embeds:[embed]});console.log("[autoRates] updated");return;}ratesMsgId=null;}
-    const sent=await ch.send({embeds:[embed]});ratesMsgId=sent.id;console.log("[autoRates] posted new rates message");
-  }catch(e){console.log("[autoRates] skipped:",e.message);}
+    let msg=null;const id=ratesMsgId||meta.msgId;
+    if(id)msg=await ch.messages.fetch(id).catch(()=>null);
+    if(!msg){const recent=await ch.messages.fetch({limit:20}).catch(()=>null);if(recent)msg=[...recent.values()].find(m=>m.author&&client.user&&m.author.id===client.user.id&&m.embeds&&m.embeds[0]&&m.embeds[0].title==="Live Rates")||null;}
+    if(msg)await msg.edit({embeds:[embed]});
+    else{msg=await ch.send({embeds:[embed]});console.log("[autoRates] posted new rates message");}
+    if(ratesMsgId!==msg.id||meta.msgId!==msg.id||meta.channelId!==ch.id){ratesMsgId=msg.id;Object.assign(meta,{msgId:msg.id,channelId:ch.id});await dbSet("konvert_rates",meta).catch(()=>{});}
+  }catch(e){console.log("[autoRates]",e.message);}
 }
 
 async function checkAlerts(){
@@ -16469,8 +16833,9 @@ client.once(Events.ClientReady,async()=>{
       // Also refresh live leaderboard
       await updateLiveLeaderboard(guild).catch(()=>{});
     },10*60*1000);
-    // Discord backup every 30 min (secondary redundancy)
-    setInterval(()=>{const t=load("tickets");if(Object.keys(t).length>0)_backupToDiscord(t).catch(()=>{});},30*60*1000);
+    // v55: the whole database once a day (the ticket and referral files go within an hour of a change, see bkMark)
+    setInterval(()=>bkDailyTick().catch(e=>console.error("[backup]",e.message)),10*60*1000);
+    setTimeout(()=>bkDailyTick().catch(()=>{}),2*60*1000);
     // Sync ALL member tier roles every hour automatically
     setInterval(()=>syncAllTierRoles(guild).catch(()=>{}),60*60*1000);
     // Run once on startup after a short delay (let everything load first)
@@ -16522,7 +16887,10 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>gfTick().catch(e=>console.error("[gas] funder:",e&&e.message)),45*1000);
     setTimeout(()=>mmTick().catch(()=>{}),8*1000);
     setTimeout(()=>mmStartup().catch(e=>console.error("[mm] startup:",e.message)),20*1000);
-    setTimeout(()=>balStart().catch(e=>console.error("[bal] start:",e&&e.message)),25*1000);          // v50: Hawk's own SOL ($bal, the morning DM, alerts)
+    setTimeout(()=>balStart().catch(e=>console.error("[bal] start:",e&&e.message)),25*1000);
+    try{dashStart();}catch(e){console.error("[dash] start:",e.message);}                                  // v55: the private live dashboard page
+    setInterval(()=>bizWeeklyTick().catch(e=>console.error("[weekly]",e.message)),10*60*1000);          // v55: Monday's report to the owners
+    setTimeout(()=>bizWeeklyTick().catch(()=>{}),3*60*1000);          // v50: Hawk's own SOL ($bal, the morning DM, alerts)
     setTimeout(()=>fxWarm(),12*1000);                                                              // v35: the boot log shows which source the currency rates come from
     setTimeout(()=>mmLgStart(),9*1000);
     setTimeout(()=>mmForensics().catch(e=>console.error("FORENSIC failed:",e&&e.message)),25*1000);
