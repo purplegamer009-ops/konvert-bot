@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v57";
+const BOT_VERSION="v58";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -2810,7 +2810,7 @@ function tgLooks(names){
 // One of the bot's own addresses (the middleman wallets, a deal wallet, a watch address, the gas wallet)
 function tgBotAddr(a){
   const l=String(a).toLowerCase(),w=mmWallets();
-  if([...w.evm,...w.sol].some(x=>String(x.address).toLowerCase()===l))return true;
+  if([...w.evm,...w.sol,...(w.ltc||[]),...(w.btc||[])].some(x=>String(x.address).toLowerCase()===l))return true;      // (v58: the Litecoin and Bitcoin wallets too)
   if(Object.values(_mmMeta.watch||{}).some(x=>String(x).toLowerCase()===l))return true;
   const gw=gfWallet();if(gw&&gw.address.toLowerCase()===l)return true;
   for(const ck of Object.keys(MM_CHAINS))if(mmDepKnown(ck,a))return true;
@@ -4482,7 +4482,7 @@ function mmCardV21(e,note,qr){
   }else if(e.state==="confirming"){
     const v=mmVerdict(e),N=MM_CHAINS[e.chain].confs,tx=(e.txs||[]).find(t=>!t.final)||(e.txs||[])[0]||{};
     emb=mmEmb(e,"brand","Payment Detected");
-    B.push(kHero(mmMoney(e,v.got)),`Seen on the network, confirming **${Math.min(tx.conf||0,N)}/${N}**.${tx.txid?`  ·  ${mmTxLink(e,tx.txid)}`:""}`);
+    B.push(kHero(mmMoney(e,v.got)),`Seen on the network, confirming **${Math.min(tx.conf||0,N)}/${N}**.${e.chain==='btc'?" Bitcoin takes about 10 minutes per confirmation.":e.chain==='ltc'?" Litecoin takes about 2–3 minutes per confirmation.":""}${tx.txid?`  ·  ${mmTxLink(e,tx.txid)}`:""}`);      // (v58: the slow networks say how long)
     const dl=mmDiffLine(e);if(dl)B.push(dl);
     B.push(kNote(`${e.sender?`From ${mmShort(e.sender)}. `:""}${e.ref?"The deal was called off. The refund goes ahead as soon as the deposit is final.":"Don't pay anything until this says **Funds Secured**."}`));
   }else if(e.state==="short"){
@@ -10920,6 +10920,10 @@ const _C={
   ],
   // accusation wording that is only an accusation when it isn't a question ("are you a scammer?" is a worry)
   accuseSoft:[
+    // v58: running off with the money, vanishing or blocking after the payment (a statement; not when it is denied or asked about)
+    /(?<!\b(?:not|never|don'?t|dont|do\s+not|didn'?t|didnt|did\s+not|won'?t|wont|wouldn'?t|hasn'?t|haven'?t)\s)\b(?:ran|run|running|took|went|gone)\s+(?:off|away)\s+with\s+(?:all\s+)?(?:of\s+)?(?:my|the)\s+(?:money|funds?|crypto|coins?|payment|btc|ltc|usdt|eth|sol|cash)\b/,
+    /(?<!\b(?:not|never|don'?t|dont|do\s+not|didn'?t|didnt|did\s+not|won'?t|wont|wouldn'?t|hasn'?t|haven'?t)\s)\b(?:disappeared|vanished)\s+with\s+(?:all\s+)?(?:of\s+)?my\b/,
+    /(?<!\b(?:not|never|don'?t|dont|do\s+not|didn'?t|didnt|did\s+not|won'?t|wont|wouldn'?t|hasn'?t|haven'?t)\s)\b(?:blocked|ghosted)\s+me\s+after\s+(?:i\s+)?(?:sent|paid|sending|paying|send|pay)\b/,
     /\byou(?:'?re|\s+are|\s+r|\s+ur)?\s+(?:(?:a|the|just|literally|really|trying\s+to|tryna|gonna|such\s+a)\s+)*(?:scamm?(?:er|ers|ing|ed)?|thief|stealing|steal|fraud|fraudster|fake)\b/,
     /\b(?:u|ur|ya|your)\s+(?:(?:a|just|such\s+a)\s+)*(?:scamm?(?:er|ers|ing|ed)?|thief|fraud|fake)\b/,
     /\b(?:he|she|they|this\s+(?:guy|dude|person|man|girl|exchanger))\s+(?:(?:is|are|was|just|literally|a)\s+)*(?:scamm?(?:er|ers|ing|ed)?|stealing|thief|fraud)\b/,
@@ -10982,6 +10986,7 @@ const _C={
   shortAsk:/^(?:(?:hello+|hey+|hi+|yo+|bro|sir|man|dude|anyone|anybody|there|here|you|u|alive|awake|update|status|eta|sent|done|ready|wait|waiting)\s*){1,3}\?+$/,
   // nerves, not trouble
   worry:[
+    /\b(?:run|ran|running)\s+(?:off|away)\s+with\b|\b(?:disappear|vanish)\s+with\b/,      // v58: "will you run off with my money?"
     /(?<!\bnot\s)(?<!\bnever\s)(?<!n't\s)\b(?:nervous|scared|worried|worry|worrying|afraid|anxious|sketchy|sus|suspicious|uneasy|hesitant)\b/,
     /\bhow\s+do\s+i\s+know\b|\bcan\s+i\s+trust\b|\bcan\s+(?:i|we)\s+(?:be\s+)?sure\b/,
     /\b(?:is|are)\s+(?:this|it|he|she|you|u)\s+(?:legit|legitimate|safe|real|trusted|trustworthy|verified)\b/,
@@ -11195,11 +11200,12 @@ const _PROOF=[
 ];
 // the client giving their OWN proof is not asking for any ("here is my screenshot", "i sent proof", "i can show proof"); "i need proof" and "can i see proof?" still are
 const _PROOF_OFFER=/(?<!\b(?:can|could|may|should|do|would|will|how\s+can|how\s+do)\s)\b(?:i|i'll|ill|i\s+will|i\s+am|i'm|im|let\s+me|lemme|gonna)\s+(?:(?:just|already|now|also|can|will)\s+)*(?:sent|send|sending|attach(?:ed|ing)?|upload(?:ed|ing)?|share[ds]?|sharing|post(?:ed|ing)?|have|got|show|showing|took|take|taking)\b[^.?!]{0,14}\b(?:proof|evidence|receipts?|screenshots?|ss|txid|hash)\b|\b(?:here(?:'s|\s+is)|attached|attaching)\b/;
+const _SCAMOK=/\b(?:anti[-\s]?scams?|scam[-\s]?(?:protection|prevention|detection|free|proof|guard|checks?|alerts?|warnings?|awareness|reports?|filter))\b/g;      // v58: "scam protection is great" is praise, not a worry
 const _SCAMW=/\b(?:scamm?(?:er|ers|ed|ing|s|y)?|scammin|fraud(?:ster|ulent|s)?|rip(?:ped|ping)?\s*(?:me\s+)?off|thie(?:f|ves)|stole|stolen|steal(?:ing)?|swindl\w+|con\s*man|conned|rug\s*pull\w*)\b/;
 const _SCAMNEG=/(?:\b(?:not|never|isnt|arent|wasnt|werent|aint|no)|n't)\s+(?:a\s+|an\s+|the\s+|some\s+|any\s+)?(?:scam\w*|fraud\w*)\b(?!\s+me\b)/;     // "this is not a scam" (but "don't scam me" is a plea)
 const _HELP_NO=/\b(?:dont|do\s+not|doesnt|didnt|wont|cant|no|not|never)\s+(?:really\s+|longer\s+|even\s+)?(?:need|want|require|ask(?:ing)?\s+for)\b[^.?!]{0,12}\b(?:help|assistance|staff|mods?|moderators?|admins?|owners?|support)\b|\bno\s+(?:help|assistance|staff|support)\s+(?:needed|required|necessary)\b/;     // "i dont need help"
 function analyzeDistress(raw){
-  const t=_norm(raw);
+  const t=_norm(raw).replace(_SCAMOK," ");
   return {
     help:!_HELP_NO.test(t)&&_HELP.some(re=>re.test(t)),
     proof:!_PROOF_OFFER.test(t)&&_PROOF.some(re=>re.test(t)),
@@ -11213,7 +11219,7 @@ const _CANCEL=/\b(?:wrong\s+(?:address|wallet|network|amount|person|chain)|by\s+
 // What the client's message says: {kind: accuse|demand|missing|chase|worry|null, paid, resolved, help, proof, scam, demand}
 function analyzeClientText(raw){
   const s=String(raw||""),q=(s.match(/\?/g)||[]).length;
-  const t=_norm(s).replace(_CALM," ").replace(/\s+/g," ").replace(/^[\s,.;:!-]+/,"").trim();    // "no rush", "take your time", "don't worry" are calm, not signals
+  const t=_norm(s).replace(_CALM," ").replace(_SCAMOK," ").replace(/\s+/g," ").replace(/^[\s,.;:!-]+/,"").trim();    // "no rush", "take your time", "don't worry" are calm, not signals
   const out={kind:null,paid:false,resolved:false,help:false,proof:false,scam:false,demand:false};
   if(!t&&!q)return out;
   const asks=q>0&&/^(?:are|r|is|am|isn'?t|aren'?t|do|does|can|could|should|would|will|what|how|why|who|where|when|which)\b/.test(t);
@@ -11249,6 +11255,7 @@ const _APP_HOSTS=/(?:^|\.)(?:t\.me|telegram\.(?:me|org)|wa\.me|wa\.link|whatsapp
 const _STEER=[    // [pattern, points, what it means, tag, ignore-if]  -- every way of moving the client off the ticket is worth the same: 40
   [/\b(?:telegram|tele|tg|whats\s*app|wa|snap\s*chat|snapchat|instagram|insta|kik|wickr|viber|wechat|skype|facetime|imessage)\b|\b(?:my|on|add|via|use|through)\s+snap\b|\bsnap\s*(?:me|id|name|user)\b|\bon\s+signal\b|\bsignal\s+(?:app|me)\b/,40,"asked to move to another app"],
   [/(?<!\b(?:not|never|don'?t|dont|won'?t|wont)\s)\b(?:dm|pm|dms|pms|inbox)\s+me\b|\bhit\s+(?:me|my)\s+(?:up|dms?|inbox)\b|\bslide\s+(?:in|into)\b/,40,"asked to move to DMs"],
+  [/\b(?:check|open|see|look\s+(?:at|in)|read|accept)\s+(?:your|ur|ya|yo|my)\s+(?:dms?|pms?|inbox|(?:friend\s+|message\s+)?requests?)\b/,40,"asked to move to DMs"],      // v58: "check your dms"
   [/\b(?:msg|message|text|contact|hmu|call|reach|find)\s+me\s+(?:privately|in\s+private|directly|off|outside|via|through|at|on\s+(?!here\b|the\b|this\b)\w+)/,40,"asked to move to DMs"],
   [/\b(?:in|to|via|through|on|over)\s+(?:the\s+)?(?:dms?|pms?|private(?:ly)?|direct\s+messages?)\b/,40,"asked to move to DMs"],
   [/\b(?:let'?s|lets|we\s+can|can\s+we|come|move|switch|go|talk|continue|chat|take\s+(?:this|it))\b[^.?!]{0,30}\b(?:dms?|pms?|privately|elsewhere|off\s+(?:the\s+)?(?:ticket|server|discord|platform))\b/,40,"asked to move to DMs"],
@@ -13586,11 +13593,11 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   const rate=_isC2C?2:_isGiftCard?null:feeRate(amountUSD,direction,_isVip);
   const receiveU=_isGiftCard?amountUSD:amountUSD-feeUSD;
   let coinAmt=null;
-  try{const _cp=await Promise.race([getPrice(coin),new Promise(r=>setTimeout(()=>r(null),2000))]);if(_cp)coinAmt=(receiveU/_cp).toFixed(6);}catch{}
+  const _pricePromise=(!_isC2C&&direction==="send")?Promise.race([Promise.resolve().then(()=>getPrice(coin)).catch(()=>null),new Promise(r=>setTimeout(()=>r(null),2000))]):Promise.resolve(null);      // v58: looked up while the channel is being made, not before
   const rec={userId:user.id,userTag:user.tag,method:accepted[0],...(multi.length?{methods:multi}:{}),direction,coin,recvCoin:recvCoin||null,amountUSD,feeUSD,walletInfo,notes:notes||"",status:"open",claimSystem:true,createdAt:Date.now()};
   const d=dealOf(rec);              // the deal, worded once and used on every card of this ticket
   const _rateShown=_isGiftCard?null:(_dualPromoActive?_dualPromoFee:rate);
-  const _coinAmt=(!_isC2C&&direction==="send"&&coinAmt)?coinAmt:null;
+  let _coinAmt=null;
   const perms=[{id:guild.roles.everyone,deny:[PermissionFlagsBits.ViewChannel]},{id:user.id,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]}];
   if(CONFIG.STAFF_ROLE&&guild.roles.cache.has(CONFIG.STAFF_ROLE))perms.push({id:CONFIG.STAFF_ROLE,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory,PermissionFlagsBits.ManageChannels]});
   const mRoleIds=rolesForMethods(accepted);          // the exchanger role of every method the ticket accepts
@@ -13607,6 +13614,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   const _feeNotes=[];
   if(_dualPromoActive)_feeNotes.push("Dual-member rate");
   else{if(_isVip)_feeNotes.push("VIP rate");if(_hasTag)_feeNotes.push("KONV tag discount");}
+  {const _cp=await _pricePromise.catch(()=>null);if(_cp){coinAmt=(receiveU/_cp).toFixed(6);_coinAmt=coinAmt;}}
   rec.card={notes:_feeNotes,rate:_rateShown,coinAmt:_coinAmt};      // what the ticket card needs to be drawn again when the ticket's methods change
   const ticketEmbed=buildTicketCard(rec,{hint:true});
   const rulesEmbed=kEmbed("Safety","warn")
@@ -13963,13 +13971,207 @@ load();setInterval(load,60000);
 </script></body></html>`;
 
 // ── $weekly · $dash · $backup · $rates (owners) ──
+// ══ v58: the owner panel ($panel) and the safety check ($audit) ═══════════════════════════════════════════════════════
+// $panel (owners, answered in DMs): what matters right now in one message, and a button for every everyday job, so nobody has to remember commands.
+// $audit (and the panel's Safety Check): every wallet key loads and is its own (never two the same), every deal wallet can still be worked out from its key,
+// every deal that holds money really has it on the chain, payouts that are on their way, the middleman switches and the backups. Nothing is changed by it.
+const OP_FAMS=[["evm","Ethereum family","MetaMask (one key: Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon, Avalanche)"],["sol","Solana","Phantom or Solflare"],["ltc","Litecoin","Electrum-LTC"],["btc","Bitcoin","Electrum"]];
+function opSecretHex(f,s){                                             // the private key of a wallet as hex: only ever compared, never shown or logged
+  try{
+    if(f==="evm")return String(s.wallet.privateKey).replace(/^0x/i,"").toLowerCase();
+    if(f==="sol")return mmDepSecret("sol",s).toString("hex");
+    if(MM_UTXO[f])return Buffer.from(s.priv).toString("hex");
+  }catch{}
+  return null;
+}
+async function opAudit(){
+  const w=mmWallets(),bad=[],warn=[],okk=[],secrets=new Map(),addrs=new Map();
+  const keep=(f,s,label)=>{
+    const hex=opSecretHex(f,s);
+    if(hex){if(secrets.has(hex)&&secrets.get(hex)!==label)bad.push(`The same key is behind two wallets: ${secrets.get(hex)} and ${label}.`);else secrets.set(hex,label);}
+    const a=f==="evm"?String(s.address).toLowerCase():String(s.address);
+    if(addrs.has(a)&&addrs.get(a)!==label)bad.push(`The same address is used twice: ${addrs.get(a)} and ${label}.`);else addrs.set(a,label);
+  };
+  // 1. the main wallets: each one loads, and each has a key of its own
+  const mains=[];
+  for(const [f,name] of OP_FAMS){
+    const list=w[f]||[],cur=list.find(s=>s.src!=="retired"),old=list.filter(s=>s.src==="retired");
+    if(!cur)warn.push(`No ${name} wallet: ${name} deals go to an owner instead.`);
+    else mains.push(`**${name}**  \`${cur.address}\``);
+    for(const s of list)keep(f,s,`${name} ${s.src==="retired"?"old wallet":"main wallet"}`);
+    if(old.length)warn.push(`${old.length} old ${name} key${old.length===1?" is":"s are"} kept after \`$keys rotate\`: \`$keys move\` empties ${old.length===1?"it":"them"} into the new wallet.`);
+  }
+  const gw=typeof gfWallet==="function"?gfWallet():null;
+  if(gw)keep("evm",gw,"gas wallet");
+  for(const p of w.problems||[])bad.push(`A key could not be read: ${p}.`);
+  // 2. every deal wallet: worked out from its main key again, and nobody else's
+  let deals=0,lost=0;const lostIds=[];
+  for(const rec of _mmDep.values()){
+    if(!rec||!rec.f||!rec.a)continue;
+    deals++;
+    const s=mmDepSigner(rec.f,rec.a);
+    if(!s){lost++;if(lostIds.length<6)lostIds.push(rec.d||mmShort(rec.a));continue;}
+    keep(rec.f,s,`${rec.d||"a deal"}'s wallet`);
+  }
+  if(lost)bad.push(`${lost} deal wallet${lost===1?"":"s"} can't be worked out from a key the bot holds now (${lostIds.join(", ")}): money sent there needs that old key.`);
+  if(!bad.length)okk.push(`Every key is its own: ${secrets.size} different keys behind ${addrs.size} wallets (${mains.length} main, ${deals} deal wallets${gw?", 1 gas wallet":""}). No two wallets share a key or an address.`);
+  // 3. every deal that holds money: is the money really there?
+  const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id);
+  const holding=open.filter(x=>MM_HOLDING.has(x.state)&&x.chain&&MM_CHAINS[x.chain]&&x.address&&/^\d+$/.test(String(x.gotRaw||""))&&BigInt(x.gotRaw)>0n);
+  const facts=await mmPool(holding.slice(0,30),4,async e=>({e,f:await mmGhostFacts(e,holding)}));
+  let there=0;const miss=[],unread=[];
+  facts.forEach((r,i)=>{
+    const e=holding[i];
+    if(!r||r.err||!r.f||r.f.held==null){unread.push(e.id);return;}
+    const need=r.f.need+r.f.others;
+    if(r.f.held>=need)there++;
+    else if(r.f.held>=r.f.need)there++;                                // (its own money is there; other deals on the same address are checked on their own line)
+    else miss.push(`**${e.id}** says ${mmAmt(e,e.gotRaw)}, its wallet holds ${mmAmt(e,r.f.held.toString())}${e.state!=="funded"?` (${e.state})`:""}`);
+    if(!r.f.signer)warn.push(`**${e.id}**'s money is in a wallet the bot has no key for (\`${mmShort(e.address)}\`).`);
+  });
+  if(holding.length){
+    if(miss.length)bad.push(`Money missing from a deal's wallet:\n${miss.join("\n")}`);
+    if(there)okk.push(`${there} deal${there===1?"":"s"} holding money: the money is in ${there===1?"its":"their"} wallet${there===1?"":"s"} on the chain.`);
+    if(unread.length)warn.push(`Could not read the chain for ${unread.join(", ")} right now: \`$audit\` again in a minute.`);
+    if(holding.length>30)warn.push(`Only the first 30 of ${holding.length} deals holding money were read.`);
+  }else okk.push("No deal holds money right now.");
+  // 4. payouts on their way and deals that wait for an owner
+  const now=Date.now(),age=t=>t?mmAge(now-t):"?";
+  const sending=open.filter(x=>x.state==="sending"),stuck=open.filter(x=>x.state==="stuck"),byHand=open.filter(x=>x.state==="payout"),review=open.filter(x=>x.state==="review"||x.dispute);
+  if(sending.length)okk.push(`${sending.length} payout${sending.length===1?"":"s"} on the way: ${sending.map(x=>`${x.id} (${age(x.out&&x.out.at)})`).join(", ")}.`);
+  if(stuck.length)bad.push(`Stuck payouts (an owner has to look): ${stuck.map(x=>`**${x.id}** (${age(x.out&&x.out.at)})`).join(", ")}. \`$mm doctor\` in the ticket explains.`);
+  if(byHand.length)warn.push(`Waiting for an owner to send by hand: ${byHand.map(x=>x.id).join(", ")}.`);
+  if(review.length)warn.push(`In review or dispute: ${review.map(x=>x.id).join(", ")}.`);
+  // 5. the switches and the backups
+  const off=mmOffState();
+  if(off)warn.push(`The middleman is **off** (new exchanges go to an owner):\n${mmOffLines(off).join("\n")}`);
+  else okk.push("The middleman is on.");
+  const last=(_bk&&_bk.last)||{};
+  if(last.db&&now-last.db<36*3600*1000)okk.push(`Database backed up <t:${Math.floor(last.db/1000)}:R> (wallet keys are never in backups: keep the \`$keys all\` file safe).`);
+  else warn.push(`No database backup ${last.db?`since <t:${Math.floor(last.db/1000)}:R>`:"since the last restart"}: \`$backup now\` makes one.`);
+  const tone=bad.length?"bad":warn.length?"warn":"ok";
+  const head=bad.length?`**${bad.length} problem${bad.length===1?"":"s"} found.**`:warn.length?"**No problems with the money.** A few things to know:":"**All checks passed.** Every wallet is its own and every deal's money is where it should be.";
+  const L=[head,""];
+  if(bad.length)L.push("**Problems**",...bad.map(x=>`❌ ${x}`),"");
+  if(warn.length)L.push("**Good to know**",...warn.map(x=>`⚠️ ${x}`),"");
+  L.push("**Checked**",...okk.map(x=>`✅ ${x}`),"","**Main wallets**",...mains);
+  const text=L.join("\n"),pages=[];let cur="";
+  for(const line of text.split("\n")){if(cur.length+line.length+1>3900){pages.push(cur);cur="";}cur+=line+"\n";}
+  if(cur.trim())pages.push(cur);
+  return {tone,bad:bad.length,warn:warn.length,embeds:pages.map((p,i)=>mmKE(tone).setTitle(i?"Safety Check (more)":"Safety Check").setDescription(p).setFooter(kFoot("$audit · nothing was changed")).setTimestamp())};
+}
+// The list an owner asked for: every coin, the wallet it sits in, and the app that opens that wallet's key
+function opWalletGuide(){
+  const w=mmWallets(),L=[];
+  const coins={evm:"ETH (Ethereum, Base, Arbitrum, Optimism), BNB, POL, AVAX, and USDT / USDC on those networks",sol:"SOL, and USDT / USDC on Solana",ltc:"LTC",btc:"BTC"};
+  for(const [f,name,app] of OP_FAMS){
+    const cur=(w[f]||[]).find(s=>s.src!=="retired"),watch=MM_UTXO[f]&&_mmMeta.watch&&_mmMeta.watch[f];
+    L.push(`**${name}**  ·  ${coins[f]}`);
+    if(watch)L.push(`Paid to the address you set: \`${watch}\` (you release by hand)`);
+    else L.push(cur?`Main wallet \`${cur.address}\``:"No wallet yet");
+    L.push(`Opens in: ${app}${f==="evm"?". Tokens show after \"Import token\" with the contract.":""}`,"");
+  }
+  const gw=typeof gfWallet==="function"?gfWallet():null;
+  if(gw)L.push(`**Gas wallet** (pays network fees for token payouts)  \`${gw.address}\`  ·  MetaMask`,"");
+  L.push(kNote("Each deal also gets a wallet of its own, made from the main key of its coin. `$keys` shows the main keys in DMs (they delete themselves after 15 minutes), `$keys MM-0050` one deal's, `$keys all` every key as a file."));
+  return mmKE("brand").setTitle("Where Every Coin Is").setDescription(L.join("\n").slice(0,4000));
+}
+const OP_HELP=[
+  "**Money**",
+  "`$wallets` · every wallet and what it holds",
+  "`$withdraw` · what can leave now · `$withdraw <address>` sends it (0x…, Solana, ltc1…, bc1…)",
+  "`$keys` · the main keys by DM (gone after 15 minutes) · `$keys MM-0050` one deal · `$keys all` as a file",
+  "`$move MM-0050 root` · money left on a deal wallet to the main wallet (or `sender`, or an address)",
+  "`$keys rotate` · new keys · `$keys move` · empties the old wallets into the new ones",
+  "`$gas` · the gas wallet that pays token fees",
+  "",
+  "**Middleman**",
+  "`$mm deals` · every open deal · `$mm history MM-0050` · what happened in one",
+  "`$freeze` / `$unfreeze` · stop or start all money moving (add `MM-0050` for one deal)",
+  "`$rescan MM-0050` · look for a payment again · `$mm close MM-0050 confirm` · close a deal",
+  "`$mm doctor` (in a ticket) · what the middleman knows about it",
+  "`$mm btc <address>` / `$mm ltc <address>` · use your own address instead (you release by hand)",
+  "",
+  "**Reports**",
+  "`$panel` · this panel · `$audit` · the safety check",
+  "`$dash` · your private live dashboard · `$weekly` / `$weekly last` · the weekly report",
+  "`$backup` / `$backup now` · backups · `$bal` · your SOL tracker",
+  "",
+  "**Server**",
+  "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
+].join("\n");
+async function opPanel(uid){
+  const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id),now=Date.now();
+  const hold=open.filter(x=>MM_HOLDING.has(x.state)&&x.gotRaw&&x.gotRaw!=="0");
+  const need=open.filter(x=>x.state==="stuck"||x.state==="payout"||x.state==="review"||x.dispute);
+  const off=mmOffState(),frozen=!!(_mmMeta&&_mmMeta.frozen);
+  const today=bizStats(bizDayStart(now),now+1),last=(_bk&&_bk.last)||{};
+  const L=[
+    `**Middleman**  ${off?`off (${off.why==="frozen"||frozen?"frozen":"paused"})`:"on"}  ·  **Open deals** ${open.length}${hold.length?`  ·  **Holding money** ${hold.length}`:""}`,
+    need.length?`**Needs you** ${need.map(x=>`${x.id} (${x.dispute?"dispute":x.state})`).join(", ")}`:"**Needs you** nothing",
+    `**Today** ${bizN(today.exchanges)}  ·  ${fmtUSD(today.volume)}  ·  fees ${fmtUSD(today.fees)}`,
+    `**Backup** ${last.db?`database <t:${Math.floor(last.db/1000)}:R>`:"none since the last restart"}`,
+  ];
+  const P=ButtonStyle.Primary,S=ButtonStyle.Secondary,row=(...b)=>new ActionRowBuilder().addComponents(...b);
+  return {embeds:[mmKE(need.length?"warn":"brand").setTitle("Owner Panel").setDescription(L.join("\n")).setFooter(kFoot("Only owners can use these buttons")).setTimestamp()],
+    components:[
+      row(kBtn("op_a","Safety Check",P),kBtn("op_w","Wallets",S),kBtn("op_c","Where Every Coin Is",S),kBtn("op_k","Keys",S),kBtn("op_d","Open Deals",S)),
+      row(frozen?kBtn("op_u","Unfreeze",ButtonStyle.Success):kBtn("op_f","Freeze Everything",ButtonStyle.Danger),kBtn("op_x","Withdraw",S),kBtn("op_s","Dashboard",S),kBtn("op_r","Last 7 Days",S),kBtn("op_b","Backup Now",S)),
+      row(kBtn("op_h","All Commands",S),kBtn("op_p","Refresh",S)),
+    ]};
+}
+const _opBusy=new Set();
+async function opInteraction(i){
+  const uid=i.user&&i.user.id,act=String(i.customId||"").slice(3);
+  if(!uid||!isOwner(uid,i.member||null)){await i.reply({content:"Only owners can use this panel.",flags:64}).catch(()=>{});return;}
+  if(act==="p"){await i.update(await opPanel(uid)).catch(async()=>{await i.reply({...(await opPanel(uid)),flags:64}).catch(()=>{});});return;}
+  if(act==="u"){                                                      // unfreeze asks once more: it lets money move again
+    await i.reply({content:"Unfreeze the middleman? Releases, refunds and new deals start moving again.",components:[new ActionRowBuilder().addComponents(kBtn("op_uy","Yes, Unfreeze",ButtonStyle.Success),kBtn("op_un","Keep It Frozen",ButtonStyle.Secondary))],flags:64}).catch(()=>{});
+    return;
+  }
+  if(act==="un"){await i.update({content:"Still frozen. Nothing changed.",components:[]}).catch(()=>{});return;}
+  const key=uid+":"+act;
+  if(_opBusy.has(key)){await i.reply({content:"Still working on the last one…",flags:64}).catch(()=>{});return;}
+  _opBusy.add(key);
+  const send=async p=>{try{await i.user.send(p);}catch{}};
+  try{
+    await i.deferReply({flags:64}).catch(()=>{});
+    const done=t=>i.editReply({content:t||"Sent below."}).catch(()=>{});
+    if(act==="a"){const r=await opAudit();for(const e of r.embeds)await send({embeds:[e]});await done(r.bad?`${r.bad} problem${r.bad===1?"":"s"} found: see below.`:"Safety check done: see below.");}
+    else if(act==="w"){const pages=await mmWalletsPages({});for(const [n,p] of pages.entries())await send({embeds:[mmKE().setTitle(n?"Wallets (more)":"Wallets").setDescription(p)]});await done();}
+    else if(act==="c"){await send({embeds:[opWalletGuide()]});await done();}
+    else if(act==="k"){await mmKeysShow("",uid,p=>mmKeysDm(uid,p));await done("Keys sent below. They delete themselves in 15 minutes.");}
+    else if(act==="d"){const d=await mmDealsReport();await send({embeds:[mmKE().setTitle(`Open Middleman Deals (${d.count})`).setDescription(d.text.slice(0,4000))]});await done();}
+    else if(act==="x"){const rows=await mmWithdrawRows();await send({embeds:[mmKE("brand").setTitle("Middleman Holdings").setDescription(mmWithdrawText(rows).slice(0,4000)).setTimestamp()]});await done("Sent below. To send money out, type `$withdraw <your address>`.");}
+    else if(act==="f"){const r=await mmFreezeRun("freeze","",uid);await done(`**Frozen.** Releases, refunds, cancels and new deals are stopped. Deposits are still seen. ${r.count} open deal${r.count===1?"":"s"}. Press Refresh on the panel to see it.`);}
+    else if(act==="uy"){const r=await mmFreezeRun("unfreeze","",uid),offNow=mmOffState();await done(offNow?`The freeze is off, **but the middleman is still off**:\n${mmOffLines(offNow).join("\n")}`:`**Unfrozen.** Everything works again (${r.count} open deal${r.count===1?"":"s"}).`);}
+    else if(act==="s"){const tok=await dashToken(false),host=dashHost();await send({content:host?`Your private dashboard:\nhttps://${host}/d/${tok}\n\nIt updates every minute. Don't share it. \`$dash new\` replaces the link.`:"The dashboard has no public address yet."});await done();}
+    else if(act==="r"){const n=Date.now(),cur=bizStats(n-7*86400000,n+1),prev=bizStats(n-14*86400000,n-7*86400000);await send({embeds:[bizReportEmbed(cur,prev,"Last 7 Days","7 days before")]});await done();}
+    else if(act==="b"){const a=await bkFlush(true).catch(e=>({err:e.message})),b=await bkDatabase().catch(e=>({err:e.message}));await done(`Backup made: ${Array.isArray(a)?a.join(" + ")||"no file changes":"files failed ("+a.err+")"} · database ${typeof b==="number"?`${b} records`:"failed ("+(b&&b.err)+")"}. Wallet keys are never in backups.`);}
+    else if(act==="h"){await send({embeds:[mmKE("brand").setTitle("Owner Commands").setDescription(OP_HELP)]});await done();}
+    else await done("That button is no longer in use. Type `$panel` for a new panel.");
+  }catch(err){
+    const msg=err instanceof MmError?err.message:"That didn't work. Nothing changed. Try again in a moment.";
+    if(!(err instanceof MmError))console.error("[panel]",err&&err.message);
+    await i.editReply({content:msg}).catch(()=>i.reply({content:msg,flags:64}).catch(()=>{}));
+  }finally{_opBusy.delete(key);}
+}
 async function bizCommand(message){
-  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates)(?:\s+(\S+))?\s*$/i.exec(raw);
+  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins)(?:\s+(\S+))?\s*$/i.exec(raw);
   if(!m)return false;
   const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
   if(!isOwner(message.author.id,message.member))return false;
   const dm=async p=>{try{await message.author.send(p);return true;}catch{return false;}};
   const inServer=!!(message.guild||message.guildId);
+  if(cmd==="panel"||cmd==="audit"||cmd==="coins"){                     // v58: the owner panel, the safety check, where every coin is (always by DM)
+    if(inServer)message.delete().catch(()=>{});
+    let sent;
+    if(cmd==="panel")sent=await dm(await opPanel(message.author.id));
+    else if(cmd==="coins")sent=await dm({embeds:[opWalletGuide()]});
+    else{sent=await dm({content:"Checking every wallet and every deal that holds money (a few seconds)…"});if(sent){const r=await opAudit();for(const e of r.embeds)await dm({embeds:[e]});}}
+    if(!sent&&inServer){const r=await message.channel.send(`<@${message.author.id}> open your DMs, I couldn't send it.`).catch(()=>null);if(r)setTimeout(()=>r.delete().catch(()=>{}),15000);}
+    return true;
+  }
   if(cmd==="weekly"){
     if(inServer)message.delete().catch(()=>{});
     const now=Date.now();let e;
@@ -15048,7 +15250,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -15238,6 +15440,7 @@ client.on("raw",mmLgRaw);                                          // v26: the l
 
 client.on(Events.InteractionCreate,async interaction=>{
   try{
+    if(typeof interaction.customId==="string"&&interaction.customId.startsWith("op_")){await opInteraction(interaction).catch(err=>console.error("[panel] button:",err&&err.message));return;}      // v58: the owner panel
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("bal_")){await balInteraction(interaction).catch(err=>console.error("[bal] button:",err&&err.message));return;}      // v50: $bal's Refresh
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("mm_")&&await mmInteraction(interaction))return;       // the built-in server middleman bot's buttons, menus and forms
     if(interaction.isChatInputCommand()){
