@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v55";
+const BOT_VERSION="v56";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -901,7 +901,7 @@ async function sweepProfitReplies(){
 //   * Before every send the wallet is checked against everything it is holding for other deals, so one deal can never be paid with another deal's funds.
 //   * The keys never leave the server: they are read from Railway variables (MM_EVM_KEY / MM_SOL_KEY), or made by the bot itself and kept in Postgres.
 //     They are never logged, never put in a ticket, never backed up to a channel. ethers signs offline; every network call is plain JSON-RPC.
-//   * Bitcoin and Litecoin are watch-only: the bot checks deposits to the address an owner sets, and an owner sends the release by hand.
+//   * Bitcoin is watch-only: the bot checks deposits to the address an owner sets, and an owner sends the release by hand. (v56: Litecoin is held by the bot itself, like the others.)
 //   * Whatever the bot cannot do or is not sure about (a coin it does not hold, a price it cannot get, a deal over the limit, a node that is down)
 //     falls back to an owner acting as middleman in the ticket, and every card has a Help menu (and "$mm help") that pings the owners.
 const crypto=require("crypto");
@@ -1141,7 +1141,7 @@ function mmNormAddress(chainKey,raw){
     const b=mmB58Check(text);return b&&(b.version===0x00||b.version===0x05)?text:null;
   }
   if(chainKey==="ltc"){
-    const be=mmBech32(text);if(be)return be.hrp==="ltc"?text.toLowerCase():null;
+    const be=mmBech32(text);if(be)return be.hrp==="ltc"&&((be.version===0&&(be.program.length===20||be.program.length===32))||(be.version===1&&be.program.length===32))?text.toLowerCase():null;
     const b=mmB58Check(text);return b&&(b.version===0x30||b.version===0x32)?text:null;
   }
   return null;
@@ -1278,13 +1278,29 @@ async function mmInitKeys(){
     if(k&&k.at===fresh.at&&k.evm===fresh.evm)console.log("[mm] made the bot's own middleman wallet (run /mmadmin backup once and keep the keys safe)");
   }
   _mmKeys=k||null;_mmWalletCache=null;
+  try{await mmInitLtcKey(canKeep);}catch(err){console.error("[mm] the Litecoin key could not be prepared:",err.message);}
   return !!_mmKeys;
 }
+// v56: the bot's Litecoin key lives in a record of its own ("keys:ltc"), so the record that holds the other keys is never rewritten for it. Made once: the insert only
+// succeeds for the first copy of the bot, and every copy then uses what was stored. A key is only ever made when it can be kept (Postgres), and it must load first.
+let _mmLtcKeys=null;
+async function mmInitLtcKey(canKeep){
+  let k=await MMDB.get("keys:ltc");
+  if(!k&&canKeep&&mmLibs()&&process.env.MM_NO_OWN_WALLET!=="1"&&process.env.MM_NO_LTC_WALLET!=="1"){
+    const fresh={v:1,at:Date.now(),ltc:crypto.randomBytes(32).toString("hex")};
+    mmLtcWallet(Buffer.from(fresh.ltc,"hex"));
+    await MMDB.add("keys:ltc",fresh);
+    k=await MMDB.get("keys:ltc");
+    if(k&&k.at===fresh.at&&k.ltc===fresh.ltc)console.log("[mm] made the bot's own Litecoin wallet (type $keys in the bot's DMs once and keep the key safe)");
+  }
+  _mmLtcKeys=k&&k.ltc?k:null;_mmWalletCache=null;
+  return !!_mmLtcKeys;
+}
 function mmWallets(){
-  const envE=String(process.env.MM_EVM_KEY||"").trim(),envS=String(process.env.MM_SOL_KEY||"").trim();
-  const ck=`${envE}|${envS}|${_mmKeys?_mmKeys.at:0}|${_mmKeys&&Array.isArray(_mmKeys.old)?_mmKeys.old.length:0}`;
+  const envE=String(process.env.MM_EVM_KEY||"").trim(),envS=String(process.env.MM_SOL_KEY||"").trim(),envL=String(process.env.MM_LTC_KEY||"").trim();
+  const ck=`${envE}|${envS}|${_mmKeys?_mmKeys.at:0}|${_mmKeys&&Array.isArray(_mmKeys.old)?_mmKeys.old.length:0}|${envL}|${_mmLtcKeys?_mmLtcKeys.at:0}|${_mmLtcKeys&&Array.isArray(_mmLtcKeys.old)?_mmLtcKeys.old.length:0}`;
   if(_mmWalletCache&&_mmWalletCache.ck===ck)return _mmWalletCache;
-  const out={ck,evm:[],sol:[],problems:[]},libs=mmLibs();
+  const out={ck,evm:[],sol:[],ltc:[],problems:[]},libs=mmLibs();
   const addEvm=(raw,src)=>{
     if(!raw)return;
     if(!libs){if(src==="railway")out.problems.push("ethers is not installed");return;}
@@ -1302,13 +1318,27 @@ function mmWallets(){
       if(!out.sol.some(s=>s.address===kp.address))out.sol.push({...kp,src});
     }catch{out.problems.push(src==="railway"?"MM_SOL_KEY is not a valid Solana secret key":"the bot's own Solana key could not be read");}
   };
-  addEvm(envE,"railway");addSol(envS,"railway");
+  const addLtc=(raw,src)=>{                                           // v56: Litecoin (64 hex characters, a secp256k1 key like the Ethereum one; its address is a native SegWit ltc1q…)
+    if(!raw)return;
+    if(!libs){if(src==="railway")out.problems.push("ethers is not installed");return;}
+    try{
+      const hex=String(raw).replace(/^0x/i,"");if(!/^[0-9a-fA-F]{64}$/.test(hex))throw new Error("shape");
+      const s=mmLtcWallet(Buffer.from(hex,"hex"),{src});
+      if(!out.ltc.some(x=>x.address===s.address))out.ltc.push(s);
+    }catch{out.problems.push(src==="railway"?"MM_LTC_KEY is not a valid private key (64 hex characters)":"the bot's own Litecoin key could not be read");}
+  };
+  addEvm(envE,"railway");addSol(envS,"railway");addLtc(envL,"railway");
   if(_mmKeys){addEvm(_mmKeys.evm,"bot");addSol(_mmKeys.sol,"bot");}
+  if(_mmLtcKeys)addLtc(_mmLtcKeys.ltc,"bot");
   for(const o of (_mmKeys&&Array.isArray(_mmKeys.old))?_mmKeys.old:[]){if(o){addEvm(o.evm,"retired");addSol(o.sol,"retired");}}      // v49: old keys after $keys rotate: never used for anything new, kept so nothing on their wallets is stranded
+  for(const o of (_mmLtcKeys&&Array.isArray(_mmLtcKeys.old))?_mmLtcKeys.old:[])if(o)addLtc(o.ltc,"retired");
   _mmWalletCache=out;
   return out;
 }
 const mmWatchKey=chainKey=>MM_CHAINS[chainKey].family==="utxo"?chainKey:MM_CHAINS[chainKey].family;
+const mmWFam=ck=>{const c=MM_CHAINS[ck];if(!c)return null;return c.family==="utxo"?(ck==="ltc"?"ltc":null):c.family;};      // v56: whose key signs for a network: evm · sol · ltc (null: Bitcoin, watch-only)
+const mmFamName=f=>f==="sol"?"Solana":f==="ltc"?"Litecoin":"Ethereum family";
+const mmFamName2=f=>f==="sol"?"Solana":f==="ltc"?"Litecoin":"Ethereum-family";
 
 // ── v35: a wallet of its own for every deal ──────────────────────────────────────────────────────────────────────
 // Every new deal on an Ethereum-family network or on Solana gets its OWN deposit address, worked out from the middleman wallet's key (HMAC-SHA256 of the key over a counter), so a payment
@@ -1316,20 +1346,22 @@ const mmWatchKey=chainKey=>MM_CHAINS[chainKey].family==="utxo"?chainKey:MM_CHAIN
 // the address is shown to anyone, and the same key with the same counter always gives the same wallet, so nobody's money depends on the database alone.
 // A payout from a deal wallet works like any other payout: a native coin pays its network fee out of the amount; a token payout is paid for by the middleman wallet (Ethereum-family: it first
 // sends the deal wallet the little gas it needs; Solana: the middleman wallet signs as the fee payer). Deals that were open before v35 keep their address and keep working as they were.
-// Bitcoin and Litecoin deposits go to the owner's own addresses and are matched by amount as before. MM_DEAL_WALLETS=0 (or "/mmadmin action:addr value:off") goes back to one address per network.
+// v56: Litecoin deals get a wallet of their own too. Bitcoin deposits go to the owner's own address and are matched by amount as before. MM_DEAL_WALLETS=0 (or "/mmadmin action:addr value:off") goes back to one address per network.
 const _mmDep=new Map(),_mmDepSigners=new Map();                      // "evm:0xabc…" · "sol:Abc…" → {f,a,i,r,d,at} (every deal wallet ever made) · its signer, worked out on first use
 const mmDepKey=(fam,addr)=>fam+":"+(fam==="evm"?String(addr).toLowerCase():String(addr));
-const mmDepFam=chainKey=>{const c=MM_CHAINS[chainKey];return c&&(c.family==="evm"||c.family==="sol")?c.family:null;};
+const mmDepFam=chainKey=>mmWFam(chainKey);                           // evm · sol · ltc (v56) · null (Bitcoin: watch-only)
 const mmDepKnown=(chainKey,address)=>{const f=mmDepFam(chainKey);return !!f&&!!address&&_mmDep.has(mmDepKey(f,address));};
 const mmDepDealOf=(chainKey,address)=>{const f=mmDepFam(chainKey),r=f&&address?_mmDep.get(mmDepKey(f,address)):null;return r&&r.d?r.d:null;};      // (v39: which deal a deal wallet was made for)
 const mmDepOn=()=>process.env.MM_DEAL_WALLETS!=="0"&&_mmMeta.dealWallets!==false;
 function mmDepSecret(fam,root){                                       // the bytes a deal wallet is worked out from: the middleman wallet's private key (the seed, for Solana)
   if(fam==="evm")return Buffer.from(String(root.wallet.privateKey).replace(/^0x/i,""),"hex");
+  if(fam==="ltc")return Buffer.from(root.priv);
   const der=root.privateKey.export({format:"der",type:"pkcs8"});return Buffer.from(der.subarray(der.length-32));
 }
 function mmDepDerive(fam,root,i){
   const seed=crypto.createHmac("sha256",mmDepSecret(fam,root)).update(`konvert-mm|${fam}|${i}`).digest();
   if(fam==="evm"){const w=new (mmLibs().ethers.Wallet)("0x"+seed.toString("hex"));return {address:w.address,wallet:w,src:"deal",child:true,root:root.address,i};}
+  if(fam==="ltc")return mmLtcWallet(seed,{src:"deal",child:true,root:root.address,i});
   const pk=crypto.createPrivateKey({key:Buffer.concat([MM_PKCS8_ED25519,seed]),format:"der",type:"pkcs8"}),spki=crypto.createPublicKey(pk).export({format:"der",type:"spki"});
   return {...mmSolKeypair(Buffer.concat([seed,Buffer.from(spki.subarray(spki.length-32))])),src:"deal",child:true,root:root.address,i};
 }
@@ -1346,8 +1378,8 @@ function mmDepSigner(fam,address){
   _mmDepSigners.set(k,s);return s;
 }
 function mmSigner(chainKey,address){
-  const fam=MM_CHAINS[chainKey].family;if(fam==="utxo")return null;
-  return mmWallets()[fam].find(s=>mmSameAddr(chainKey,s.address,address))||mmDepSigner(fam,address)||(fam==="evm"?mmGasSigner(address):null);
+  const fam=mmWFam(chainKey);if(!fam)return null;                    // (v56: Litecoin too; Bitcoin stays watch-only)
+  return (mmWallets()[fam]||[]).find(s=>mmSameAddr(chainKey,s.address,address))||mmDepSigner(fam,address)||(fam==="evm"?mmGasSigner(address):null);
 }
 // Start-up (and now and then): every deal wallet that was ever made, so its signer can be found by address
 async function mmDepLoad(){
@@ -1385,8 +1417,8 @@ function mmDepositAddress(chainKey){
   const chain=MM_CHAINS[chainKey];if(!chain||_mmMeta.off[chainKey])return null;
   const watch=_mmMeta.watch[mmWatchKey(chainKey)];
   if(watch)return watch;
-  if(chain.family==="utxo")return null;
-  const first=mmWallets()[chain.family][0];
+  const f=mmWFam(chainKey);if(!f)return null;                        // (v56: Litecoin uses the bot's own Litecoin wallet unless an owner set an address)
+  const first=(mmWallets()[f]||[])[0];
   return first?first.address:null;
 }
 const mmIsAuto=(chainKey,address)=>!!mmSigner(chainKey,address);
@@ -1863,6 +1895,7 @@ async function mmSendSolToken(job,onSigned){
 async function mmSentStatus(e){
   const o=e.out||{},ck=e.chain;
   if(!o.txid)return "gone";
+  if(MM_CHAINS[ck].family==="utxo")return mmLtcTxState(ck,o.txid,o.ins);      // (v56)
   if(MM_CHAINS[ck].family==="evm"){
     const rc=await mmRpc(ck,"eth_getTransactionReceipt",[o.txid],{nullNext:true});
     if(rc)return rc.status==="0x1"?"landed":"failed";
@@ -1878,9 +1911,201 @@ async function mmSentStatus(e){
 }
 async function mmRebroadcast(e){
   const o=e.out||{};if(!o.raw)return;
-  if(MM_CHAINS[e.chain].family==="evm")await mmRpc(e.chain,"eth_sendRawTransaction",[o.raw]).catch(()=>{});
+  const fam=MM_CHAINS[e.chain].family;
+  if(fam==="evm")await mmRpc(e.chain,"eth_sendRawTransaction",[o.raw]).catch(()=>{});
+  else if(fam==="utxo")await mmApiPost(e.chain,"/tx",o.raw).catch(()=>{});
   else await mmRpc("sol","sendTransaction",[o.raw,{encoding:"base64",skipPreflight:true,maxRetries:3}]).catch(()=>{});
 }
+// ── v56: Litecoin the bot holds itself ──────────────────────────────────────────────────────────────────────
+// The bot's own Litecoin key gives the main Litecoin wallet, a native SegWit address (ltc1q…). Every deal gets a wallet of its own worked out from it, as on the
+// other networks, so a payment there can only be that deal's. A payout spends that wallet's coins and pays the network fee out of the amount, like every chain's
+// own coin. Every try of ONE payout spends the SAME coins, so at most one of them can ever land (a later try only pays a higher fee). Bitcoin stays watch-only.
+const MM_LTC_FEE_MIN=20,MM_LTC_FEE_MAX=500,MM_LTC_FEE_DEFAULT=50;      // litoshi per vbyte. The floor keeps a payout from waiting (a payout costs about 0.00002 LTC at it); the cap stops a wrong fee answer
+const MM_LTC_DUST=10000n;                                              // 0.0001 LTC: no output is ever made smaller (the network refuses tiny outputs)
+const MM_SECP_N=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+const MM_LTC_SEQ=0xfffffffd;                                           // (a later try of the same payout may replace an earlier one: it spends the same coins with a higher fee)
+const mmDsha=b=>_mmSha256(_mmSha256(b));
+const mmHash160=b=>{const e=mmLibs().ethers;return Buffer.from(e.getBytes(e.ripemd160(_mmSha256(b))));};
+function mmBech32Enc(hrp,version,prog){
+  const data=[version];let acc=0,bits=0;
+  for(const v of prog){acc=((acc<<8)|v)&0xfff;bits+=8;while(bits>=5){bits-=5;data.push((acc>>bits)&31);}}
+  if(bits>0)data.push((acc<<(5-bits))&31);
+  const exp=[...hrp].map(c=>c.charCodeAt(0)>>5).concat([0],[...hrp].map(c=>c.charCodeAt(0)&31));
+  const pm=(_mmBechPolymod(exp.concat(data,[0,0,0,0,0,0]))^(version===0?1:0x2bc830a3))>>>0;
+  const out=hrp+"1"+data.concat([0,1,2,3,4,5].map(i=>(pm>>>(5*(5-i)))&31)).map(i=>MM_BECH[i]).join("");
+  const back=mmBech32(out);                                            // read back with the same decoder every pasted address goes through
+  if(!back||back.hrp!==hrp||back.version!==version||!back.program.equals(Buffer.from(prog)))throw new Error("address encoding");
+  return out;
+}
+// A Litecoin wallet from its 32-byte key: {address (ltc1q…), priv, pub (33 bytes), h160, key (signs)}. A value that is not a valid key throws (working out the public key refuses it).
+function mmLtcWallet(priv,extra){
+  const libs=mmLibs();if(!libs)throw new Error("ethers is not installed");
+  const p=Buffer.from(priv);if(p.length!==32)throw new Error("shape");
+  const hex="0x"+p.toString("hex"),pub=Buffer.from(libs.ethers.getBytes(libs.ethers.SigningKey.computePublicKey(hex,true))),h160=mmHash160(pub);
+  return {address:mmBech32Enc("ltc",0,h160),priv:p,pub,h160,key:new libs.ethers.SigningKey(hex),...(extra||{})};
+}
+const mmLtcWif=s=>{const body=Buffer.concat([Buffer.from([0xb0]),s.priv,Buffer.from([1])]);return mmB58Enc(Buffer.concat([body,mmDsha(body).subarray(0,4)]));};      // the key the way wallets import it
+// The output script that pays a Litecoin address, or null: native SegWit (ltc1q…, 20 or 32 bytes), Taproot (ltc1p…), legacy (L…) and script (M…) addresses
+function mmLtcScript(address){
+  const be=mmBech32(address);
+  if(be){
+    if(be.hrp!=="ltc")return null;
+    const p=be.program;
+    if(be.version===0&&(p.length===20||p.length===32))return Buffer.concat([Buffer.from([0,p.length]),p]);
+    if(be.version===1&&p.length===32)return Buffer.concat([Buffer.from([0x51,32]),p]);
+    return null;
+  }
+  const b=mmB58Check(address);
+  if(!b||b.payload.length!==20)return null;
+  if(b.version===0x30)return Buffer.concat([Buffer.from([0x76,0xa9,0x14]),b.payload,Buffer.from([0x88,0xac])]);
+  if(b.version===0x32)return Buffer.concat([Buffer.from([0xa9,0x14]),b.payload,Buffer.from([0x87])]);
+  return null;
+}
+function mmVarInt(n){if(n<0xfd)return Buffer.from([n]);const b=Buffer.alloc(n<=0xffff?3:5);if(n<=0xffff){b[0]=0xfd;b.writeUInt16LE(n,1);}else{b[0]=0xfe;b.writeUInt32LE(n,1);}return b;}
+const mmLE32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n>>>0,0);return b;};
+const mmLE64=v=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(v),0);return b;};
+function mmDerInt(x){let h=x.toString(16);if(h.length%2)h="0"+h;let b=Buffer.from(h,"hex");if(b[0]&0x80)b=Buffer.concat([Buffer.from([0]),b]);return Buffer.concat([Buffer.from([2,b.length]),b]);}
+function mmSecpKeyObject(s){                                            // the wallet's public key as OpenSSL reads it (the second check of every signature)
+  if(!s._ko){const u=Buffer.from(mmLibs().ethers.getBytes(s.key.publicKey));s._ko=crypto.createPublicKey({key:{kty:"EC",crv:"secp256k1",x:u.subarray(1,33).toString("base64url"),y:u.subarray(33,65).toString("base64url")},format:"jwk"});}
+  return s._ko;
+}
+// A signed transaction that spends `ins` (coins of the signer's own address: {txid, vout, value}) into `outs` ({script, value}): {hex, txid, vsize}.
+// Every signature is checked again by a second, independent library (OpenSSL) before anything leaves.
+function mmLtcSignTx(signer,ins,outs){
+  const ver=mmLE32(2),lock=mmLE32(0),seq=mmLE32(MM_LTC_SEQ),all=mmLE32(1);
+  const op=i=>{const t=Buffer.from(String(i.txid),"hex");if(t.length!==32||!Number.isInteger(i.vout)||i.vout<0)throw new Error("coin");return Buffer.concat([Buffer.from(t).reverse(),mmLE32(i.vout)]);};
+  const outBytes=Buffer.concat(outs.map(o=>Buffer.concat([mmLE64(o.value),mmVarInt(o.script.length),o.script])));
+  const hPrev=mmDsha(Buffer.concat(ins.map(op))),hSeq=mmDsha(Buffer.concat(ins.map(()=>seq))),hOut=mmDsha(outBytes);
+  const code=Buffer.concat([Buffer.from([0x19,0x76,0xa9,0x14]),signer.h160,Buffer.from([0x88,0xac])]),ko=mmSecpKeyObject(signer);
+  const wit=ins.map(i=>{
+    const one=_mmSha256(Buffer.concat([ver,hPrev,hSeq,op(i),code,mmLE64(i.value),seq,hOut,lock,all])),digest=_mmSha256(one);      // BIP143: what a SegWit signature signs
+    const sig=signer.key.sign(digest),r=BigInt(sig.r);let s=BigInt(sig.s);
+    if(s>MM_SECP_N/2n)s=MM_SECP_N-s;                                    // low-S, as the network requires
+    const a=mmDerInt(r),b=mmDerInt(s),der=Buffer.concat([Buffer.from([0x30,a.length+b.length]),a,b]);
+    if(!crypto.verify("sha256",one,ko,der))throw new MmError("error","a signature did not check out, so nothing was sent");
+    return Buffer.concat([Buffer.from([2]),mmVarInt(der.length+1),der,Buffer.from([1]),mmVarInt(signer.pub.length),signer.pub]);
+  });
+  const insBytes=Buffer.concat(ins.map(i=>Buffer.concat([op(i),Buffer.from([0]),seq])));
+  const base=Buffer.concat([ver,mmVarInt(ins.length),insBytes,mmVarInt(outs.length),outBytes,lock]);
+  const full=Buffer.concat([ver,Buffer.from([0,1]),mmVarInt(ins.length),insBytes,mmVarInt(outs.length),outBytes,...wit,lock]);
+  return {hex:full.toString("hex"),txid:Buffer.from(mmDsha(base)).reverse().toString("hex"),vsize:Math.ceil((base.length*3+full.length)/4)};
+}
+const mmLtcVsize=(nIn,scripts)=>Math.ceil((42+nIn*272+scripts.reduce((t,s)=>t+4*(9+s.length),0))/4);      // the most a transaction can weigh (every signature at its longest): its fee is never short
+async function mmLtcFeeRate(ck){
+  let r=null;
+  try{const f=await mmApi(ck,"/v1/fees/recommended",{timeoutMs:6000});const v=Number(f&&f.fastestFee);if(Number.isFinite(v)&&v>0)r=v;}catch{}
+  if(r==null){try{const f=await mmApi(ck,"/fee-estimates",{timeoutMs:6000});const v=Number(f&&(f["2"]||f["3"]||f["6"]));if(Number.isFinite(v)&&v>0)r=v;}catch{}}
+  return Math.min(MM_LTC_FEE_MAX,Math.max(MM_LTC_FEE_MIN,Math.ceil(r==null?MM_LTC_FEE_DEFAULT:r)));
+}
+// The confirmed coins of an address, largest first
+async function mmLtcCoins(ck,address){
+  const list=await mmApi(ck,"/address/"+address+"/utxo");
+  if(!Array.isArray(list))throw new MmError("rpc","the Litecoin node did not list the wallet's coins");
+  return list.filter(u=>u&&u.status&&u.status.confirmed===true&&/^[0-9a-f]{64}$/i.test(String(u.txid))&&Number.isInteger(u.vout)&&u.vout>=0&&/^\d+$/.test(String(u.value))&&BigInt(u.value)>0n)
+    .map(u=>({txid:String(u.txid).toLowerCase(),vout:u.vout,value:BigInt(u.value)}))
+    .sort((a,b)=>a.value===b.value?(a.txid===b.txid?a.vout-b.vout:(a.txid<b.txid?-1:1)):(a.value>b.value?-1:1));
+}
+// Which coins pay `amount` while `owed` (what other deals hold here) stays on the wallet: {ins, change (back to the wallet)} or null.
+// One coin that covers it if there is one (the smallest such: on a shared wallet every deal keeps its own coin), else the largest coins first.
+function mmLtcPick(coins,amount,owed){
+  const total=coins.reduce((t,u)=>t+u.value,0n);
+  if(total<amount+owed)return null;
+  const fit=ins=>{
+    const sum=ins.reduce((t,u)=>t+u.value,0n),left=sum-amount,rest=total-sum;
+    if(left<0n)return null;
+    if(left===0n)return {ins,change:0n};
+    if(left>=MM_LTC_DUST)return {ins,change:left};
+    if(rest>=owed)return {ins,change:0n};                              // a speck too small to be a coin of its own goes along to the receiver (what other deals hold stays untouched)
+    return null;
+  };
+  for(const u of coins.filter(c=>c.value>=amount).sort((a,b)=>a.value===b.value?0:(a.value<b.value?-1:1))){const r=fit([u]);if(r)return r;}
+  const ins=[];
+  for(const u of coins){
+    if(ins.length>=200)break;
+    ins.push(u);
+    const r=fit(ins.slice());if(r)return r;
+  }
+  return null;
+}
+// What the other deals on this wallet hold (counted like mmOwed), and the coins that payouts already on their way spend (those are never picked again)
+async function mmLtcOthers(ck,address,dealId){
+  let owed=0n;const busy=new Set();
+  for(const [,x] of await MMDB.list("e:")){
+    if(!x||x.id===dealId||x.chain!==ck||!x.address||!mmSameAddr(ck,x.address,address))continue;
+    const sent=((x.out&&x.out.txids)||[]).flatMap(t=>t&&Array.isArray(t.ins)?t.ins:[]);
+    if(sent.length&&(x.state==="sending"||x.state==="stuck")){for(const i of sent)busy.add(`${i.txid}:${i.vout}`);continue;}      // its own coins are already on their way: not counted twice
+    if(!x.gotRaw||!MM_HOLDING.has(x.state))continue;
+    for(const t of x.txs||[])if(t&&t.mined&&!t.hand&&t.raw!=null)owed+=BigInt(t.raw);
+  }
+  return {owed,busy};
+}
+// Sends a signed transaction (Esplora: POST /tx). A node that refuses it says why (a plain Error with its words); no node answering at all is MmError("rpc").
+async function mmApiPost(ck,pathPart,body,opts){
+  opts=opts||{};
+  let last=null,refused=null;
+  for(const base of mmRpcUrls(ck)){
+    try{
+      const r=await fetch(base+pathPart,{method:"POST",headers:{"content-type":"text/plain"},body:String(body),signal:AbortSignal.timeout(opts.timeoutMs||MM_RPC_MS)});
+      const text=String(await r.text()).trim();
+      if(r.ok)return text;
+      if(r.status>=400&&r.status<500){refused=new Error(text.slice(0,300)||("HTTP "+r.status));continue;}
+      throw new Error("HTTP "+r.status);
+    }catch(e){last=e;}
+  }
+  if(refused)throw refused;
+  throw new MmError("rpc",`no ${ck} node answered (${last?String(last.message).slice(0,80):"no nodes"})`);
+}
+// A Litecoin payout: job.amountRaw leaves the signer's own address and the network fee comes out of it. job.pin = the coins (and the change) of an earlier try of this
+// same payout: then exactly those are spent again, with at least job.minRate per vbyte, so the two can never both land.
+async function mmSendLtc(job,onSigned){
+  const ck=job.chainKey,wallet=job.signer,amount=BigInt(job.amountRaw),toScript=mmLtcScript(job.to);
+  if(!wallet||!wallet.h160||!wallet.key)throw new MmError("error","there is no Litecoin key for that wallet");
+  if(!toScript)throw new MmError("bad_recipient","that is not a Litecoin address the bot can pay");
+  if(mmSameAddr(ck,job.to,wallet.address))throw new MmError("bad_recipient","that is the wallet's own address");
+  return MMDB.lock("send:ltc:"+wallet.address,async()=>{
+    let ins,change;
+    if(job.pin&&Array.isArray(job.pin.ins)&&job.pin.ins.length){
+      ins=job.pin.ins.map(i=>({txid:String(i.txid).toLowerCase(),vout:Number(i.vout),value:BigInt(i.value)}));change=BigInt(job.pin.chg||"0");
+    }else{
+      const o=await mmLtcOthers(ck,wallet.address,job.dealId),owed=job.force?0n:o.owed;
+      const coins=(await mmLtcCoins(ck,wallet.address)).filter(u=>!o.busy.has(`${u.txid}:${u.vout}`)),total=coins.reduce((t,u)=>t+u.value,0n);
+      const pick=mmLtcPick(coins,amount,owed);
+      if(!pick)throw mmShortError(job,total,amount,owed);
+      ins=pick.ins;change=pick.change;
+    }
+    const sum=ins.reduce((t,i)=>t+i.value,0n),pay=sum-change;           // what this payout spends: the amount (and at most a speck that could not stay behind)
+    if(change<0n||pay<amount||(change>0n&&change<MM_LTC_DUST)||pay-amount>=MM_LTC_DUST)throw new MmError("error","the coins picked do not add up, so nothing was sent");
+    let rate=await mmLtcFeeRate(ck);
+    if(job.minRate)rate=Math.max(rate,Math.min(Math.ceil(job.minRate),MM_LTC_FEE_MAX*4));
+    const own=Buffer.concat([Buffer.from([0,20]),wallet.h160]),scripts=[toScript].concat(change>0n?[own]:[]),most=mmLtcVsize(ins.length,scripts);
+    const fee=BigInt(rate)*BigInt(most),send=pay-fee;
+    if(send<MM_LTC_DUST)throw new MmError("dust","the amount is smaller than the network fee");
+    if(fee*10n>pay)throw new MmError("dust",`the network fee (${mmFmtUnits(fee,8)} LTC) would take more than a tenth of the amount`);
+    const outs=[{script:toScript,value:send}].concat(change>0n?[{script:own,value:change}]:[]);
+    const tx=mmLtcSignTx(wallet,ins,outs);
+    if(tx.vsize>most||sum-outs.reduce((t,x)=>t+x.value,0n)!==fee)throw new MmError("error","the transaction did not come out as planned, so nothing was sent");
+    await onSigned({hash:tx.txid,raw:tx.hex,sentRaw:String(send),feeRaw:String(fee),ins:ins.map(i=>({txid:i.txid,vout:i.vout,value:String(i.value)})),chg:String(change),rate});
+    try{await mmApiPost(ck,"/tx",tx.hex);}
+    catch(e){
+      if(e instanceof MmError&&e.code==="rpc")throw new MmError("unknown","the network did not acknowledge the transaction",{hash:tx.txid});
+      const m=String((e&&e.message)||e);
+      if(/already in (the )?block ?chain|already known|txn-already|already-in-mempool|transaction already exists/i.test(m))return {hash:tx.txid,confirmed:false};
+      throw new MmError("rejected",m.slice(0,200),{hash:tx.txid});
+    }
+    return {hash:tx.txid,confirmed:false};                              // (a Litecoin block comes about every 2.5 minutes: the sweep follows it until it lands)
+  });
+}
+// Where a Litecoin payout stands: "landed" (in a block) · "failed" (one of its coins was spent by another transaction that is in a block: it can never land) · "pending"
+async function mmLtcTxState(ck,txid,ins){
+  const st=await mmApi(ck,"/tx/"+txid+"/status");
+  if(st&&st.confirmed===true)return "landed";
+  for(const i of Array.isArray(ins)?ins:[]){
+    const os=await mmApi(ck,`/tx/${i.txid}/outspend/${i.vout}`);
+    if(os&&os.spent===true&&os.txid&&String(os.txid).toLowerCase()!==String(txid).toLowerCase()&&os.status&&os.status.confirmed===true)return "failed";
+  }
+  return "pending";
+}
+
 
 
 // ── Deals ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -5628,7 +5853,7 @@ async function mmOneStatus(e,t){
     const rc=await mmRpc(e.chain,"eth_getTransactionReceipt",[t.txid],{nullNext:true});
     return rc?(rc.status==="0x1"?"landed":"failed"):"pending";
   }
-  return mmSentStatus({chain:e.chain,out:{txid:t.txid,lastValid:t.lastValid}});
+  return mmSentStatus({chain:e.chain,out:{txid:t.txid,lastValid:t.lastValid,ins:t.ins}});
 }
 // Carries a payout forward from wherever it is: nothing sent yet, sent and waiting, landed, failed. Safe to call any number of times, from a button or the
 // background sweep, on any copy of the bot: one caller at a time per deal, and the deal is read fresh from storage each time.
@@ -5640,7 +5865,7 @@ async function mmDrive(id,opts){
     if(!e||(e.state!=="sending"&&!(opts.retry&&e.state==="stuck")))return e;
     const fam=MM_CHAINS[e.chain].family,o=e.out,sent=o.txids||[];
     if(sent.length===0&&mmFrozenFor(e))return e;                       // v20: frozen and nothing was sent yet: it waits
-    let nonce=null,minGas=null,again=sent.length===0;
+    let nonce=null,minGas=null,pin=null,minRate=null,again=sent.length===0;
     if(sent.length){
       let pending=null,failed=null;
       for(const t of sent){
@@ -5652,6 +5877,9 @@ async function mmDrive(id,opts){
       if(pending){
         if(fam==="evm"&&(await mmEvmNonceDead(e,pending))){again=true;}        // something else used that nonce: ours is dead, a new one is safe
         else if(opts.retry&&fam==="evm"){again=true;nonce=Number(pending.nonce);minGas=(BigInt(pending.gasPrice||"0")*13n/10n+1n).toString();}
+        else if(opts.retry&&fam==="utxo"&&Array.isArray(pending.ins)&&pending.ins.length){                // v56: Litecoin: the SAME coins again with a higher fee (only one of the two can ever land)
+          again=true;pin={ins:pending.ins,chg:pending.chg||"0"};minRate=Math.ceil(Math.max(...sent.map(t=>Number(t.rate)||MM_LTC_FEE_MIN))*1.5)+1;
+        }
         else{
           await mmRebroadcast({chain:e.chain,out:{raw:last.raw}});
           if(e.state==="sending"&&Date.now()-last.at>MM_REBROADCAST_MS){e=await mmUpdate(id,x=>{if(x.state==="sending"){x.state="stuck";x.out.problem="The transaction has been waiting on the network for a long time.";}});await mmAnnounceStuck(e);}
@@ -5666,14 +5894,14 @@ async function mmDrive(id,opts){
       }else again=true;                                           // every earlier attempt is gone for good (Solana: its time window passed)
     }
     if(!again)return e;
-    if(sent.length&&nonce==null)e=await mmUpdate(id,x=>{x.out.dead=(x.out.dead||[]).concat((x.out.txids||[]).map(t=>t.txid)).slice(-12);x.out.txids=[];});      // every earlier attempt is finished for good (failed, expired, or its nonce was used by something else)
+    if(sent.length&&nonce==null&&!pin)e=await mmUpdate(id,x=>{x.out.dead=(x.out.dead||[]).concat((x.out.txids||[]).map(t=>t.txid)).slice(-12);x.out.txids=[];});      // every earlier attempt is finished for good (failed, expired, or its nonce was used by something else)
     const signer0=mmSigner(e.chain,e.address),feeFrom=signer0&&signer0.child?mmSigner(e.chain,signer0.root):null,signer=signer0&&(!signer0.child||feeFrom)?signer0:null;      // (v35: a deal wallet is paid out by itself, its fee by the middleman wallet it was made from)
     if(!signer){e=await mmUpdate(id,x=>{if(x.state==="sending"||x.state==="stuck")x.state="payout";});await mmAnnouncePayout(e);return e;}
     if(e.state==="stuck")e=await mmUpdate(id,x=>{if(x.state==="stuck"){x.state="sending";delete x.out.problem;}});
     let signed=false;
     const onSigned=async s=>{
       const d=await mmUpdate(id,x=>{
-        x.out.txids=(x.out.txids||[]).concat([{txid:s.hash,raw:s.raw,nonce:s.nonce==null?null:s.nonce,gasPrice:s.gasPrice||null,lastValid:s.lastValid==null?null:s.lastValid,at:Date.now()}]);
+        x.out.txids=(x.out.txids||[]).concat([{txid:s.hash,raw:s.raw,nonce:s.nonce==null?null:s.nonce,gasPrice:s.gasPrice||null,lastValid:s.lastValid==null?null:s.lastValid,at:Date.now(),...(s.ins?{ins:s.ins,chg:s.chg,rate:s.rate}:{})}]);      // (v56: a Litecoin payout keeps the coins it spends)
         x.out.sentRaw=s.sentRaw;x.out.feeRaw=s.feeRaw;x.sigs=(x.sigs||[]).concat([s.hash]).slice(-50);      // (v49: every payout transaction ever signed for this deal, for mmFindLanded)
         mmNote(x,`signed ${s.hash}`);
       });
@@ -5682,10 +5910,10 @@ async function mmDrive(id,opts){
       mmPayLog(d,"sent");
     };
     const onDrip=async s=>{await mmUpdate(id,x=>{if(!x.out)return;x.out.drips=(x.out.drips||[]).concat([{txid:s.hash,at:Date.now()}]).slice(-6);mmNote(x,`gas top-up ${s.hash}`);});};
-    const job={chainKey:e.chain,signer,to:o.to,contract:e.contract||null,amountRaw:BigInt(o.amountRaw),coin:e.coin,decimals:e.decimals,owed:o.force?{native:0n,token:0n}:await mmOwed(e),nonce,minGasPrice:minGas};
+    const job={chainKey:e.chain,signer,to:o.to,contract:e.contract||null,amountRaw:BigInt(o.amountRaw),coin:e.coin,decimals:e.decimals,owed:o.force?{native:0n,token:0n}:await mmOwed(e),nonce,minGasPrice:minGas,dealId:id,force:!!o.force,pin,minRate};
     if(feeFrom&&e.contract){Object.assign(job,{feeFrom,feeOwed:{native:o.force?0n:(await mmReservedAll(e.chain,feeFrom.address,null)).total},drips:o.drips||[],onDrip});}      // (a native coin pays its own fee out of the amount: no top-up and no fee payer)
     try{
-      const r=await (fam==="evm"?mmSendEvm(job,onSigned):mmSendSol(job,onSigned));
+      const r=await (fam==="evm"?mmSendEvm(job,onSigned):fam==="sol"?mmSendSol(job,onSigned):mmSendLtc(job,onSigned));
       mmNodeOk(e.chain);
       if(r.confirmed){e=await mmFinish(id,r.hash);await mmAnnounceDone(e);return e;}
       return mmFresh(id);                                         // sent, not confirmed yet: the sweep follows it
@@ -5735,10 +5963,11 @@ async function mmFindLanded(e){
   if(!e||!e.chain)return null;
   const o=e.out||{},lo=e.lastOut||{},fromLog=(e.log||[]).map(l=>/^signed (\S+)/.exec(String((l&&l.ev)||""))).filter(Boolean).map(m=>m[1]);
   const sigs=[...new Set([...(e.sigs||[]),...fromLog,...[o,lo].flatMap(x=>[...(x.txids||[]).map(t=>t&&t.txid),...(x.dead||[])])].filter(Boolean))].reverse().slice(0,30);
-  const evm=MM_CHAINS[e.chain].family==="evm";
+  const evm=MM_CHAINS[e.chain].family==="evm",utxo=MM_CHAINS[e.chain].family==="utxo";
   for(const sig of sigs){
     try{
       if(evm){const rc=await mmRpc(e.chain,"eth_getTransactionReceipt",[sig],{nullNext:true});if(rc&&rc.status==="0x1")return sig;}
+      else if(utxo){const st=await mmApi(e.chain,"/tx/"+sig+"/status");if(st&&st.confirmed===true)return sig;}
       else{const tx=await mmRpc("sol","getTransaction",[sig,{encoding:"json",maxSupportedTransactionVersion:0,commitment:"confirmed"}],{nullNext:true});if(tx&&tx.meta&&tx.meta.err==null)return sig;}
     }catch{}
   }
@@ -6241,7 +6470,7 @@ async function mmAttach(e0,c,deals){
   if(await MMDB.get(`tx:${chainKey}:${c.txid}`)){mmSeenAdd(chainKey,c.txid);return "used";}
   const v=await mmVerifyTx(chainKey,asset,e0.address,c.txid);
   if(!v.found)return "later";                                              // the node that was asked does not know it yet: looked at again in a moment
-  if(!v.toUs||v.ok===false||v.self||(v.from&&mmIgnored(chainKey,v.from))){mmSeenAdd(chainKey,c.txid);return "skip";}      // not a deposit: it left the wallet, failed, or is an owner's own top-up
+  if(!v.toUs||v.ok===false||v.self||(v.from&&mmIgnored(chainKey,v.from))||(v.from&&mmWFam(chainKey)&&mmSigner(chainKey,v.from))){mmSeenAdd(chainKey,c.txid);return "skip";}      // not a deposit: it left the wallet, failed, is an owner's own top-up, or (v56) came from one of the bot's own wallets (an owner's move): never a client's payment
   const m=mmMatchDeal(deals,v.amountRaw,v.from);
   if(m.dust){mmSeenAdd(chainKey,c.txid);return "skip";}
   if(!m.deal){
@@ -6376,7 +6605,7 @@ async function mmNodeCheck(){
 // (when exactly one deal waits there) and the owners get buttons to send it back to where it came from, attach it to a deal, or ignore it.
 async function mmStrayReport(info){
   const {chainKey,txid}=info,asset=info.asset||{},contract=asset.contract||null,chain=MM_CHAINS[chainKey];
-  {const f0=(info.v&&info.v.from)||info.from||null,gw=chain.family==="evm"?gfWallet():null;if(f0&&chain.family!=="utxo"&&(mmSigner(chainKey,f0)||(gw&&gw.address.toLowerCase()===String(f0).toLowerCase())))return null;}      // v49: money one of the bot's own wallets sent ($move, $keys move, the gas funder) is not a stranger's payment
+  {const f0=(info.v&&info.v.from)||info.from||null,gw=chain.family==="evm"?gfWallet():null;if(f0&&mmWFam(chainKey)&&(mmSigner(chainKey,f0)||(gw&&gw.address.toLowerCase()===String(f0).toLowerCase())))return null;}      // v49: money one of the bot's own wallets sent ($move, $keys move, the gas funder) is not a stranger's payment
   if(!(await MMDB.add(`stray:${chainKey}:${txid}:${contract||"native"}`,{at:Date.now()})))return null;      // one report per payment
   const code=crypto.randomBytes(4).toString("hex"),raw=String(info.v?info.v.amountRaw:info.raw);
   const dec=asset.decimals!=null?asset.decimals:chain.decimals,coin=asset.coin||(contract?"tokens":chain.native);
@@ -6495,7 +6724,7 @@ async function mmStrayAct(act,code,dealId,uid){
 // A deal that is not a deal: the bot sending money out of its wallet for an owner (a sweep, or the return of a payment that belongs to nobody).
 // It goes through exactly the same payout machinery, so it is just as safe against restarts and double sends.
 async function mmPseudoDeal(o){
-  const fam=MM_CHAINS[o.chainKey].family,w=mmWallets(),signer=o.holder?mmSigner(o.chainKey,o.holder):(fam==="evm"?w.evm[0]:fam==="sol"?w.sol[0]:null);      // (v35: o.holder = a deal wallet that holds the money)
+  const w=mmWallets(),signer=o.holder?mmSigner(o.chainKey,o.holder):((w[mmWFam(o.chainKey)]||[])[0]||null);      // (v35: o.holder = a deal wallet that holds the money)
   if(!signer)throw new MmError("coin","The bot holds no key for that network, so it can't send this itself. Nothing changed and the money is safe.");
   const id=await MMDB.lock("seq",async()=>{const n=(Number(await MMDB.get("seq"))||0)+1;await MMDB.set("seq",n);return "MM-"+String(n).padStart(4,"0");});
   const now=Date.now(),amt=String(o.amountRaw);
@@ -6537,7 +6766,7 @@ async function mmScanStray(open){
       if(MM_CHAINS[d.chain].family==="evm"){
         const chains=[...new Set([d.chain,...MM_PICK_FULL.map(k=>k.split(":")[1]).filter(c=>MM_CHAINS[c]&&MM_CHAINS[c].family==="evm")])];
         for(const ck of chains){const key=`${ck}:${String(d.address).toLowerCase()}`;keep.add(key);if(ownDue)await mmScanStrayEvm(ck,d.address,[d],[d],{key,holder:d.address});}
-      }else if(ownDue)await mmScanStraySol(d.address,[d],open,{holder:d.address});
+      }else if(ownDue&&MM_CHAINS[d.chain].family==="sol")await mmScanStraySol(d.address,[d],open,{holder:d.address});      // (v56: a Litecoin deal wallet takes only Litecoin: every payment to it is its deal's)
     }catch(err){if(!(err instanceof MmError))mmWarnOnce("stray:"+d.id,`[mm] stray scan ${d.id}: ${err.message}`);}
   }
   {let cut=false;for(const k of Object.keys(_mmMeta.stray||{}))if(k.split(":").length>=2&&!keep.has(k)){delete _mmMeta.stray[k];cut=true;}if(cut)mmSaveMeta().catch(()=>{});}      // (the place a deal wallet was read up to is only kept while the deal waits)
@@ -6873,8 +7102,7 @@ async function mmAfterJudge(e,r,by){
 async function mmWalletRows(){
   const rows=[],openAll=(await MMDB.list("e:")).map(([,x])=>x);
   for(const ck of Object.keys(MM_CHAINS)){
-    const chain=MM_CHAINS[ck];
-    if(chain.family==="utxo")continue;
+    if(!mmWFam(ck))continue;                                          // (v56: Litecoin too; Bitcoin is watch-only)
     const addr=mmDepositAddress(ck);
     if(!addr||!mmSigner(ck,addr))continue;
     let native=null;
@@ -7041,7 +7269,15 @@ async function mmOrphanSeed(){
   finally{_mmOrphanReady=true;}
 }
 // Once, after the first start with a wallet the bot made for itself: the owners are reminded to save the keys
+async function mmLtcBackupReminder(){
+  const w=mmWallets(),own=w.ltc.find(s=>s.src==="bot");
+  if(!own||_mmMeta.ltcReminded)return false;
+  _mmMeta.ltcReminded=Date.now();await mmSaveMeta().catch(()=>{});
+  await mmAlertOwners({embeds:[mmKE("warn").setTitle("Save The New Litecoin Wallet Key").setDescription(`The middleman now holds Litecoin deals itself, in a wallet the bot made: \`${own.address}\`.\n\nType \`$keys\` in the bot's DMs once and keep the Litecoin key somewhere private (\`$keys all\` gives every key as a file). If the database is ever lost, the money in the wallet is lost with it.`).setTimestamp()]}).catch(()=>{});
+  return true;
+}
 async function mmBackupReminder(){
+  mmLtcBackupReminder().catch(()=>{});
   if(!_mmKeys||_mmMeta.backupAt||_mmMeta.backupReminded)return false;
   _mmMeta.backupReminded=Date.now();await mmSaveMeta().catch(()=>{});
   await mmAlertOwners({embeds:[mmKE("warn").setTitle("Save The Middleman Wallet Keys").setDescription("The bot made its own middleman wallet, and its keys have not been backed up yet. If the bot or its database is ever lost, the money in it is lost with it.\n\nRun `/mmadmin action:backup` once and keep the keys somewhere private. This reminder is sent only once.").setTimestamp()]});
@@ -7645,7 +7881,7 @@ async function mmDepLeftover(id){
   const bal=await mmBalances(e.chain,mmAssetOf(e),e.address),raw=e.contract?bal.token:bal.native;
   if(raw==null||!(raw>0n))return null;
   if(!e.contract){                                                                    // (what a native-coin payout leaves behind is dust: only more than a few fees is worth telling)
-    const fee=MM_CHAINS[e.chain].family==="sol"?MM_SOL_FEE:await mmNativeFeeRaw(e.chain).catch(()=>null);
+    const fee=MM_CHAINS[e.chain].family==="sol"?MM_SOL_FEE:MM_CHAINS[e.chain].family==="utxo"?MM_LTC_DUST:await mmNativeFeeRaw(e.chain).catch(()=>null);
     if(fee!=null&&raw<=fee*3n)return null;
   }
   if(!(await MMDB.add(`left:${e.id}:${raw}`,{at:Date.now()})))return null;
@@ -7655,11 +7891,11 @@ async function mmDepLeftover(id){
 // the bitcoin / litecoin address (and any watched address) an owner sets
 function mmWatchPlan(fam,chainKey,addr){
   const was=_mmMeta.watch[fam],name=MM_CHAINS[chainKey].name;
-  if(addr===null)return mmP25(`Remove The ${fam.toUpperCase()} Address?`,"Remove Address",[`This will **remove** the ${name} address${was?`:\n${mmBox(was)}`:"."}`,fam==="btc"||fam==="ltc"?`New ${name} deals then go to an owner as middleman.`:"The bot's own wallet is used again.","Only continue if that is what you want."],{danger:true});
+  if(addr===null)return mmP25(`Remove The ${fam.toUpperCase()} Address?`,"Remove Address",[`This will **remove** the ${name} address${was?`:\n${mmBox(was)}`:"."}`,fam==="ltc"&&mmWallets().ltc[0]?"New Litecoin deals then use the bot's own Litecoin wallet, which releases by itself.":fam==="btc"||fam==="ltc"?`New ${name} deals then go to an owner as middleman.`:"The bot's own wallet is used again.","Only continue if that is what you want."],{danger:true});
   return mmP25(`Set The ${fam.toUpperCase()} Address?`,"Set Address",[`This makes **every new ${name} deal** pay into:`,mmBox(addr),mmSigner(chainKey,addr)?"The bot holds the key for it, so it releases by itself.":"The bot only **watches** it: it confirms deposits, and **you send each release or refund by hand** when it pings you.",was&&was!==addr?`It replaces \`${mmShort(was)}\`.`:null,"Only continue if you control this address. Money sent to a wrong address is lost."],{final:true,danger:true});
 }
 async function mmWatchApply(fam,chainKey,addr){
-  if(addr===null){delete _mmMeta.watch[fam];_mmMeta.envOff={...(_mmMeta.envOff||{}),[fam]:true};await mmSaveMeta();return `The ${fam.toUpperCase()} address was cleared. New deals use ${fam==="btc"||fam==="ltc"?"an owner as middleman for that coin":"the bot's own wallet"}.${(fam==="btc"||fam==="ltc")&&process.env[`MM_${fam.toUpperCase()}_ADDRESS`]?` The Railway variable \`MM_${fam.toUpperCase()}_ADDRESS\` is ignored from now on.`:""}`;}
+  if(addr===null){delete _mmMeta.watch[fam];_mmMeta.envOff={...(_mmMeta.envOff||{}),[fam]:true};await mmSaveMeta();return `The ${fam.toUpperCase()} address was cleared. New deals use ${fam==="ltc"&&mmWallets().ltc[0]?"the bot's own Litecoin wallet":fam==="btc"||fam==="ltc"?"an owner as middleman for that coin":"the bot's own wallet"}.${(fam==="btc"||fam==="ltc")&&process.env[`MM_${fam.toUpperCase()}_ADDRESS`]?` The Railway variable \`MM_${fam.toUpperCase()}_ADDRESS\` is ignored from now on.`:""}`;}
   _mmMeta.watch[fam]=addr;if(_mmMeta.envOff)delete _mmMeta.envOff[fam];await mmSaveMeta();
   return `New ${fam.toUpperCase()} deals are paid to:\n\`\`\`${addr}\`\`\`\n${mmSigner(chainKey,addr)?"The bot holds the key for it, so it releases by itself.":"The bot only **watches** this address: it confirms deposits, and **you send each release or refund by hand** when it pings you."}\nDeals that are already open keep the address they started with.`;
 }
@@ -7669,7 +7905,7 @@ async function mmWatchApply(fam,chainKey,addr){
 //   · the audit reads EVERY deal wallet now and then, whatever state its deal is in, and tells the owners about money no deal holds ($rescan reads again right now),
 //   · $wallets lists the wallets, what each holds and what it needs; $keys shows any key (the two permanent owners, in DMs only); $move sends what no deal holds (to the sender, the main wallet or an address).
 const MM_SPL_2022="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const MM_AUDIT_MIN={SOL:3000000n,ETH:200000000000000n,BNB:1000000000000000n,POL:1000000000000000000n,AVAX:20000000000000000n};      // a free amount of a chain's own coin under this is dust: 0.003 SOL, 0.0002 ETH ...
+const MM_AUDIT_MIN={LTC:500000n,SOL:3000000n,ETH:200000000000000n,BNB:1000000000000000n,POL:1000000000000000000n,AVAX:20000000000000000n};      // a free amount of a chain's own coin under this is dust: 0.003 SOL, 0.0002 ETH ...
 const mmOwnersOnly=(uid,what)=>{if(!PERMANENT_OWNER_IDS.includes(uid))throw new MmError("no",`Only the two permanent owners can ${what}. Nothing changed and the funds are safe.`);};
 async function mmPool(items,n,fn){                                                    // fn for every item, n at a time; a failure comes back as {err} in its place
   const out=new Array(items.length);let i=0;
@@ -7679,13 +7915,13 @@ async function mmPool(items,n,fn){                                              
 // every wallet the bot holds a key for: the main ones and every deal wallet ever made → {fam, address, root, src | rootAddr, dealId, at}
 function mmAllWallets(){
   const w=mmWallets(),out=[];
-  for(const fam of ["evm","sol"])for(const s of w[fam])out.push({fam,address:s.address,root:true,src:s.src,dealId:null,at:0});
+  for(const fam of ["evm","sol","ltc"])for(const s of w[fam])out.push({fam,address:s.address,root:true,src:s.src,dealId:null,at:0});
   for(const rec of _mmDep.values())if(rec&&rec.f&&rec.a)out.push({fam:rec.f,address:rec.a,root:false,rootAddr:rec.r,dealId:rec.d||null,i:rec.i,at:rec.at||0});
   return out;
 }
 async function mmWalletsOfDeal(dealId){                                               // the wallet(s) one deal has of its own (a deal from before v35 has none)
   const id=String(dealId||"").toUpperCase(),out=[];
-  for(const fam of ["evm","sol"]){
+  for(const fam of ["evm","sol","ltc"]){
     const rec=await MMDB.get(`dep:d:${id}:${fam}`);
     if(!rec||!rec.a)continue;
     let full=_mmDep.get(mmDepKey(fam,rec.a));
@@ -7698,6 +7934,10 @@ async function mmWalletsOfDeal(dealId){                                         
 // → {rows:[{chain,contract,coin,decimals,raw,known,prog?}] (only raw > 0), bad:[networks that did not answer]}
 async function mmHoldingsOf(fam,address){
   const rows=[],bad=[];
+  if(fam==="ltc"){                                                      // v56: a Litecoin wallet holds only Litecoin (its confirmed coins)
+    try{const b=await mmBalances("ltc",null,address);if(b.native>0n)rows.push({chain:"ltc",contract:null,coin:"LTC",decimals:8,raw:b.native,known:true});}catch{bad.push("ltc");}
+    return {rows,bad};
+  }
   if(fam==="sol"){
     try{const b=await mmRpc("sol","getBalance",[address,{commitment:"confirmed"}]),raw=BigInt(b&&b.value!=null?b.value:b);if(raw>0n)rows.push({chain:"sol",contract:null,coin:"SOL",decimals:9,raw,known:true});}catch{bad.push("sol");}
     try{
@@ -7756,6 +7996,7 @@ function mmAuditWorth(r){
 // Who sent it: the stray scans write a record with the sender for every payment they find (they don't touch the tickets)
 const _mmAuditCur={};
 async function mmAuditScans(w,rows,open){
+  if(w.fam==="ltc")return;                                              // (v56: no sender records for Litecoin: its money is moved to the main wallet or an address an owner gives)
   if(w.fam==="sol"){
     const deal=w.dealId?await mmFresh(w.dealId).catch(()=>null):null;
     await mmScanStraySol(w.address,[],open,{holder:w.address,kind:"none",quiet:true,expect:deal&&deal.chain==="sol"?[deal]:[]});
@@ -7766,7 +8007,7 @@ async function mmAuditScans(w,rows,open){
     await mmScanStrayEvm(ck,w.address,deal&&deal.chain===ck?[deal]:[],[],{key:`a|${ck}|${low}`,store:_mmAuditCur,holder:w.address,since:w.at||Date.now()-6*3600*1000,quiet:true,kind:"none"});
 }
 const mmStateWord=d=>!d?"no ticket":MM_TERMINAL.has(d.state)?`finished (${d.state})`:(MM_TITLE[d.state]||d.state);
-const mmChainFam=ck=>MM_CHAINS[ck].family;
+const mmChainFam=ck=>mmWFam(ck)||MM_CHAINS[ck].family;      // (v56: Litecoin is a family of its own here)
 // The commands that move one deal wallet's money, as text
 const mmMoveHint=id=>`\`$move ${id} sender\` (back to who sent it)  ·  \`$move ${id} root\` (to the main wallet)  ·  \`$move ${id} <address>\` (anywhere)  ·  \`$keys ${id}\` (its key)`;
 // One wallet: read it, find out who sent what, and tell the owners once when money that no deal holds is sitting there (again only when that changes)
@@ -7783,7 +8024,7 @@ async function mmAuditOne(w,opts){
   if(aw[w.address]&&aw[w.address].sig===sig&&!opts.force)return {a,worth,left,alerted:false};
   aw[w.address]={sig,at:Date.now()};mmSaveMeta().catch(()=>{});
   const deal=w.dealId?await mmFresh(w.dealId).catch(()=>null):null;
-  mmAlertOwners({embeds:[mmKE("warn").setTitle("Money On A Deal Wallet").setDescription(`${w.dealId?`**${w.dealId}**'s own wallet`:"A deal wallet"} (${w.fam==="sol"?"Solana":"Ethereum family"}; ${mmStateWord(deal)}) holds money that no deal holds:\n${mmBox(w.address)}\n${left.map(r=>`**${mmFmtUnits(r.free,r.decimals)} ${r.coin}** on ${MM_CHAINS[r.chain].name}`).join("\n")}\n\nI can't tell who it belongs to, so it stays where it is until you decide.\n${w.dealId?mmMoveHint(w.dealId):`Its key: \`$keys all\``}\n\`$wallets\` shows every wallet.`).setTimestamp()],components:deal?mmLinkRow(deal):[]});
+  mmAlertOwners({embeds:[mmKE("warn").setTitle("Money On A Deal Wallet").setDescription(`${w.dealId?`**${w.dealId}**'s own wallet`:"A deal wallet"} (${mmFamName(w.fam)}; ${mmStateWord(deal)}) holds money that no deal holds:\n${mmBox(w.address)}\n${left.map(r=>`**${mmFmtUnits(r.free,r.decimals)} ${r.coin}** on ${MM_CHAINS[r.chain].name}`).join("\n")}\n\nI can't tell who it belongs to, so it stays where it is until you decide.\n${w.dealId?mmMoveHint(w.dealId):`Its key: \`$keys all\``}\n\`$wallets\` shows every wallet.`).setTimestamp()],components:deal?mmLinkRow(deal):[]});
   return {a,worth,left,alerted:true};
 }
 // Every deal wallet gets looked at now and then, whatever its deal is doing: a new one every few minutes, an old one a few times a day. A few per pass, so the networks are not flooded.
@@ -7837,7 +8078,7 @@ async function mmWalletsPages(opts){
   L.push("**Main wallets**  (the bot pays network fees from these, and deal wallets are made from them)");
   roots.forEach((w,i)=>{
     const a=rootRes[i];
-    L.push(`**${w.fam==="sol"?"Solana":"Ethereum family"}**  \`${w.address}\`  ·  ${w.src==="railway"?"Railway variable":w.src==="retired"?"**OLD key** (retired: \`$keys move\` empties it)":"made by the bot"}`);
+    L.push(`**${mmFamName(w.fam)}**  \`${w.address}\`  ·  ${w.src==="railway"?"Railway variable":w.src==="retired"?"**OLD key** (retired: \`$keys move\` empties it)":"made by the bot"}`);
     if(!a||a.err){L.push("   could not be read right now");return;}
     const rows=a.rows.filter(r=>r.known||r.reserved>0n);
     if(!rows.length)L.push("   empty");
@@ -7860,7 +8101,7 @@ async function mmWalletsPages(opts){
   L.push(`**Deal wallets**  ·  ${kids.length} made, ${todo.length} checked: ${holders.length} hold money, ${empty} are empty${dust?`, ${dust} hold only dust`:""}${unread?`, ${unread} could not be read (try again)`:""}${todo.length<kids.length?`, the ${kids.length-todo.length} oldest were skipped (\`$wallets all\`)`:""}`);
   const cap=opts.all?150:40;
   for(const h of holders.slice(0,cap)){
-    const d=h.w.dealId?byId.get(h.w.dealId)||null:null,famName=h.w.fam==="sol"?"Solana":"Ethereum family";
+    const d=h.w.dealId?byId.get(h.w.dealId)||null:null,famName=mmFamName(h.w.fam);
     L.push("",`**${h.w.dealId||"wallet"}**  ·  ${famName}  ·  ${d?mmStateWord(d):h.w.dealId?"finished":"?"}`,`\`${h.w.address}\``);
     for(const r of h.shown)L.push("   "+mmWalletRowLine(r));
     if(h.shown.some(r=>r.free>0n)&&h.w.dealId)L.push("   "+mmMoveHint(h.w.dealId));
@@ -7903,7 +8144,7 @@ async function mmRescan(dealId,uid){
     const r=res[i],a=r&&r.a;
     if(!a){L.push(`${w.dealId||w.address}: the network did not answer, try again in a minute.`);return;}
     if(!dealId&&!a.rows.some(x=>x.reserved>0n||mmAuditWorth(x)))return;
-    L.push("",`**${w.dealId||"wallet"}**  ·  ${w.fam==="sol"?"Solana":"Ethereum family"}`,`\`${w.address}\``);
+    L.push("",`**${w.dealId||"wallet"}**  ·  ${mmFamName(w.fam)}`,`\`${w.address}\``);
     if(!a.rows.length)L.push("   empty");
     for(const x of a.rows)L.push("   "+mmWalletRowLine(x));
     if(a.bad.length)L.push(`   (${a.bad.map(c=>MM_CHAINS[c].name).join(", ")} did not answer: try again)`);
@@ -7917,30 +8158,30 @@ async function mmRescan(dealId,uid){
   return L.join("\n");
 }
 // ── $keys: the private key of any wallet (DMs only; the two permanent owners) ──
-const mmKeyOf=(fam,s)=>fam==="evm"?String(s.wallet.privateKey):mmB58Enc(Buffer.concat([mmDepSecret("sol",s),Buffer.from(s.publicKey)]));
-const MM_KEY_HOW={evm:"MetaMask: account menu, Add account or hardware wallet, Import account, paste the key. One key works on Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and Avalanche.",sol:"Phantom: menu, Add / Connect Wallet, Import Private Key, paste the key (Solflare: Add Wallet, Import, Private Key)."};
+const mmKeyOf=(fam,s)=>fam==="evm"?String(s.wallet.privateKey):fam==="ltc"?"p2wpkh:"+mmLtcWif(s):mmB58Enc(Buffer.concat([mmDepSecret("sol",s),Buffer.from(s.publicKey)]));
+const MM_KEY_HOW={evm:"MetaMask: account menu, Add account or hardware wallet, Import account, paste the key. One key works on Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon and Avalanche.",sol:"Phantom: menu, Add / Connect Wallet, Import Private Key, paste the key (Solflare: Add Wallet, Import, Private Key).",ltc:"Electrum-LTC: File, New/Restore, Import Litecoin addresses or private keys, paste the whole key including p2wpkh: (that gives the same ltc1q address)."};
 async function mmKeyRows(sel){
   const out=[],w=mmWallets();
-  const roots=old=>{for(const fam of ["evm","sol"])for(const s of w[fam]){
+  const roots=old=>{for(const fam of ["evm","sol","ltc"])for(const s of w[fam]){
     if(s.src==="retired"&&!old)continue;                                // (v49: old keys only with `$keys all`)
     const live=w[fam].filter(x=>x.src!=="retired").length;
-    out.push({fam,title:s.src==="retired"?`OLD ${fam==="sol"?"Solana":"Ethereum-family"} wallet (retired: \`$keys move\` empties it)`:`Main ${fam==="sol"?"Solana":"Ethereum-family"} wallet${live>1?` (${s.src==="railway"?"Railway variable":"made by the bot"})`:""}`,address:s.address,key:mmKeyOf(fam,s)});
+    out.push({fam,title:s.src==="retired"?`OLD ${mmFamName2(fam)} wallet (retired: \`$keys move\` empties it)`:`Main ${mmFamName2(fam)} wallet${live>1?` (${s.src==="railway"?"Railway variable":"made by the bot"})`:""}`,address:s.address,key:mmKeyOf(fam,s)});
   }};
   if(sel==="root"){roots(false);return out;}
   if(sel==="all"){
     roots(true);
-    for(const rec of [..._mmDep.values()].filter(r=>r&&r.f&&r.a).sort((a,b)=>(a.at||0)-(b.at||0))){const s=mmDepSigner(rec.f,rec.a);out.push({fam:rec.f,title:`${rec.d||"deal"} ${rec.f==="sol"?"Solana":"Ethereum-family"} wallet`,address:rec.a,key:s?mmKeyOf(rec.f,s):null});}
+    for(const rec of [..._mmDep.values()].filter(r=>r&&r.f&&r.a).sort((a,b)=>(a.at||0)-(b.at||0))){const s=mmDepSigner(rec.f,rec.a);out.push({fam:rec.f,title:`${rec.d||"deal"} ${mmFamName2(rec.f)} wallet`,address:rec.a,key:s?mmKeyOf(rec.f,s):null});}
     return out;
   }
   const ws=await mmWalletsOfDeal(sel);
   if(!ws.length)throw new MmError("gone",`${sel} has no wallet of its own (it used the shared middleman address: \`$keys\` shows the main wallets' keys), or there is no such deal. Nothing changed.`);
-  for(const x of ws){const s=mmDepSigner(x.fam,x.address);out.push({fam:x.fam,title:`${x.dealId} ${x.fam==="sol"?"Solana":"Ethereum-family"} wallet`,address:x.address,key:s?mmKeyOf(x.fam,s):null});}
+  for(const x of ws){const s=mmDepSigner(x.fam,x.address);out.push({fam:x.fam,title:`${x.dealId} ${mmFamName2(x.fam)} wallet`,address:x.address,key:s?mmKeyOf(x.fam,s):null});}
   return out;
 }
 function mmKeysPayload(rows,asFile){
   const warn="**Anyone who has a key can take everything in that wallet.** Don't paste it anywhere public. This message deletes itself in 15 minutes.",gone="the key can't be worked out here: the main wallet this one was made from is not loaded";
   if(asFile){
-    const txt=["KONVERT MIDDLEMAN WALLET KEYS","Private: anyone who has a key can move the money in that wallet.","",`Ethereum-family: ${MM_KEY_HOW.evm}`,`Solana: ${MM_KEY_HOW.sol}`,"",...rows.flatMap(r=>[r.title,`  address: ${r.address}`,`  key:     ${r.key||"("+gone+")"}`,""])].join("\n");
+    const txt=["KONVERT MIDDLEMAN WALLET KEYS","Private: anyone who has a key can move the money in that wallet.","",`Ethereum-family: ${MM_KEY_HOW.evm}`,`Solana: ${MM_KEY_HOW.sol}`,`Litecoin: ${MM_KEY_HOW.ltc}`,"",...rows.flatMap(r=>[r.title,`  address: ${r.address}`,`  key:     ${r.key||"("+gone+")"}`,""])].join("\n");
     return {content:`${rows.length} wallet${rows.length===1?"":"s"}. ${warn}`,files:[new AttachmentBuilder(Buffer.from(txt,"utf8"),{name:"SPOILER_konvert-wallet-keys.txt"})]};
   }
   return {embeds:[mmKE("warn").setTitle(rows.length===1?`Wallet Key  ·  ${rows[0].title}`.slice(0,250):"Wallet Keys").setDescription([warn,...rows.map(r=>`**${r.title}**\n\`${r.address}\`\n${r.key?`||\`${r.key}\`||`:`The ${gone}.`}\n${MM_KEY_HOW[r.fam]}`)].join("\n\n").slice(0,4000))]};
@@ -7988,12 +8229,14 @@ async function mmKeysShow(sel,uid,send){
 async function mmKeysRefresh(){                                       // a key change made by another copy of the bot is picked up within a minute
   const k=await MMDB.get("keys").catch(()=>null);
   if(k&&k.evm&&(!_mmKeys||k.at!==_mmKeys.at||k.evm!==_mmKeys.evm)){_mmKeys=k;_mmWalletCache=null;_gfW=null;console.log("[mm] the wallet keys changed: the new ones are loaded");}
+  const l=await MMDB.get("keys:ltc").catch(()=>null);
+  if(l&&l.ltc&&(!_mmLtcKeys||l.at!==_mmLtcKeys.at||l.ltc!==_mmLtcKeys.ltc)){_mmLtcKeys=l;_mmWalletCache=null;console.log("[mm] the Litecoin key changed: the new one is loaded");}
 }
 function mmKeysRotatePlan(){
   const w=mmWallets(),a=s=>s?`\`${s.address}\``:"none";
   return mmP25("Make New Wallet Keys?","Make New Keys",[
-    "This makes a **new middleman wallet**: a new Ethereum-family key and a new Solana key. Nobody sees them unless you type `$keys`.",
-    `Now: Ethereum family ${a(w.evm[0])}  ·  Solana ${a(w.sol[0])}`,
+    `This makes a **new middleman wallet**: a new Ethereum-family key and a new Solana key${w.ltc[0]&&!String(process.env.MM_LTC_KEY||"").trim()?" and a new Litecoin key":""}. Nobody sees them unless you type \`$keys\`.`,
+    `Now: Ethereum family ${a(w.evm[0])}  ·  Solana ${a(w.sol[0])}${w.ltc[0]?`  ·  Litecoin ${a(w.ltc[0])}`:""}`,
     "**New deals** use the new wallet right away. **Open deals** finish on the wallets they already have: nothing is taken from under them.",
     "The old keys are **kept** (retired), so nothing on the old wallets is ever stranded. Then type `$keys move`: it shows what moves to the new wallet, and moves it when you confirm.",
     "Until that move the new wallet has no coins for network fees, so token networks can be missing from the coin picker for a few minutes."],{final:true,danger:true});
@@ -8019,17 +8262,31 @@ async function mmKeysRotate(uid){
       throw new MmError("error","The new keys could not be saved, so nothing changed. Try again.");
     }
     _mmKeys=back;_mmWalletCache=null;_gfW=null;
-    console.log(`[mm] new wallet keys made by ${uid}: evm ${ew.address} · sol ${sk.address} · ${back.old.length} old key set(s) kept`);      // (addresses only: keys are never logged)
+    let lw=null,lnote="";                                              // v56: the Litecoin key too, in its own record (the old one is kept as a retired key)
+    const curL=String(process.env.MM_LTC_KEY||"").trim()?null:await MMDB.get("keys:ltc");
+    if(curL&&curL.ltc){
+      try{
+        const freshL={v:1,at:now,ltc:crypto.randomBytes(32).toString("hex"),by:uid,old:[{ltc:curL.ltc,at:curL.at||null,retiredAt:now,by:uid},...(Array.isArray(curL.old)?curL.old:[])]};
+        lw=mmLtcWallet(Buffer.from(freshL.ltc,"hex"));
+        if(freshL.old.some(o=>o&&o.ltc===freshL.ltc))throw new Error("same key");
+        await MMDB.set(`keys:prev:ltc:${curL.at||now}`,curL);
+        await MMDB.set("keys:ltc",freshL);
+        const backL=await MMDB.get("keys:ltc");
+        if(!backL||backL.ltc!==freshL.ltc||!Array.isArray(backL.old)||!backL.old[0]||backL.old[0].ltc!==curL.ltc){await MMDB.set("keys:ltc",curL).catch(()=>{});throw new Error("read back");}
+        _mmLtcKeys=backL;_mmWalletCache=null;
+      }catch(err){lw=null;lnote="\nLitecoin kept its old key (a new one could not be saved). Nothing is lost: try `$keys rotate` again later.";console.error("[mm] the Litecoin key could not be changed:",err.message);}
+    }
+    console.log(`[mm] new wallet keys made by ${uid}: evm ${ew.address} · sol ${sk.address}${lw?" · ltc "+lw.address:""} · ${back.old.length} old key set(s) kept`);      // (addresses only: keys are never logged)
     const g=client.guilds&&client.guilds.cache?(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first()):null;
-    if(g)log(g,`MM KEYS: new middleman wallet made by <@${uid}> | evm ${ew.address} | sol ${sk.address}`);
-    return `**New middleman wallet made.** New deals use it from now on.\nEthereum family \`${ew.address}\`\nSolana \`${sk.address}\`\n\nNext: type \`$keys move\` to move everything no deal holds from the old wallets into this one. \`$keys\` shows the new keys: save them somewhere private.`;
+    if(g)log(g,`MM KEYS: new middleman wallet made by <@${uid}> | evm ${ew.address} | sol ${sk.address}${lw?` | ltc ${lw.address}`:""}`);
+    return `**New middleman wallet made.** New deals use it from now on.\nEthereum family \`${ew.address}\`\nSolana \`${sk.address}\`${lw?`\nLitecoin \`${lw.address}\``:""}${lnote}\n\nNext: type \`$keys move\` to move everything no deal holds from the old wallets into this one. \`$keys\` shows the new keys: save them somewhere private.`;
   }));
 }
 // What `$keys move` would move: everything free on the old wallets, to the new main wallet of its network
 async function mmKeysMovePrepare(uid){
   mmOwnersOnly(uid,"move money to the new wallet");
-  const w=mmWallets(),main={evm:(w.evm.find(x=>x.src!=="retired")||{}).address||null,sol:(w.sol.find(x=>x.src!=="retired")||{}).address||null};
-  const old=new Set();for(const fam of ["evm","sol"])for(const x of w[fam])if(x.src==="retired")old.add(mmDepKey(fam,x.address));
+  const w=mmWallets(),main={evm:(w.evm.find(x=>x.src!=="retired")||{}).address||null,sol:(w.sol.find(x=>x.src!=="retired")||{}).address||null,ltc:(w.ltc.find(x=>x.src!=="retired")||{}).address||null};
+  const old=new Set();for(const fam of ["evm","sol","ltc"])for(const x of w[fam])if(x.src==="retired")old.add(mmDepKey(fam,x.address));
   if(!old.size)throw new MmError("no","There are no old keys. `$keys rotate` makes a new wallet first. Nothing changed.");
   const ws=[];
   for(const x of mmAllWallets())if(x.root?old.has(mmDepKey(x.fam,x.address)):(!!x.rootAddr&&old.has(mmDepKey(x.fam,x.rootAddr))))ws.push(x);
@@ -8037,7 +8294,7 @@ async function mmKeysMovePrepare(uid){
   const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>!MM_TERMINAL.has(x.state));
   const audits=await mmPool(ws,6,x=>mmAuditWallet(x,{force:true,deals:open}));
   const unread=ws.filter((x,i)=>!audits[i]||audits[i].err||(audits[i].bad||[]).length).length;
-  const built=mmMoveBuild(ws,audits,{mode:"addr",evm:main.evm,sol:main.sol},[],open),left=built.left;
+  const built=mmMoveBuild(ws,audits,{mode:"addr",evm:main.evm,sol:main.sol,ltc:main.ltc},[],open),left=built.left;
   // an old main wallet keeps its network-fee coin on a network where an open deal still has its fees paid from it (a token deal on one of its wallets)
   const fees=new Map();
   for(const e of open){
@@ -8057,7 +8314,7 @@ async function mmKeysMovePrepare(uid){
   const needs=await mmGasNeeds(items),nW=new Set(items.map(i=>mmDepKey(i.w.fam,i.w.address))).size;
   const L=[`This moves everything **no deal holds** from **${nW} old wallet${nW===1?"":"s"}** to the **new** main wallet:`,
     items.slice(0,14).map(it=>`**${mmFmtUnits(it.raw,it.r.decimals)} ${it.r.coin}** on ${MM_CHAINS[it.r.chain].name}  ·  ${it.w.root?"old main wallet":it.w.gas?"old gas wallet":(it.w.dealId||"deal wallet")}  →  \`${mmShort(it.to)}\``).join("\n")+(items.length>14?`\n+ ${items.length-14} more`:""),
-    `New main wallets: Ethereum family \`${main.evm||"none"}\`  ·  Solana \`${main.sol||"none"}\``];
+    `New main wallets: Ethereum family \`${main.evm||"none"}\`  ·  Solana \`${main.sol||"none"}\`${main.ltc?`  ·  Litecoin \`${main.ltc}\``:""}`];
   if(needs.length)L.push("**It needs this before it can go:**\n"+needs.join("\n"));
   if(lefts.length)L.push(`**Not moved:**\n${lefts.join("\n")}${left.length>8?`\n+ ${left.length-8} more`:""}`);
   if(unread)L.push(`${unread} wallet${unread===1?"":"s"} could not be read just now: run \`$keys move\` again afterwards for them.`);
@@ -8092,7 +8349,7 @@ function mmMoveBuild(ws,audits,dest,strays,open){
         continue;
       }
       const to=dest.mode==="root"?w.rootAddr:dest[fam];
-      if(!to){left.push({w,r,raw:r.free,why:`no ${fam==="sol"?"Solana":"Ethereum-family"} address was given`});continue;}
+      if(!to){left.push({w,r,raw:r.free,why:`no ${mmFamName2(fam)} address was given`});continue;}
       if(mmSameAddr(r.chain,to,w.address)){left.push({w,r,raw:r.free,why:"that is the wallet's own address"});continue;}
       items.push({w,r,raw:r.free,to});
     }
@@ -8106,8 +8363,8 @@ function mmMoveParse(args){
   if(rest.length===1&&word==="sender")return {sel:sel.toUpperCase(),dest:{mode:"sender"}};
   if(rest.length===1&&/^(root|main|mm|middleman)$/.test(word))return {sel:sel.toUpperCase(),dest:{mode:"root"}};
   const a=mmWithdrawAddrs(rest);
-  if(a.bad.length||(!a.evm&&!a.sol))throw new MmError("address",`\`${String(a.bad[0]||rest[0]).slice(0,60)}\` is not a valid Ethereum-family (0x...) or Solana address, or you gave two of the same kind. Nothing was sent and the funds are safe.\n${MM_MOVE_USAGE}`);
-  return {sel:sel.toUpperCase(),dest:{mode:"addr",evm:a.evm,sol:a.sol}};
+  if(a.bad.length||(!a.evm&&!a.sol&&!a.ltc))throw new MmError("address",`\`${String(a.bad[0]||rest[0]).slice(0,60)}\` is not a valid Ethereum-family (0x...), Solana or Litecoin (ltc1...) address, or you gave two of the same kind. Nothing was sent and the funds are safe.\n${MM_MOVE_USAGE}`);
+  return {sel:sel.toUpperCase(),dest:{mode:"addr",evm:a.evm,sol:a.sol,ltc:a.ltc}};
 }
 async function mmMovePrepare(args,uid){
   mmOwnersOnly(uid,"move money out of a deal wallet");
@@ -8963,7 +9220,7 @@ async function mmHistoryPages(id){
 async function mmSweepPrepare(chainKey,addressRaw,uid){
   if(!PERMANENT_OWNER_IDS.includes(uid))throw new MmError("no","Only the two permanent owners can sweep the wallet. Nothing changed and the funds are safe.");
   const ck=String(chainKey||"").toLowerCase(),chain=MM_CHAINS[ck];
-  if(!chain||chain.family==="utxo")throw new MmError("no",`Use one of: ${Object.keys(MM_CHAINS).filter(k=>MM_CHAINS[k].family!=="utxo").join(", ")}. Bitcoin and Litecoin are watch-only, so they can't be swept from here. Nothing changed.`);
+  if(!chain||!mmWFam(ck))throw new MmError("no",`Use one of: ${Object.keys(MM_CHAINS).filter(k=>mmWFam(k)).join(", ")}. Bitcoin is watch-only, so it can't be swept from here. Nothing changed.`);
   const to=mmNormAddress(ck,addressRaw);
   if(!to)throw new MmError("address",`That is not a valid ${chain.name} address. Nothing changed and the funds are safe.`);
   if(mmSameAddr(ck,to,mmDepositAddress(ck)||""))throw new MmError("address","That is the middleman's own address. Nothing changed and the funds are safe.");
@@ -9015,10 +9272,10 @@ const mmWdName=r=>`${r.coin} on ${MM_CHAINS[r.chain].name}`;
 const mmWdTopUp=ck=>{const c=MM_CHAINS[ck],gp=MM_GAS_PLAN.find(p=>p.chain===ck);return `send about ${gp?gp.send:"a few dollars of"} ${c.native} to \`${mmDepositAddress(ck)}\` first`;};
 function mmWithdrawText(rows){
   const w=mmWallets(),L=[],free=[],held=[];
-  for(const [fam,title] of [["evm","Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon, Avalanche"],["sol","Solana"]]){
+  for(const [fam,title] of [["evm","Ethereum, BNB Chain, Base, Arbitrum, Optimism, Polygon, Avalanche"],["sol","Solana"],["ltc","Litecoin"]]){
     const s=w[fam][0];if(!s)continue;
     L.push(`**${title}**  \`${s.address}\``);
-    const mine=rows.filter(r=>MM_CHAINS[r.chain].family===fam);
+    const mine=rows.filter(r=>mmChainFam(r.chain)===fam);
     if(!mine.length)L.push("Nothing in it.");
     for(const r of mine){
       if(r.unknown){L.push(`${mmWdName(r)}: could not be read right now, so try again in a minute`);continue;}
@@ -9031,16 +9288,16 @@ function mmWithdrawText(rows){
   }
   L.push(`**Can leave now:** ${free.length?free.map(r=>`${mmFmtUnits(r.free,r.decimals)} ${mmWdName(r)}`).join(", "):"nothing"}`);
   if(held.length)L.push(`**Held for open deals** (these belong to the people in those tickets): ${[...new Set(held.flatMap(r=>r.deals.map(d=>d.id)))].join(", ")}`);
-  L.push(kNote("Bitcoin and Litecoin deposits go to your own addresses (`$mm wallet` shows them), so they are not in this list."));
-  L.push("**To withdraw:** send `$withdraw <your address>`. Use a `0x...` address for the Ethereum-family coins, a Solana address for the Solana coins, or both in one message: `$withdraw 0x... <solana address>`. You see exactly what would be sent, then press the button.");
+  L.push(kNote("Bitcoin deposits go to your own address (`$mm wallet` shows it), so it is not in this list."));
+  L.push("**To withdraw:** send `$withdraw <your address>`. Use a `0x...` address for the Ethereum-family coins, a Solana address for the Solana coins, an `ltc1...` address for Litecoin, or several in one message: `$withdraw 0x... <solana address> <litecoin address>`. You see exactly what would be sent, then press the button.");
   L.push("`$withdraw everything <address>` also takes what open deals hold. Only do that if you will pay those people yourself.");
   return L.join("\n");
 }
 function mmWithdrawAddrs(args){
-  const out={evm:null,sol:null,bad:[]};
+  const out={evm:null,sol:null,ltc:null,bad:[]};
   for(const a of args){
-    const e=mmNormAddress("eth",a),sl=e?null:mmNormAddress("sol",a);
-    if(e&&!out.evm)out.evm=e;else if(sl&&!out.sol)out.sol=sl;else out.bad.push(a);
+    const e=mmNormAddress("eth",a),sl=e?null:mmNormAddress("sol",a),l=e||sl?null:mmNormAddress("ltc",a);
+    if(e&&!out.evm)out.evm=e;else if(sl&&!out.sol)out.sol=sl;else if(l&&!out.ltc)out.ltc=l;else out.bad.push(a);
   }
   return out;
 }
@@ -9056,7 +9313,7 @@ function mmWithdrawItems(rows,addrs,everything){
     if(r.unknown||!(r.balance>0n))continue;
     const raw=everything?r.balance:r.free;
     if(!(raw>0n))continue;
-    const to=addrs[MM_CHAINS[r.chain].family];
+    const to=addrs[mmChainFam(r.chain)];
     if(!to){left.push({r,raw,why:"no address for that family"});continue;}
     if(mmSameAddr(r.chain,to,r.address)){left.push({r,raw,why:"that is the middleman's own address"});continue;}
     if(r.contract&&r.fee===false){left.push({r,raw,why:`the wallet needs ${MM_CHAINS[r.chain].native} for the network fee first`});continue;}
@@ -9070,7 +9327,7 @@ function mmWithdrawItems(rows,addrs,everything){
 }
 function mmWithdrawPlan(items,left,addrs,everything){
   const lines=[`This sends ${everything?"**everything**, including what open deals hold,":"everything that is **not held for an open deal**"} out of the middleman wallets:`];
-  const dest=[];if(addrs.evm&&items.some(i=>MM_CHAINS[i.chain].family==="evm"))dest.push(`Ethereum-family coins to:\n${mmBox(addrs.evm)}`);if(addrs.sol&&items.some(i=>MM_CHAINS[i.chain].family==="sol"))dest.push(`Solana coins to:\n${mmBox(addrs.sol)}`);
+  const dest=[];if(addrs.evm&&items.some(i=>MM_CHAINS[i.chain].family==="evm"))dest.push(`Ethereum-family coins to:\n${mmBox(addrs.evm)}`);if(addrs.sol&&items.some(i=>MM_CHAINS[i.chain].family==="sol"))dest.push(`Solana coins to:\n${mmBox(addrs.sol)}`);if(addrs.ltc&&items.some(i=>i.chain==="ltc"))dest.push(`Litecoin to:\n${mmBox(addrs.ltc)}`);
   lines.push(dest.join("\n"));
   lines.push(items.map(i=>`**${mmFmtUnits(i.raw,i.decimals)} ${i.coin}** on ${MM_CHAINS[i.chain].name}`).join("\n").slice(0,1500));
   const heldDeals=[...new Set(items.flatMap(i=>i.deals))];
@@ -9101,7 +9358,7 @@ async function mmWithdrawCommand(message,ticket,uid,sp,dm){
   const rows=await mmWithdrawRows();
   if(!args.length)return dm({embeds:[mmKE("brand").setTitle("Middleman Holdings").setDescription(mmWithdrawText(rows).slice(0,4000)).setTimestamp()]});
   const addrs=mmWithdrawAddrs(args);
-  if(addrs.bad.length)throw new MmError("address",`\`${String(addrs.bad[0]).slice(0,60)}\` is not a valid Ethereum-family (0x...) or Solana address, or you gave two of the same kind. Nothing was sent and the funds are safe.`);
+  if(addrs.bad.length)throw new MmError("address",`\`${String(addrs.bad[0]).slice(0,60)}\` is not a valid Ethereum-family (0x...), Solana or Litecoin (ltc1...) address, or you gave two of the same kind. Nothing was sent and the funds are safe.`);
   const {items,left}=mmWithdrawItems(rows,addrs,everything);
   if(!items.length)throw new MmError("state",`There is nothing to send to ${args.length>1?"those addresses":"that address"} right now.${left.length?` Not included: ${left.slice(0,4).map(x=>`${mmFmtUnits(x.raw,x.r.decimals)} ${mmWdName(x.r)} (${x.why})`).join("; ")}.`:" The wallet holds nothing of that kind that is free."} Nothing was sent.`);
   await mmOwnerGuard(mmGuardDm(uid,message,ticket),mmWithdrawPlan(items,left,addrs,everything),()=>mmWithdrawRun(items,everything,uid),null);
@@ -9278,9 +9535,9 @@ async function mmAdmin(interaction){
       `**Largest deal held by the bot**  ${fmtUSD(_mmMeta.maxUsd)}`,
       `**Ethereum-family wallet**  ${w.evm[0]?`\`${w.evm[0].address}\` (${srcText(w.evm[0])})`:"none"}`,
       `**Solana wallet**  ${w.sol[0]?`\`${w.sol[0].address}\` (${srcText(w.sol[0])})`:"none"}`,
-      `**Deal wallets**  ${mmDepOn()?"on":"off"} (a deposit wallet of its own for every Ethereum-family and Solana deal · ${_mmDep.size} made)`,
+      `**Litecoin wallet**  ${_mmMeta.watch.ltc?`\`${_mmMeta.watch.ltc}\` (an address you set: you release by hand)`:w.ltc[0]?`\`${w.ltc[0].address}\` (${srcText(w.ltc[0])})`:"none"}`,
+      `**Deal wallets**  ${mmDepOn()?"on":"off"} (a deposit wallet of its own for every Ethereum-family, Solana and Litecoin deal · ${_mmDep.size} made)`,
       `**Bitcoin address**  ${_mmMeta.watch.btc?`\`${_mmMeta.watch.btc}\` (you release by hand)`:"not set"}`,
-      `**Litecoin address**  ${_mmMeta.watch.ltc?`\`${_mmMeta.watch.ltc}\` (you release by hand)`:"not set"}`,
       ...(w.problems.length?[`**Problems**  ${w.problems.join("; ")}`]:[]),
       "",`**Open deals (${open.length})**`,rows.length?rows.join("\n"):"None.",
       ...(waiting.length?["",mmWaitingText(waiting)]:[]),
@@ -9304,7 +9561,7 @@ async function mmAdmin(interaction){
       _mmMeta.dealWallets=value.toLowerCase()==="on";await mmSaveMeta();
       return done("Deal Wallets",_mmMeta.dealWallets?(process.env.MM_DEAL_WALLETS==="0"?"Turned on here, but the Railway variable `MM_DEAL_WALLETS=0` still keeps it off. Remove that variable to use it.":"On. Every new deal on an Ethereum-family network or Solana gets a deposit wallet of its own."):"Off. New deals use the shared address and a tagged amount again. Deals that already have a wallet of their own keep it.");
     }
-    return done("Deal Wallets",[`**${mmDepOn()?"On":"Off"}**${process.env.MM_DEAL_WALLETS==="0"?" (the Railway variable `MM_DEAL_WALLETS=0` is set)":""}`,"Every new deal on an Ethereum-family network or Solana gets a deposit wallet of its own, worked out from the middleman wallet's key, so two deals can never be mixed up. Bitcoin and Litecoin deals still use your own addresses.",`Made so far: **${_mmDep.size}**`,"Turn it off or on with `value: off` or `value: on`. Deals that already have a wallet keep it either way."].join("\n\n"));
+    return done("Deal Wallets",[`**${mmDepOn()?"On":"Off"}**${process.env.MM_DEAL_WALLETS==="0"?" (the Railway variable `MM_DEAL_WALLETS=0` is set)":""}`,"Every new deal on an Ethereum-family network, Solana or Litecoin gets a deposit wallet of its own, worked out from the middleman wallet's key, so two deals can never be mixed up. Bitcoin and Litecoin deals still use your own addresses.",`Made so far: **${_mmDep.size}**`,"Turn it off or on with `value: off` or `value: on`. Deals that already have a wallet keep it either way."].join("\n\n"));
   }
   if(action==="pull"){
     const m=value.match(/^(MM-\d+)$/i);
@@ -9411,6 +9668,7 @@ async function mmAdmin(interaction){
       "These are the keys of the wallet the bot made for itself. **Anyone who has them can move the funds.** Save them somewhere private, then dismiss this message.","",
       `**Ethereum / BNB Chain / Base / Arbitrum / Polygon**  ${own(w.evm)?`\`${own(w.evm).address}\``:""}`,`||\`${_mmKeys.evm}\`||`,"MetaMask: account menu, Add account or hardware wallet, Import account, paste the key.","",
       `**Solana**  ${own(w.sol)?`\`${own(w.sol).address}\``:""}`,`||\`${_mmKeys.sol}\`||`,"Phantom: Add / Connect Wallet, Import Private Key, paste the key.",
+      ...(own(w.ltc)?["",`**Litecoin**  \`${own(w.ltc).address}\``,`||\`${mmKeyOf("ltc",own(w.ltc))}\`||`,MM_KEY_HOW.ltc]:[]),
     ].join("\n"));
   }
   return done("Middleman","Unknown action.");
@@ -9423,7 +9681,7 @@ async function mmInit(){
   let n=0;
   try{for(const [,e] of await MMDB.list("e:")){_mmCache.set(e.id,e);n++;}}catch(e){console.error("[mm] open deals could not be read:",e.message);}
   const w=mmWallets();
-  console.log(`[mm] built-in server middleman bot ready · evm ${w.evm[0]?w.evm[0].address+" ("+w.evm[0].src+")":"none"} · sol ${w.sol[0]?w.sol[0].address+" ("+w.sol[0].src+")":"none"} · btc ${_mmMeta.watch.btc||"not set"} · ltc ${_mmMeta.watch.ltc||"not set"} · open deals ${n}${w.problems.length?" · problems: "+w.problems.join("; "):""}`+(_mmKeys&&Array.isArray(_mmKeys.old)&&_mmKeys.old.length?` · ${_mmKeys.old.length} old key set(s) kept (\`$keys move\` empties their wallets)`:""));
+  console.log(`[mm] built-in server middleman bot ready · evm ${w.evm[0]?w.evm[0].address+" ("+w.evm[0].src+")":"none"} · sol ${w.sol[0]?w.sol[0].address+" ("+w.sol[0].src+")":"none"} · btc ${_mmMeta.watch.btc||"not set"} · ltc ${_mmMeta.watch.ltc?_mmMeta.watch.ltc+" (watched)":w.ltc[0]?w.ltc[0].address+" ("+w.ltc[0].src+")":"none"} · open deals ${n}${w.problems.length?" · problems: "+w.problems.join("; "):""}`+(_mmKeys&&Array.isArray(_mmKeys.old)&&_mmKeys.old.length?` · ${_mmKeys.old.length} old key set(s) kept (\`$keys move\` empties their wallets)`:""));
 }
 
 // After Discord is ready: payouts that were mid-send when the bot stopped are picked up (a signed transaction is looked up first, so nothing is sent twice),
