@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v58";
+const BOT_VERSION="v59";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -5362,11 +5362,11 @@ function mmCoinsShort(){
   const nets=[...new Set(["USDT","USDC"].flatMap(c=>by[c]||[]))].map(ch=>MM_CHAINS[ch].name);
   return coins.join(", ")+(nets.length?`. USDT and USDC on ${nets.join(", ")}.`:".");
 }
-const MM_INFO_LINES=()=>["Konvert's own middleman holds the crypto until both sides are done, so nobody goes first.","",
-  "**1.** The crypto sender pays the bot. It spots the payment by itself.","**2.** The other side pays. The sender checks they got it.","**3.** The bot releases the crypto. Done.","",
-  `**Coins:** ${mmCoinsShort()}`,"Stay inside your ticket. Stuck? Type `$mm help`."];
+const MM_INFO_LINES=()=>[kHero("Nobody goes first"),kNote("Konvert's own middleman holds the crypto until both sides are done."),"",
+  "**1.**  The crypto sender pays the bot. It spots the payment by itself.","**2.**  The other side pays. The sender confirms they got it.","**3.**  The bot releases the crypto. Done.","",
+  `**Coins**  ${mmCoinsShort()}`,"",kNote("Only ever send to the address on the bot's own card in your ticket. Stuck? Type `$mm help`.")];
 function mmGuideEmbed(){return (MM_V5()?mmK("brand"):slim("Middleman Guide")).setTitle(MM_V5()?"Konvert Middleman":"Built-In Server Middleman").setDescription(MM_INFO_LINES().join("\n")).setFooter({text:"Konvert Exchange  ·  Built-in server middleman"});}
-function mmInfoEmbed(){return mmKE().setTitle(MM_V5()?"Konvert Middleman":"Built-In Server Middleman").setThumbnail(IMG.LOGO).setDescription(MM_INFO_LINES().join("\n")).setImage(IMG.BANNER).setFooter(kFoot("Built-in server middleman"));}
+function mmInfoEmbed(){return kEmbed("Middleman").setTitle("Konvert Middleman").setThumbnail(IMG.LOGO).setDescription(MM_INFO_LINES().join("\n")).setImage(IMG.BANNER).setFooter(kFoot("Staff never DM first"));}      // (v59: the public post looks like the other public posts)
 
 // ── v19: the cards of a deal that went through the flow ───────────────────────────────────────────────────────
 // Waiting For Payment (with a QR of the address) · Payment Detected · Shortfall Detected · Payment Confirmed. Deals from before v19 keep the v18 cards.
@@ -12614,7 +12614,7 @@ function _gExchanging(c){
     "",
     "## How an exchange works",
     `**1.**  Get a quote with ${_gcmd("estimate")} or ${_gcmd("fee")}. The minimum amount is $${CONFIG.MIN_AMOUNT}, with a $${CONFIG.MIN_FEE} minimum fee per exchange`,
-    `**2.**  Open a ticket in ${ex} and choose your payment method. Select more than one to speed it up: the first exchanger online for any can take it`,
+    `**2.**  Open a ticket in ${ex} and choose your payment method. ${TICKET_ONE?"Need another one later? Press **Add Method** inside your ticket":"Select more than one to speed it up: the first exchanger online for any can take it"}`,
     "**3.**  An exchanger claims it. Their go-first limit is in their name (like **Up To $50**). Above it, the built-in server middleman bot holds the crypto",
     "**4.**  Send only what your ticket tells you to, then confirm once your exchanger marks the deal complete",
     "",
@@ -12889,7 +12889,7 @@ function guideOverview(c,who){
     kHero("How Konvert works"),
     kNote("Crypto to cash and back, in a private ticket with an exchanger."),
     "",
-    `**1.**  Open a ticket in ${ex} and choose a payment method (select more than one to speed it up)`,
+    `**1.**  Open a ticket in ${ex} and choose your payment method${TICKET_ONE?"":" (select more than one to speed it up)"}`,
     "**2.**  An exchanger claims it and confirms the deal",
     "**3.**  Send only what your ticket says, then confirm",
     _gline("howto","a step-by-step walkthrough"),
@@ -12982,27 +12982,27 @@ async function handleGuide(interaction,{post=false}={}){
 // none. Run it again whenever the rules change: the channel never ends up with two rules posts (older ones, ours or another bot's, are removed).
 // The ten rules keep every clause of the old post, said once and shortly. The coin row is the bot's own coin emoji (made at start); without them the row is simply left out.
 const RULES_KEY="konvert_rules_msg";
-const RULES_INTRO="To keep Konvert safe, organized and enjoyable for everyone, please follow the rules below. Breaking them can mean a warning or removal from the server.";
+const RULES_INTRO=[kHero("Keep Konvert safe"),kNote("Breaking a rule can mean a warning or removal from the server.")].join("\n");
 const RULES_LIST=[
-  ["Be Respectful","Treat all members and staff with respect. No harassment, hate speech, discrimination or personal attacks. No excessive arguing, trolling or toxic behavior."],
-  ["No Scams or Fraud","Scamming, fraud and misleading behavior are strictly prohibited. Don't impersonate staff, agents or other members. Report anything suspicious to staff."],
-  ["No Spamming","No message flooding, excessive emojis or repeated messages. No mass mentions or unnecessary pings. Keep conversations relevant to each channel."],
-  ["No Advertising or Self-Promotion","No advertising other servers, services or referral links. Don't message members to promote or solicit. Promotions need prior staff approval."],
-  ["Keep Content Appropriate","No NSFW, explicit or disturbing content. No illegal content or talk of illegal activity. Use appropriate language in every channel."],
-  ["Respect Privacy","Don't share personal or private information, yours or anyone else's. No doxxing, threats or invasion of privacy."],
-  ["Follow Staff Instructions","Listen to moderators and admins. Don't argue moderation decisions in public. If you have an issue, contact staff privately."],
-  ["Use Channels Properly","Post in the correct channel and follow any pinned messages or channel rules. Don't derail conversations."],
-  ["No Alt Abuse","Don't use alternate accounts to bypass rules or punishments. Don't abuse giveaways or events."],
-  ["Common Sense Rule","Use common sense. If something feels wrong or disruptive, don't do it."],
+  ["Be Respectful","Treat every member and staff member with respect. No harassment, hate speech, discrimination, personal attacks, trolling or toxic arguing."],
+  ["No Scams or Fraud","Scams, fraud and misleading behavior are banned. Never impersonate staff, exchangers or other members. Report anything suspicious to staff."],
+  ["No Spam","No message flooding, emoji spam, repeated messages, mass mentions or needless pings. Keep each channel on topic."],
+  ["No Advertising","No ads for other servers, services or referral links, and no messaging members to promote or sell. Promotions need staff approval first."],
+  ["Keep It Appropriate","No NSFW, explicit or disturbing content, and no illegal content or talk of illegal activity. Keep your language appropriate in every channel."],
+  ["Respect Privacy","Never share personal or private information, yours or anyone else's. No doxxing, threats or invasions of privacy."],
+  ["Follow Staff","Listen to moderators and admins, and don't argue moderation decisions in public. If you have an issue, open a support ticket."],
+  ["Use Channels Properly","Post in the right channel, follow pinned messages and channel rules, and don't derail conversations."],
+  ["No Alt Abuse","No alternate accounts to dodge rules or punishments, and no abusing giveaways or events."],
+  ["Common Sense","If something feels wrong or disruptive, don't do it."],
 ];
 const RULES_COINS=[["btc"],["eth"],["sol"],["bnb"],["ltc"],["usdt","eth"],["usdc","eth"]];
 const rulesCoinRow=()=>RULES_COINS.map(([coin,chain])=>mmEmoText({coin,chain}).trim()).filter(Boolean).join(" ");
 function buildRulesEmbed(){
   const row=rulesCoinRow();
-  return kEmbed().setTitle("Server Rules")
+  return kEmbed().setTitle("Server Rules").setThumbnail(IMG.LOGO)
     .setDescription([RULES_INTRO,row].filter(Boolean).join("\n\n")+"\n\u200b")          // (the last line is empty: a little room before rule 1, like the other posts)
     .addFields(RULES_LIST.map(([name,text],i)=>({name:`${i+1} · ${name}`,value:text,inline:false})))
-    .setImage(IMG.BANNER).setFooter(kFoot("Ask staff if anything is unclear"));
+    .setImage(IMG.BANNER).setFooter(kFoot("Questions? Open a support ticket"));
 }
 // A rules post of the old kind: made by a bot, titled "Rules" / "Server Rules", or opening with the "Konvert Server Rules" heading. A person's message is never matched.
 const isRulesPost=m=>!!(m&&m.author&&m.author.bot&&(m.embeds||[]).some(e=>/^\W*(server\s+)?rules\W*$/i.test(String(e.title||""))||/^\W*(konvert\W+)?server rules\b/i.test(String(e.description||"").trim())));
@@ -13180,14 +13180,22 @@ async function registerCommands(){
 }
 
 function mainEmbed(){
+  const pick=TICKET_ONE?"Press **Exchange Now** and pick how you pay.":"Press **Exchange Now** and pick how you pay. Pick more than one to be claimed faster.";
   return kEmbed().setTitle("Exchange with Konvert")
-    .setDescription(`${kHero("Simple · Smooth · Seamless")}\nPress **Exchange Now** to open a private ticket. ${TICKET_ONE?"Choose your payment method. You can add more inside your ticket later.":"Choose your payment method. **You can select more than one**, and the exchangers for each are pinged at once, so your ticket is claimed faster."}\n​`)
+    .setDescription([
+      kHero("Crypto to cash and back, in minutes"),
+      kNote("Private tickets · live prices · a built-in middleman"),
+      "",
+      `**1.**  ${pick}`,
+      "**2.**  An exchanger claims your private ticket.",
+      "**3.**  Send, receive, done. Above your exchanger's go-first limit, the built-in middleman holds the crypto.",
+      "",
+      kLedger([["Fee","5% – 10%, tiered"],["Minimum fee",fmtUSD(CONFIG.MIN_FEE)],["Minimum amount",fmtUSD(CONFIG.MIN_AMOUNT)],["Usually done in","under 10 minutes"]]).trimEnd(),
+    ].join("\n"))
     .addFields(
-      {name:"Fee",value:`5% – 10%, tiered\nMinimum fee ${fmtUSD(CONFIG.MIN_FEE)} per exchange`,inline:true},
-      {name:"Minimum Amount",value:`${fmtUSD(CONFIG.MIN_AMOUNT)} per exchange`,inline:true},
       {name:TICKET_ONE?"Payment Methods":`Payment Methods  ·  choose up to ${MAX_TICKET_METHODS}`,value:"PayPal · Cash App · Zelle · Interac · Venmo · Apple Pay · Google Pay · Skrill · Revolut · Bank · Wire · IBAN · UPI · Gift Card",inline:false},
       {name:"Crypto",value:"BTC · ETH · SOL · LTC · USDT · USDC · XRP · BNB · ADA · DOGE · and more",inline:false},
-    ).setThumbnail(IMG.LOGO).setImage(IMG.BANNER).setFooter(kFoot("Fast · Safe · Simple"));
+    ).setThumbnail(IMG.LOGO).setImage(IMG.BANNER).setFooter(kFoot("Staff never DM first"));
 }
 // The backup server (Konvert 2). BACKUP_INVITE_URL can change the link without touching the code; /postbackup link:... overrides it for one post.
 const BACKUP_INVITE="https://discord.gg/aD5hGD5UX8";
@@ -13200,11 +13208,9 @@ const backupInvite=()=>cleanInvite(process.env.BACKUP_INVITE_URL)||BACKUP_INVITE
 function backupEmbed(url){
   const link=cleanInvite(url)||backupInvite();
   return kEmbed("Backup Server").setTitle("Official Backup Server").setThumbnail(IMG.LOGO)
-    .setDescription(`${kHero("Never lose access")}\nJoin the backup server now so you can always reach **C2C swaps** and **fiat exchanges**, even if this server is ever down, locked or restricted.\n​`)
+    .setDescription([kHero("Never lose access"),kNote("If this server is ever down, locked or restricted, everything carries on there: C2C swaps and fiat exchanges."),"","Join now. It only takes a few seconds, so do it before you need it.","\u200b"].join("\n"))
     .addFields(
-      {name:"Join Now",value:"Takes a few seconds. Do it before you need it.",inline:true},
-      {name:"Invite",value:link,inline:true},
-      {name:"Stay Safe",value:"This is the only official backup link. Any other invite claiming to be Konvert is an impersonator.",inline:false},
+      {name:"Stay Safe",value:`\`${link.replace(/^https?:\/\//,"")}\` is the only official backup invite. Any other invite claiming to be Konvert is fake.`,inline:false},
     ).setImage(IMG.BANNER).setFooter(kFoot("Official backup"));
 }
 const backupRow=url=>new ActionRowBuilder().addComponents(kLink("Join Backup Server",cleanInvite(url)||backupInvite()));
@@ -13263,6 +13269,125 @@ async function healBackupPosts(guild){
   return fixed;
 }
 const confirmRow=()=>new ActionRowBuilder().addComponents(kBtn("btn_confirm_ticket","Confirm & Open Ticket",ButtonStyle.Success),kBtn("btn_cancel_ticket","Cancel",ButtonStyle.Secondary));
+function howtoEmbed(){
+  return kEmbed("How To").setTitle("How to Use Konvert").setThumbnail(IMG.LOGO)
+    .setDescription([kHero("Your first exchange, step by step"),kNote("Every step happens in your own private ticket."),"\u200b"].join("\n"))
+    .addFields(
+      {name:"1 · Check the price",value:"Type `$BTC`, `$ETH` or any coin in chat for the live price.",inline:false},
+      {name:"2 · Work out the fee",value:`Press **Calculate Fee** or type \`$fee 250\`. Fees are 5% – 10%, with a $${CONFIG.MIN_FEE} minimum fee and a $${CONFIG.MIN_AMOUNT} minimum amount.`,inline:false},
+      {name:"3 · Open a ticket",value:TICKET_ONE?"Press **Exchange Now**, pick your payment method and fill in the details. Your private ticket opens straight away. Need another method later? Press **Add Method** inside it.":"Press **Exchange Now** and pick your payment methods. Pick more than one and every matching exchanger is pinged at once, so you're claimed faster. Fill in the details and your private ticket opens straight away.",inline:false},
+      {name:"4 · Built-in middleman",value:"Your exchanger's go-first limit is in their name (like **Up To $50**). Above it, Konvert's built-in middleman bot holds the crypto inside your ticket, so nobody has to go first. Ask for it any time with `$mm`.",inline:false},
+      {name:"5 · Send and confirm",value:"Send only what your ticket tells you to and share proof. Once it's confirmed, you get your crypto or payment.",inline:false},
+      {name:"Stay Safe",value:"Staff never DM you first. Anyone who does is an impersonator. Keep everything inside your ticket.",inline:false},
+    ).setFooter(kFoot("Questions? Ask in your ticket"));
+}
+function supportEmbed(){
+  return kEmbed("Support").setTitle("Support").setThumbnail(IMG.LOGO)
+    .setDescription([
+      kHero("Need a hand? Open a private ticket."),
+      kNote(`This channel is for support only. For exchanges, use ${CONFIG.EXCHANGE_CHANNEL?`<#${CONFIG.EXCHANGE_CHANNEL}>`:"the exchange channel"}.`),
+      "",
+      "**Put this in your ticket**",
+      "•  What you need help with",
+      "•  Your ticket or deal ID, if you have one",
+      "•  Screenshots of any error",
+      "•  What you already tried",
+    ].join("\n"))
+    .setFooter(kFoot("Staff never DM first"));
+}
+const supportRow=()=>[new ActionRowBuilder().addComponents(kBtn("btn_support_ticket","Open Support Ticket",ButtonStyle.Primary))];
+function infoEmbed(){
+  return kEmbed().setTitle("About Konvert").setThumbnail(IMG.LOGO)
+    .setDescription([
+      kHero("Fast, private exchanges between crypto and cash"),
+      kNote("PayPal, Cash App, Zelle, Interac e-Transfer and more, in both directions"),
+      "",
+      "Every exchange happens in your own private ticket, with live prices, a built-in middleman so nobody has to go first, and staff around the clock.",
+      "",
+      kLedger([["Fee","5% – 10%, tiered"],["Minimum fee",fmtUSD(CONFIG.MIN_FEE)],["Minimum amount",fmtUSD(CONFIG.MIN_AMOUNT)],["Usually done in","under 10 minutes"],["Support","24/7"]]).trimEnd(),
+    ].join("\n"))
+    .setImage(IMG.BANNER).setFooter(kFoot("Fast · Safe · Simple · Private"));
+}
+const KONVERT_X="https://x.com/konvertnow",KONVERT_IG="https://www.instagram.com/konvertnow/";
+const TOS_LIST=()=>[
+  ["Use of Service","Konvert is open to anyone who can legally exchange cryptocurrency where they live. We may refuse or cancel any transaction at any time, without giving a reason."],
+  ["Pay From Your Balance","Send every payment from your own balance. Card payments may cost an extra fee or be refused, at our discretion. If your payment method is flagged or declined, the exchange does not go ahead."],
+  ["Fees",`Every exchange shows its fee before you confirm. The minimum fee is $${CONFIG.MIN_FEE} per exchange and the minimum amount is $${CONFIG.MIN_AMOUNT}. Once both sides confirm an exchange is complete, the fee is non-refundable.`],
+  ["Right to Refuse","We may reject any transaction we reasonably suspect involves money laundering, fraud or suspicious alternate accounts. No explanation is given and no liability is accepted."],
+  ["Exchanger Limits","Each exchanger's go-first limit is shown on their profile. If you go ahead without reading or respecting it, Konvert is not liable for any loss or dispute that follows."],
+  ["Off-Platform Activity","Anything done outside Konvert's official tickets is at your own risk. We are not responsible for losses, scams or disputes from off-platform deals."],
+  ["Impersonators","Staff and owners never DM you first. If you deal with or send funds to someone pretending to be Konvert, we are not liable for the loss. Always check inside your official ticket."],
+  ["Payment Compliance","If you don't send from your balance, or don't use the exact payment method your exchanger asks for, we are not liable for lost or delayed funds. Follow your exchanger's instructions exactly."],
+  ["Disputes","If something goes wrong, flag it inside your ticket right away. Abusing disputes or filing false claims means a permanent ban."],
+];
+function tosEmbed(){
+  return kEmbed().setTitle("Terms of Service").setThumbnail(IMG.LOGO)
+    .setDescription([kHero("Read before you exchange"),kNote("Using Konvert means you accept these terms. They protect you, your exchanger and everyone else."),"\u200b"].join("\n"))
+    .addFields(TOS_LIST().map(([name,text],i)=>({name:`${i+1} · ${name}`,value:text,inline:false})))
+    .setImage(IMG.BANNER).setFooter(kFoot("Using our service means you accept these terms"));
+}
+function linksEmbed(){
+  return kEmbed().setTitle("Official Links").setThumbnail(IMG.LOGO)
+    .setDescription([kHero("Follow Konvert"),kNote("Updates, announcements and giveaways"),"\u200b"].join("\n"))
+    .addFields(
+      {name:"Stay Safe",value:"Our only official accounts are **@KonvertNow** on X and Instagram. Anyone else claiming to be Konvert is an impersonator.",inline:false},
+    ).setImage(IMG.BANNER).setFooter(kFoot("Official links"));
+}
+const linksRow=()=>[new ActionRowBuilder().addComponents(kLink("Follow on X",KONVERT_X),kLink("Follow on Instagram",KONVERT_IG))];
+// ── v59: the public posts already sitting in channels, redrawn in the current style ──
+// Once per style (and again with $refreshposts), the bot looks at the last 50 messages of every channel that is not a ticket and redraws ITS OWN posts in place:
+// the same message, the same buttons (so nothing anyone pinned or linked breaks), only the look changes. The backup post keeps the invite it was posted with.
+const POSTS_STYLE="v59";
+const _hasBtn=(m,id)=>(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)===id));
+function _postInvite(m){
+  for(const r of m.components||[])for(const c of r.components||[]){const u=cleanInvite(c.url);if(u)return u;}
+  const fs=(m.embeds&&m.embeds[0]&&m.embeds[0].fields)||[];
+  const s=fs.find(x=>x.name==="Stay Safe"),code=s&&/`([^`\s]+)`/.exec(String(s.value));
+  if(code&&cleanInvite(code[1]))return cleanInvite(code[1]);
+  const f=fs.find(x=>x.name==="Invite");
+  return f?cleanInvite((/(https?:\/\/\S+?)(?:\)|$|\s)/.exec(String(f.value))||[])[1]||String(f.value).trim()):null;
+}
+const PUBLIC_POSTS=[
+  {kind:"exchange",titles:["Exchange with Konvert"],ok:m=>_hasBtn(m,"btn_exchange_now"),make:()=>({embeds:[mainEmbed()],components:mainButtons()})},
+  {kind:"support",titles:["Support"],ok:m=>_hasBtn(m,"btn_support_ticket"),make:()=>({embeds:[supportEmbed()],components:supportRow()})},
+  {kind:"middleman",titles:["Konvert Middleman","Built-In Server Middleman"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[mmInfoEmbed()]})},
+  {kind:"backup",titles:["Official Backup Server"],ok:m=>!!_postInvite(m),make:m=>{const u=_postInvite(m);return {embeds:[backupEmbed(u)],components:[backupRow(u)]};}},
+  {kind:"info",titles:["Info","About Konvert"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[infoEmbed()]})},
+  {kind:"links",titles:["Official Links for Konvert","Official Links"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[linksEmbed()],components:linksRow()})},
+  {kind:"terms",titles:["Terms of Service"],ok:m=>(m.embeds[0].fields||[]).length>=5,make:()=>({embeds:[tosEmbed()]})},
+  {kind:"rules",titles:["Server Rules"],ok:m=>Object.keys(MM_EMO).length>0||!/<a?:\w+:\d+>/.test(String(m.embeds[0].description||"")),make:()=>({content:null,embeds:[buildRulesEmbed()],components:[]})},
+];
+let _postsBusy=false;
+async function healPublicPosts(guild,opts){
+  opts=opts||{};
+  if(!guild||!guild.channels||!client.user||_postsBusy)return null;
+  if(!opts.force){const mark=await dbGet("konvert_posts_style").catch(()=>null);if(mark&&mark.v===POSTS_STYLE)return null;}
+  _postsBusy=true;
+  const done={},seen=new Set(),tickets=_mem.tickets||{};let looked=0,failed=0;
+  try{
+    if(!Object.keys(MM_EMO).length)await mmEmojiSync().catch(()=>{});          // the rules' coin row needs the coin emoji
+    for(const ch of guild.channels.cache.values()){
+      if(!ch||!ch.messages||typeof ch.isTextBased!=="function"||!ch.isTextBased()||(typeof ch.isThread==="function"&&ch.isThread()))continue;
+      const pub=ch.id===CONFIG.EXCHANGE_CHANNEL||ch.id===SUPPORT_CH;
+      if(!pub&&(tickets[ch.id]||(CONFIG.TICKET_CATEGORY&&ch.parentId===CONFIG.TICKET_CATEGORY)))continue;      // never inside a ticket
+      let msgs;try{msgs=await ch.messages.fetch({limit:50});}catch{continue;}
+      looked++;
+      for(const m of msgs.values()){
+        if(!m||!m.author||m.author.id!==client.user.id||seen.has(m.id))continue;
+        const e=m.embeds&&m.embeds[0];if(!e||!e.title)continue;
+        const p=PUBLIC_POSTS.find(x=>x.titles.includes(e.title)&&x.ok(m));if(!p)continue;
+        seen.add(m.id);
+        try{await m.edit(p.make(m));done[p.kind]=(done[p.kind]||0)+1;}
+        catch(err){failed++;console.log(`[posts] could not redraw a ${p.kind} post in #${ch.name}:`,err.message);}
+      }
+    }
+    await dbSet("konvert_posts_style",{v:POSTS_STYLE,at:Date.now(),done}).catch(()=>{});
+    await updateLiveLeaderboard(guild).catch(()=>{});
+  }finally{_postsBusy=false;}
+  const n=Object.values(done).reduce((a,b)=>a+b,0);
+  console.log(`[posts] redrew ${n} public post(s) in the ${POSTS_STYLE} style${n?` (${Object.entries(done).map(([k,v])=>`${k} ${v}`).join(", ")})`:""} · ${looked} channels looked at${failed?` · ${failed} could not be edited`:""}`);
+  return {n,done,looked,failed};
+}
 function mainButtons(){
   return [new ActionRowBuilder().addComponents(
     kBtn("btn_exchange_now","Exchange Now",ButtonStyle.Primary),
@@ -14099,6 +14224,7 @@ const OP_HELP=[
   "",
   "**Server**",
   "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
+  "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms and rules posts in the newest style",
 ].join("\n");
 async function opPanel(uid){
   const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id),now=Date.now();
@@ -14157,12 +14283,20 @@ async function opInteraction(i){
   }finally{_opBusy.delete(key);}
 }
 async function bizCommand(message){
-  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins)(?:\s+(\S+))?\s*$/i.exec(raw);
+  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts)(?:\s+(\S+))?\s*$/i.exec(raw);
   if(!m)return false;
   const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
   if(!isOwner(message.author.id,message.member))return false;
   const dm=async p=>{try{await message.author.send(p);return true;}catch{return false;}};
   const inServer=!!(message.guild||message.guildId);
+  if(cmd==="refreshposts"){                                             // v59: redraw the public posts in the current style, in place
+    const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
+    const r=await healPublicPosts(g,{force:true}).catch(e=>({err:e.message}));
+    const txt=!r?"Already redrawing them, try again in a minute.":r.err?`That didn't work: ${r.err}`:`Redrew ${r.n} public post${r.n===1?"":"s"}${r.n?` (${Object.entries(r.done).map(([k,v])=>`${k} ${v}`).join(", ")})`:""} in ${r.looked} channels.${r.failed?` ${r.failed} could not be edited.`:""}`;
+    if(inServer)message.delete().catch(()=>{});
+    if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}
+    return true;
+  }
   if(cmd==="panel"||cmd==="audit"||cmd==="coins"){                     // v58: the owner panel, the safety check, where every coin is (always by DM)
     if(inServer)message.delete().catch(()=>{});
     let sent;
@@ -15250,7 +15384,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -15454,7 +15588,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(cmd==="help"||cmd==="postguide"){return handleGuide(interaction,{post:cmd==="postguide"});}
 
       if(cmd==="postexchange"){await interaction.channel.send({embeds:[mainEmbed()],components:mainButtons()});return interaction.reply({content:"Exchange embed posted.",flags:64});}
-      if(cmd==="postsupport"){const embed=kEmbed("Support").setTitle(`Support`).setThumbnail(IMG.LOGO).setDescription(`This channel is for **support tickets only**.\n\nFor exchanges, head to <#${CONFIG.EXCHANGE_CHANNEL}>.\n\n**What to include**\n• What you need help with\n• Any error messages or screenshots\n• What you have already tried\n• A full explanation of what happened\n\u200b`).setFooter(kFoot("Support"));await interaction.channel.send({embeds:[embed],components:[new ActionRowBuilder().addComponents(kBtn("btn_support_ticket","Open Support Ticket",ButtonStyle.Primary))]});return interaction.reply({content:"Support embed posted.",flags:64});}
+      if(cmd==="postsupport"){await interaction.channel.send({embeds:[supportEmbed()],components:supportRow()});return interaction.reply({content:"Support embed posted.",flags:64});}
       if(cmd==="postbackup"){
         const typed=(interaction.options.getString("link")||"").trim(),url=typed?cleanInvite(typed):backupInvite();
         if(!url)return interaction.reply({content:"That is not a Discord invite link. Use one like https://discord.gg/abc123.",flags:64});
@@ -15607,7 +15741,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       }
 
       if(cmd==="ticket"){const tickets=load("tickets"),found=Object.entries(tickets).find(([,t])=>t.userId===interaction.user.id&&t.status==="open");if(!found)return interaction.reply({content:"You don't have an open ticket. Use **Exchange Now** to start one.",flags:64});const [channelId,t]=found,d=dealOf(t),status=t.reported?"Under owner review":t.mmPending?"Waiting for you to confirm the middleman":t.completionPending?"Waiting for you to confirm completion":t.claimedBy?`Claimed by <@${t.claimedBy}>`:"Waiting for an exchanger";return interaction.reply({embeds:[base("Your Open Ticket").setDescription(`${dealHead(d)}\n\u200b`).addFields({name:"Channel",value:`<#${channelId}>`,inline:true},{name:"Status",value:status,inline:true},{name:"Opened",value:t.createdAt?`<t:${Math.floor(t.createdAt/1000)}:R>`:"Earlier",inline:true}).setFooter({text:"Konvert Exchange  ·  All communication stays in your ticket"})],flags:64});}
-      if(cmd==="howto"){return interaction.reply({embeds:[base("How to Use Konvert").setThumbnail(IMG.LOGO).setDescription("New to Konvert? Here's how an exchange works step by step.\n\u200b").addFields({name:"1.  Check Rates",value:"Use **Live Rates** or type `$BTC` / `$ETH` etc. in any channel to see the current price.",inline:false},{name:"2.  Calculate Fee",value:"Use **Calculate Fee** to estimate your cost. Fees range from **5% - 10%** depending on amount.",inline:false},{name:"3.  Open a Ticket",value:"Click **Exchange Now** and choose your payment method. You can select more than one to speed it up: exchangers for each are pinged at once, so whoever is online first can take your ticket. Fill in the details and confirm. A private ticket opens instantly.",inline:false},{name:"4.  Built-In Middleman",value:"Your exchanger's go-first limit is in their name (like **Up To $50**). Above it, Konvert's **built-in server middleman bot** holds the crypto inside your ticket, so nobody has to go first. You can also ask for it any time with `$mm`.",inline:false},{name:"5.  Send & Confirm",value:"Staff confirms the deal. You send funds and share proof. Once confirmed, you receive your crypto or payment.",inline:false},{name:"Stay Safe",value:"Staff never DM you first. Anyone doing so is an impersonator. All communication stays in your ticket.",inline:false}).setFooter({text:"Konvert Exchange  ·  Questions? Ask in your ticket"})],flags:64});}
+      if(cmd==="howto"){return interaction.reply({embeds:[howtoEmbed()],flags:64});}
       if(cmd==="ping"){const sent=Date.now();await interaction.deferReply({flags:64});return interaction.editReply({embeds:[base("Bot Status").setThumbnail(IMG.LOGO).setDescription("**All systems operational.** Konvert is online and ready.\n\u200b").addFields({name:"Status",value:"**Online**",inline:true},{name:"Latency",value:`**${Date.now()-sent}ms**`,inline:true},{name:"API Latency",value:client.ws.ping>=0?`**${client.ws.ping}ms**`:"**—**",inline:true}).setFooter({text:`Konvert Exchange  ·  Bot Status  ·  ${BUILD_TEXT}`})]});}
 
       if(cmd==="calc"){await interaction.deferReply({flags:64});const rc=await ratesChannel(interaction.guild).catch(()=>({}));if(!rc.ch)return interaction.editReply(rc.off?"Live rates are off. `$rates here` in a channel turns them on there.":"There's no live rates channel. Type `$rates here` in the channel they should go to.");await autoRates(interaction.guild);return interaction.editReply(`Rates posted in <#${rc.ch.id}>.`);}
@@ -15677,46 +15811,8 @@ Deleting in 10 seconds.`)
       }
 
       if(cmd==="passes"){const holders=Object.entries(state.passes).filter(([,v])=>v>0);if(!holders.length)return interaction.reply({content:"No exchange passes have been won yet.",flags:64});return interaction.reply({embeds:[base("Exchange Pass Holders").setThumbnail(IMG.LOGO).setDescription(holders.map(([uid,c])=>`<@${uid}> — **${c}** pass${c!==1?"es":""}`).join("\n")).setFooter({text:"Konvert Mine  ·  Won by finding all 3 diamonds"})],flags:64});}
-      if(cmd==="postinfo"){const embed=kEmbed().setTitle(`Info`).setThumbnail(IMG.LOGO).setDescription("Konvert is a **fast and reliable exchange community** for converting value across platforms.\n\nEasily exchange **PayPal, Crypto, Cash App, Zelle, E-Transfer**, and other payment methods — both directions — with **low fees** and **quick processing**.\n\nOur agents are available **24/7**, backed by a friendly, active community and real-time crypto price updates to keep you informed.\n\u200b").addFields({name:`Fees`,value:"5% – 10%  ·  Tiered by amount\nMinimum exchange: more than $5",inline:true},{name:"Speed",value:"Usually under 10 minutes",inline:true},{name:"Support",value:"24/7 agents always available",inline:true}).setImage(IMG.BANNER).setFooter(kFoot("Fast  ·  Safe  ·  Simple  ·  Private"));await interaction.channel.send({embeds:[embed]});return interaction.reply({content:"Info embed posted.",flags:64});}
-      if(cmd==="posttos"){
-        const embed=kEmbed()
-          .setTitle("Terms of Service")
-          .setThumbnail(IMG.LOGO)
-          .setDescription("By using Konvert's services you agree to the following. These terms protect everyone involved and keep exchanges running smoothly.\n\u200b")
-          .addFields(
-            {name:"1 · Use of Service",
-             value:"Konvert is available to anyone who can legally exchange cryptocurrency in their jurisdiction. We reserve the right to refuse or cancel any transaction at any time without explanation.",
-             inline:false},
-            {name:"2 · Payments from Balance Only",
-             value:"All payments must be sent from your own balance. Card payments may incur an additional fee or be rejected entirely at our discretion. If your payment method is flagged or declined, the exchange will not proceed.",
-             inline:false},
-            {name:"3 · Fees",
-             value:"Every exchange has a service fee shown to you before you confirm. The minimum fee is $5 per exchange and the minimum amount is $6. Once both parties confirm an exchange is complete, the fee is non-refundable.",
-             inline:false},
-            {name:"4 · Right to Refuse",
-             value:"We reserve the right to reject any transaction we reasonably suspect involves money laundering, fraudulent activity, or suspicious alternate accounts. No explanation will be provided and no liability is assumed.",
-             inline:false},
-            {name:"5 · Exchanger Limits",
-             value:"Each exchanger has a go-first limit displayed on their profile. If you proceed without reading or respecting that limit, Konvert is not liable for any resulting loss or dispute.",
-             inline:false},
-            {name:"6 · Off-Platform Activity",
-             value:"Any business conducted outside of Konvert's official ticket system is entirely at your own risk. We are not responsible for losses, scams, or disputes arising from off-platform arrangements.",
-             inline:false},
-            {name:"7 · Impersonators",
-             value:"Our staff and owners will never DM you first. If you engage with or send funds to someone impersonating Konvert, we are not liable for any loss. Always verify inside your official ticket.",
-             inline:false},
-            {name:"8 · Payment Compliance",
-             value:"If you do not send from your balance or fail to use the exact payment method requested by your exchanger, we are not liable for lost or delayed funds. Always follow your exchanger's instructions precisely.",
-             inline:false},
-            {name:"9 · Disputes",
-             value:"If something goes wrong, flag it inside your ticket immediately. Abusing the dispute process or filing false claims will result in a permanent ban.",
-             inline:false},
-          )
-          .setImage(IMG.BANNER)
-          .setFooter(kFoot("Using our service means you accept these terms"));
-        await interaction.channel.send({embeds:[embed]});
-        return interaction.reply({content:"Terms of Service embed posted.",flags:64});
-      }
+      if(cmd==="postinfo"){await interaction.channel.send({embeds:[infoEmbed()]});return interaction.reply({content:"Info embed posted.",flags:64});}
+      if(cmd==="posttos"){await interaction.channel.send({embeds:[tosEmbed()]});return interaction.reply({content:"Terms of Service embed posted.",flags:64});}
       if(cmd==="postrules"){
         await interaction.deferReply({flags:64});
         const picked=interaction.options.getChannel("channel");
@@ -15733,7 +15829,7 @@ Deleting in 10 seconds.`)
           return interaction.editReply({content:`The rules could not be posted: ${err.message}`});
         }
       }
-      if(cmd==="postlinks"){const embed=kEmbed().setTitle(`Official Links for Konvert`).setThumbnail(IMG.LOGO).setDescription("All official Konvert social media. Follow us for updates, announcements, and giveaways.\n\u200b").addFields({name:"Twitter / X",value:"[**@KonvertNow**](https://x.com/konvertnow)",inline:true},{name:"Instagram",value:"[**@KonvertNow**](https://www.instagram.com/konvertnow/)",inline:true},{name:`Stay Safe`,value:"Only interact with accounts listed here. Any other account claiming to be Konvert is an impersonator.",inline:false}).setImage(IMG.BANNER).setFooter(kFoot("Official links  ·  Follow us for updates"));await interaction.channel.send({embeds:[embed]});return interaction.reply({content:"Official links embed posted.",flags:64});}
+      if(cmd==="postlinks"){await interaction.channel.send({embeds:[linksEmbed()],components:linksRow()});return interaction.reply({content:"Official links embed posted.",flags:64});}
 
       if(cmd==="adjuststats"){
         const target=interaction.options.getUser("user"),amount=interaction.options.getNumber("amount"),reason=interaction.options.getString("reason")||"Staff adjustment";
@@ -16930,11 +17026,13 @@ async function lbName(guild,uid){
 }
 async function buildLbEmbed(guild,{live=false}={}){
   const ranked=Object.entries(buildLeaderboardVolumes()).sort((a,b)=>b[1]-a[1]).slice(0,10);
-  const e=new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Top Exchange Clients")
-    .setFooter({text:live?"Ranked by exchange volume · updates live":"Ranked by exchange volume"});
-  if(!ranked.length)return e.setDescription("No completed exchanges on record yet.\n\nComplete an exchange to appear here.");
+  const e=kEmbed("Leaderboard").setTitle("Top Exchange Clients").setThumbnail(IMG.LOGO)
+    .setFooter(kFoot(live?"Ranked by exchange volume  ·  updates live":"Ranked by exchange volume"));
+  if(!ranked.length)return e.setDescription([kHero("Be the first on the board"),kNote("Complete an exchange to appear here.")].join("\n"));
   const names=await Promise.all(ranked.map(([uid])=>lbName(guild,uid)));
-  return e.setDescription(ranked.map(([,vol],i)=>`**${i+1}** ${names[i]} · ${lbMoney(vol)}`).join("\n"));
+  const line=([,vol],i)=>i<3?`**${i+1}.**  ${names[i]}  ·  **${lbMoney(vol)}**`:`${i+1}.  ${names[i]}  ·  ${lbMoney(vol)}`;
+  const top=ranked.slice(0,3).map(line),rest=ranked.slice(3).map((r,j)=>line(r,j+3));
+  return e.setDescription([kHero(`Top ${ranked.length} by volume`),kNote("Completed exchanges only."),"",...top,...(rest.length?["",...rest]:[])].join("\n"));
 }
 async function buildLiveLeaderboardEmbed(guild){return buildLbEmbed(guild,{live:true});}
 
@@ -17386,6 +17484,7 @@ client.once(Events.ClientReady,async()=>{
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
+    setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     // v46: the Ticket Closer role: found (or made, once) and given its place in every ticket that is open now
     setTimeout(()=>closerEnsure(guild).catch(e=>console.log("[closer]",e&&e.message)),26*1000);
     // Says in the logs whether the price card can be drawn as a picture (if not, $COIN and /price answer with the embed, and priceLib has logged why)
