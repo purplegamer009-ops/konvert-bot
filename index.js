@@ -13337,7 +13337,12 @@ const linksRow=()=>[new ActionRowBuilder().addComponents(kLink("Follow on X",KON
 // ── v59: the public posts already sitting in channels, redrawn in the current style ──
 // Once per style (and again with $refreshposts), the bot looks at the last 50 messages of every channel that is not a ticket and redraws ITS OWN posts in place:
 // the same message, the same buttons (so nothing anyone pinned or linked breaks), only the look changes. The backup post keeps the invite it was posted with.
-const POSTS_STYLE="v59";
+// A post the OLD bot account made (the app was replaced; Discord lets a bot edit only its own posts, and the old app's buttons no longer answer) is swapped:
+// the new post goes up first, then the old one is removed (oldest first, so a channel keeps its order; a pinned one stays pinned). Only when that account has
+// left the server (so it is never a live bot such as Konvert Swap) and its card carries the "Konvert Exchange" header. A post with reactions is left alone
+// (they may hand out roles) and named in the report, with the command that replaces it.
+const POSTS_STYLE="v59b";
+const _houseCard=e=>/^Konvert Exchange\b/.test(String((e&&e.author&&e.author.name)||""));
 const _hasBtn=(m,id)=>(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)===id));
 function _postInvite(m){
   for(const r of m.components||[])for(const c of r.components||[]){const u=cleanInvite(c.url);if(u)return u;}
@@ -13348,22 +13353,35 @@ function _postInvite(m){
   return f?cleanInvite((/(https?:\/\/\S+?)(?:\)|$|\s)/.exec(String(f.value))||[])[1]||String(f.value).trim()):null;
 }
 const PUBLIC_POSTS=[
-  {kind:"exchange",titles:["Exchange with Konvert"],ok:m=>_hasBtn(m,"btn_exchange_now"),make:()=>({embeds:[mainEmbed()],components:mainButtons()})},
-  {kind:"support",titles:["Support"],ok:m=>_hasBtn(m,"btn_support_ticket"),make:()=>({embeds:[supportEmbed()],components:supportRow()})},
-  {kind:"middleman",titles:["Konvert Middleman","Built-In Server Middleman"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[mmInfoEmbed()]})},
-  {kind:"backup",titles:["Official Backup Server"],ok:m=>!!_postInvite(m),make:m=>{const u=_postInvite(m);return {embeds:[backupEmbed(u)],components:[backupRow(u)]};}},
-  {kind:"info",titles:["Info","About Konvert"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[infoEmbed()]})},
-  {kind:"links",titles:["Official Links for Konvert","Official Links"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[linksEmbed()],components:linksRow()})},
-  {kind:"terms",titles:["Terms of Service"],ok:m=>(m.embeds[0].fields||[]).length>=5,make:()=>({embeds:[tosEmbed()]})},
-  {kind:"rules",titles:["Server Rules"],ok:m=>Object.keys(MM_EMO).length>0||!/<a?:\w+:\d+>/.test(String(m.embeds[0].description||"")),make:()=>({content:null,embeds:[buildRulesEmbed()],components:[]})},
+  {kind:"exchange",cmd:"postexchange",titles:["Exchange with Konvert"],ok:m=>_hasBtn(m,"btn_exchange_now"),make:()=>({embeds:[mainEmbed()],components:mainButtons()})},
+  {kind:"support",cmd:"postsupport",titles:["Support"],ok:m=>_hasBtn(m,"btn_support_ticket"),make:()=>({embeds:[supportEmbed()],components:supportRow()})},
+  {kind:"middleman",cmd:"postmm",titles:["Konvert Middleman","Built-In Server Middleman"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[mmInfoEmbed()]})},
+  {kind:"backup",cmd:"postbackup",titles:["Official Backup Server"],ok:m=>!!_postInvite(m),make:m=>{const u=_postInvite(m);return {embeds:[backupEmbed(u)],components:[backupRow(u)]};}},
+  {kind:"info",cmd:"postinfo",titles:["Info","About Konvert"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[infoEmbed()]})},
+  {kind:"links",cmd:"postlinks",titles:["Official Links for Konvert","Official Links"],ok:m=>!!(m.embeds[0].image),make:()=>({embeds:[linksEmbed()],components:linksRow()})},
+  {kind:"terms",cmd:"posttos",titles:["Terms of Service"],ok:m=>(m.embeds[0].fields||[]).length>=5,make:()=>({embeds:[tosEmbed()]})},
+  {kind:"rules",cmd:"postrules",titles:["Server Rules"],ok:m=>Object.keys(MM_EMO).length>0||!/<a?:\w+:\d+>/.test(String(m.embeds[0].description||"")),make:()=>({content:null,embeds:[buildRulesEmbed()],components:[]}),
+    after:async(sent,ch)=>{await dbSet(RULES_KEY,{messageId:sent.id,channelId:ch.id,at:Date.now()}).catch(()=>{});}},
+  // the live leaderboard: the bot's own is kept fresh by updateLiveLeaderboard; one the old account posted is swapped and becomes the live one
+  {kind:"leaderboard",cmd:"postleaderboard",titles:["Top Exchange Clients"],mineSkip:true,ok:m=>/updates live/i.test(String((m.embeds[0].footer&&m.embeds[0].footer.text)||"")),make:async(m,g)=>({embeds:[await buildLiveLeaderboardEmbed(g)]}),
+    after:async(sent,ch)=>{state.liveLbMessageId=sent.id;state.liveLbChannelId=ch.id;await saveLiveLb();}},
+  // the posted guide (/postguide with no topic): its first card opens with "How Konvert works"
+  {kind:"guide",cmd:"postguide",match:e=>!e.title&&/^##\s*How Konvert works/.test(String(e.description||"")),ok:()=>true,make:(m,g)=>({embeds:guideOverview({guild:g,exchange:CONFIG.EXCHANGE_CHANNEL,support:SUPPORT_CH},null)})},
 ];
+const _findPost=(e,m)=>PUBLIC_POSTS.find(x=>(x.match?x.match(e):!!e.title&&x.titles.includes(e.title))&&x.ok(m));
 let _postsBusy=false;
 async function healPublicPosts(guild,opts){
   opts=opts||{};
   if(!guild||!guild.channels||!client.user||_postsBusy)return null;
   if(!opts.force){const mark=await dbGet("konvert_posts_style").catch(()=>null);if(mark&&mark.v===POSTS_STYLE)return null;}
   _postsBusy=true;
-  const done={},seen=new Set(),tickets=_mem.tickets||{};let looked=0,failed=0;
+  const done={},swapped={},kept=[],seen=new Set(),tickets=_mem.tickets||{},gone=new Map();let looked=0,failed=0;
+  const leftServer=async id=>{                                   // true only when Discord says that account is not in the server (any other answer: leave its posts alone)
+    if(gone.has(id))return gone.get(id);
+    let g=false;
+    if(!(guild.members.cache&&guild.members.cache.has(id)))g=await guild.members.fetch(id).then(()=>false,err=>!!err&&(err.code===10007||err.code===10013||/Unknown (?:Member|User)/i.test(String(err.message||""))));
+    gone.set(id,g);return g;
+  };
   try{
     if(!Object.keys(MM_EMO).length)await mmEmojiSync().catch(()=>{});          // the rules' coin row needs the coin emoji
     for(const ch of guild.channels.cache.values()){
@@ -13372,21 +13390,42 @@ async function healPublicPosts(guild,opts){
       if(!pub&&(tickets[ch.id]||(CONFIG.TICKET_CATEGORY&&ch.parentId===CONFIG.TICKET_CATEGORY)))continue;      // never inside a ticket
       let msgs;try{msgs=await ch.messages.fetch({limit:50});}catch{continue;}
       looked++;
+      const olds=[];
       for(const m of msgs.values()){
-        if(!m||!m.author||m.author.id!==client.user.id||seen.has(m.id))continue;
-        const e=m.embeds&&m.embeds[0];if(!e||!e.title)continue;
-        const p=PUBLIC_POSTS.find(x=>x.titles.includes(e.title)&&x.ok(m));if(!p)continue;
+        if(!m||!m.author||seen.has(m.id))continue;
+        const e=m.embeds&&m.embeds[0];if(!e)continue;
+        const p=_findPost(e,m);if(!p)continue;
         seen.add(m.id);
-        try{await m.edit(p.make(m));done[p.kind]=(done[p.kind]||0)+1;}
-        catch(err){failed++;console.log(`[posts] could not redraw a ${p.kind} post in #${ch.name}:`,err.message);}
+        if(m.author.id===client.user.id){
+          if(p.mineSkip)continue;
+          try{await m.edit(await p.make(m,guild));done[p.kind]=(done[p.kind]||0)+1;}
+          catch(err){failed++;console.log(`[posts] could not redraw a ${p.kind} post in #${ch.name}:`,err.message);}
+        }else if(m.author.bot&&!m.webhookId&&_houseCard(e))olds.push([m,p]);
+      }
+      olds.sort((a,b)=>(a[0].createdTimestamp||0)-(b[0].createdTimestamp||0));          // oldest first: the channel keeps its order
+      for(const [m,p] of olds){
+        const where=`${p.kind} post in #${ch.name}`;
+        if(!await leftServer(m.author.id)){kept.push(`the ${where} (made by ${m.author.username||"another bot"}, which is still in the server)`);continue;}
+        if(m.reactions&&m.reactions.cache&&m.reactions.cache.size){kept.push(`the ${where} (it has reactions, which may hand out roles: run /${p.cmd} there to replace it)`);continue;}
+        let sent=null;
+        try{const body={...await p.make(m,guild)};if(body.content==null)delete body.content;sent=await ch.send(body);}
+        catch(err){failed++;console.log(`[posts] could not post a new ${where}:`,err.message);continue;}
+        if(!await m.delete().then(()=>true,()=>false)){
+          await sent.delete().catch(()=>{});failed++;                // never two copies: the new one comes back down
+          console.log(`[posts] could not remove the old ${where}, so the new copy was taken down again`);continue;
+        }
+        if(m.pinned)await sent.pin().catch(()=>{});
+        if(p.after)await p.after(sent,ch);
+        swapped[p.kind]=(swapped[p.kind]||0)+1;
       }
     }
-    await dbSet("konvert_posts_style",{v:POSTS_STYLE,at:Date.now(),done}).catch(()=>{});
+    await dbSet("konvert_posts_style",{v:POSTS_STYLE,at:Date.now(),done,swapped}).catch(()=>{});
     await updateLiveLeaderboard(guild).catch(()=>{});
   }finally{_postsBusy=false;}
-  const n=Object.values(done).reduce((a,b)=>a+b,0);
-  console.log(`[posts] redrew ${n} public post(s) in the ${POSTS_STYLE} style${n?` (${Object.entries(done).map(([k,v])=>`${k} ${v}`).join(", ")})`:""} · ${looked} channels looked at${failed?` · ${failed} could not be edited`:""}`);
-  return {n,done,looked,failed};
+  const n=Object.values(done).reduce((a,b)=>a+b,0),s=Object.values(swapped).reduce((a,b)=>a+b,0);
+  const list=o=>Object.entries(o).map(([k,v])=>`${k} ${v}`).join(", ");
+  console.log(`[posts] redrew ${n} public post(s) in the ${POSTS_STYLE} style${n?` (${list(done)})`:""}${s?` · replaced ${s} left by the old bot account (${list(swapped)})`:""} · ${looked} channels looked at${failed?` · ${failed} could not be changed`:""}${kept.length?` · left alone: ${kept.join("; ")}`:""}`);
+  return {n,done,s,swapped,kept,looked,failed};
 }
 function mainButtons(){
   return [new ActionRowBuilder().addComponents(
@@ -14292,7 +14331,13 @@ async function bizCommand(message){
   if(cmd==="refreshposts"){                                             // v59: redraw the public posts in the current style, in place
     const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
     const r=await healPublicPosts(g,{force:true}).catch(e=>({err:e.message}));
-    const txt=!r?"Already redrawing them, try again in a minute.":r.err?`That didn't work: ${r.err}`:`Redrew ${r.n} public post${r.n===1?"":"s"}${r.n?` (${Object.entries(r.done).map(([k,v])=>`${k} ${v}`).join(", ")})`:""} in ${r.looked} channels.${r.failed?` ${r.failed} could not be edited.`:""}`;
+    const list=o=>Object.entries(o).map(([k,v])=>`${k} ${v}`).join(", ");
+    const txt=!r?"Already redrawing them, try again in a minute.":r.err?`That didn't work: ${r.err}`:[
+      `Redrew ${r.n} public post${r.n===1?"":"s"}${r.n?` (${list(r.done)})`:""} in ${r.looked} channels.`,
+      r.s?`Replaced ${r.s} old post${r.s===1?"":"s"} left by the old bot account (${list(r.swapped)}). Their buttons work again.`:"",
+      r.failed?`${r.failed} could not be changed (the bot's log says why).`:"",
+      r.kept.length?`Left alone: ${r.kept.join("; ")}.`:"",
+    ].filter(Boolean).join("\n");
     if(inServer)message.delete().catch(()=>{});
     if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}
     return true;
