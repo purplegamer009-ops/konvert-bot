@@ -13339,9 +13339,10 @@ const linksRow=()=>[new ActionRowBuilder().addComponents(kLink("Follow on X",KON
 // the same message, the same buttons (so nothing anyone pinned or linked breaks), only the look changes. The backup post keeps the invite it was posted with.
 // A post the OLD bot account made (the app was replaced; Discord lets a bot edit only its own posts, and the old app's buttons no longer answer) is swapped:
 // the new post goes up first, then the old one is removed (oldest first, so a channel keeps its order; a pinned one stays pinned). Only when that account has
-// left the server (so it is never a live bot such as Konvert Swap) and its card carries the "Konvert Exchange" header. A post with reactions is left alone
-// (they may hand out roles) and named in the report, with the command that replaces it.
-const POSTS_STYLE="v59b";
+// left the server, or it is the app this bot used to run as (CLIENT_ID in the variables names it when it is not this app), so it is never a live bot such
+// as Konvert Swap, and its card carries the "Konvert Exchange" header. "$refreshposts all" (an owner asking) also swaps such copies from any other account.
+// A post with reactions is always left alone (they may hand out roles) and named in the report, with the command that replaces it.
+const POSTS_STYLE="v59c";
 const _houseCard=e=>/^Konvert Exchange\b/.test(String((e&&e.author&&e.author.name)||""));
 const _hasBtn=(m,id)=>(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)===id));
 function _postInvite(m){
@@ -13376,6 +13377,7 @@ async function healPublicPosts(guild,opts){
   if(!opts.force){const mark=await dbGet("konvert_posts_style").catch(()=>null);if(mark&&mark.v===POSTS_STYLE)return null;}
   _postsBusy=true;
   const done={},swapped={},kept=[],seen=new Set(),tickets=_mem.tickets||{},gone=new Map();let looked=0,failed=0;
+  const oldApp=String(process.env.CLIENT_ID||"").trim();          // the app this bot used to run as (CONFIG.CLIENT_ID is set to this app at start)
   const leftServer=async id=>{                                   // true only when Discord says that account is not in the server (any other answer: leave its posts alone)
     if(gone.has(id))return gone.get(id);
     let g=false;
@@ -13405,7 +13407,8 @@ async function healPublicPosts(guild,opts){
       olds.sort((a,b)=>(a[0].createdTimestamp||0)-(b[0].createdTimestamp||0));          // oldest first: the channel keeps its order
       for(const [m,p] of olds){
         const where=`${p.kind} post in #${ch.name}`;
-        if(!await leftServer(m.author.id)){kept.push(`the ${where} (made by ${m.author.username||"another bot"}, which is still in the server)`);continue;}
+        const oldOne=opts.all||(oldApp&&m.author.id===oldApp&&oldApp!==client.user.id)||await leftServer(m.author.id);
+        if(!oldOne){kept.push(`the ${where} (made by ${m.author.username||"another bot"}, ID ${m.author.id}, which is still in the server: \`$refreshposts all\` swaps it too)`);continue;}
         if(m.reactions&&m.reactions.cache&&m.reactions.cache.size){kept.push(`the ${where} (it has reactions, which may hand out roles: run /${p.cmd} there to replace it)`);continue;}
         let sent=null;
         try{const body={...await p.make(m,guild)};if(body.content==null)delete body.content;sent=await ch.send(body);}
@@ -14263,7 +14266,7 @@ const OP_HELP=[
   "",
   "**Server**",
   "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
-  "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms and rules posts in the newest style",
+  "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
 ].join("\n");
 async function opPanel(uid){
   const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id),now=Date.now();
@@ -14330,7 +14333,7 @@ async function bizCommand(message){
   const inServer=!!(message.guild||message.guildId);
   if(cmd==="refreshposts"){                                             // v59: redraw the public posts in the current style, in place
     const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
-    const r=await healPublicPosts(g,{force:true}).catch(e=>({err:e.message}));
+    const r=await healPublicPosts(g,{force:true,all:arg==="all"}).catch(e=>({err:e.message}));
     const list=o=>Object.entries(o).map(([k,v])=>`${k} ${v}`).join(", ");
     const txt=!r?"Already redrawing them, try again in a minute.":r.err?`That didn't work: ${r.err}`:[
       `Redrew ${r.n} public post${r.n===1?"":"s"}${r.n?` (${list(r.done)})`:""} in ${r.looked} channels.`,
