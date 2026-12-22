@@ -14124,7 +14124,7 @@ const _opBusy=new Set();
 async function opInteraction(i){
   const uid=i.user&&i.user.id,act=String(i.customId||"").slice(3);
   if(!uid||!isOwner(uid,i.member||null)){await i.reply({content:"Only owners can use this panel.",flags:64}).catch(()=>{});return;}
-  if(act==="p"){await i.update(await opPanel(uid)).catch(async()=>{await i.reply({...(await opPanel(uid)),flags:64}).catch(()=>{});});return;}
+  if(act==="p"){await i.deferUpdate().catch(()=>{});await i.editReply(await opPanel(uid)).catch(()=>{});return;}      // (acknowledged first: a slow moment never makes the button fail)
   if(act==="u"){                                                      // unfreeze asks once more: it lets money move again
     await i.reply({content:"Unfreeze the middleman? Releases, refunds and new deals start moving again.",components:[new ActionRowBuilder().addComponents(kBtn("op_uy","Yes, Unfreeze",ButtonStyle.Success),kBtn("op_un","Keep It Frozen",ButtonStyle.Secondary))],flags:64}).catch(()=>{});
     return;
