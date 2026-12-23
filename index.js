@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v59";
+const BOT_VERSION="v60";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -2148,6 +2148,12 @@ const mmActive=channelId=>{const e=mmOfChannel(channelId);return e&&!MM_TERMINAL
 // Is the middleman holding (or about to hold) funds for this ticket? Such a ticket cannot be closed, completed or handed to someone else.
 const mmHolds=channelId=>{const e=mmActive(channelId);return !!e&&(MM_HOLDING.has(e.state)||((e.watch||[]).length>0));};
 const MM_HOLD_TEXT="The built-in server middleman bot is still holding funds for this ticket. Release or refund them first (or type `$mm help` and J will step in).";
+const MM_HOLD_OWNER_TEXT="The built-in server middleman bot is holding the client's crypto here. To give this ticket to a new exchanger and keep the crypto held, type `$handoff`.";
+// v60: a deal handed to a new exchanger ($handoff). While it waits (e.parked = {from, at, by}) it has NO receiver: recipientId and exchangerId are null, so nobody
+// can mark the payment as sent, set the payout address or be released to (fail-closed), and only the client can call it off, alone (a refund to them).
+// Whoever claims the ticket next becomes the receiver (mmHandoffTake): the payout address and "I Sent The Payment" start over for them.
+const MM_PARKED_TEXT="No exchanger is on this deal right now: it waits for a new exchanger to claim the ticket. Nothing changed and the funds are safe.";
+const mmParked=e=>!!(e&&e.parked&&!MM_TERMINAL.has(e.state));
 const MM_OPEN_CARD_TEXT="The middleman card is still open. Type `$mm cancel` first (or press **Help** on the card, then **Cancel Middleman**). If you already sent crypto to the middleman, type `$mm help` instead.";
 // Called before a ticket is closed, completed or given back to the queue. Returns why it can't be (text), or null. A card that holds nothing is cancelled.
 // ownerLike = an owner (or the bot itself) is doing it, so a card that is waiting for a deposit does not stop it.
@@ -4510,7 +4516,11 @@ function mmCardV21(e,note,qr){
       B.push(kHero(held),`Going to ${W}. This card updates by itself.`);
     }
   }else if(e.state==="funded"){
-    if(e.fiatSent){
+    if(mmParked(e)){                                                 // v60: $handoff: the exchanger was taken off, the crypto stays here for the next one
+      emb=mmEmb(e,"warn","Waiting For An Exchanger");
+      B.push(kHero(`${held} held`),`<@${e.parked.from}> stepped away from this ticket. The middleman keeps holding the crypto until a new exchanger claims the ticket. Then they pay ${D} as agreed.`,
+        kNote(`${D}, there is nothing to do for now. Changed your mind? Press **Help**, then **Cancel Deal**, and it goes back to you.`));
+    }else if(e.fiatSent){
       emb=mmEmb(e,"brand","Check Your Payment");
       B.push(`${Rx} sent ${mmPayLine(e)}.`,`${Dx}, check your ${mmCheckWhere(e)}. Got it? Press **Release Funds**.`,kNote(`${held} is held.`));
     }else{
@@ -4563,6 +4573,7 @@ function mmCardRowsV21(e){
       if(!to&&!rel)return [row(...(e.sender?[kBtn("mm_rts","Refund To Sender",ButtonStyle.Success)]:[]),kBtn("mm_other","Other Address",G),help)];
       return [row(help)];
     }
+    if(mmParked(e))return [row(help)];                                // v60: waiting for a new exchanger
     if(!e.fiatSent)return [row(kBtn("mm_sent","I Sent The Payment",ButtonStyle.Success),kBtn("mm_release","Release Funds",G),help)];      // v48: three buttons at most; Cancel Deal is in Help
     return [row(kBtn("mm_release","Release Funds",ButtonStyle.Success),help)];
   }
@@ -4585,7 +4596,7 @@ function mmReceiptV5(e,state){
 function mmPauseAsk(e){
   const canCancel=e.state==="funded"&&!e.rel&&!e.ref&&!e.dispute;                // (v48: Cancel Deal lives here now, so the card keeps three buttons)
   return {embeds:[mmEmb(e,"warn","Need Help?").setDescription([
-      ...(canCancel?[`**Cancel Deal**  ·  if you both agree, the funds go back to <@${e.depositorId}>.`]:[]),
+      ...(canCancel?[mmParked(e)?`**Cancel Deal**  ·  the funds go back to <@${e.depositorId}>. No exchanger is on this deal right now, so <@${e.depositorId}> can do it alone.`:`**Cancel Deal**  ·  if you both agree, the funds go back to <@${e.depositorId}>.`]:[]),
       `**Pause And Alert ${BOSS}**  ·  stops everything on this deal until ${BOSS} looks. Nothing can be released, refunded or cancelled until then.`,
       kNote("Use Pause if something is wrong. Your funds stay safe either way.")].join("\n\n"))],
     components:[new ActionRowBuilder().addComponents(...(canCancel?[kBtn("mm_cancel","Cancel Deal",ButtonStyle.Secondary)]:[]),kBtn("mm_hf__yes",`Pause And Alert ${BOSS}`,ButtonStyle.Danger),kBtn("mm_back","Never Mind",ButtonStyle.Secondary))]};
@@ -4640,9 +4651,10 @@ async function mmPickRefresh(ch){
 // ── reminders (once each, 15 minutes after the step started) ──
 const MM_REMIND_MS=15*60*1000;
 async function mmRemind(e,now){
-  if(e.state!=="funded"||!(e.flow>=5)||e.dispute||e.kind||e.rel||e.ref||mmFrozenFor(e))return;
+  if(e.state!=="funded"||!(e.flow>=5)||e.dispute||e.kind||e.rel||e.ref||mmFrozenFor(e)||mmParked(e)||!e.recipientId)return;
   let key=null,text=null,who=null;
-  if(!e.fiatSent&&!e.remR&&e.fundedAt&&now-e.fundedAt>=MM_REMIND_MS){key="remR";who=e.recipientId;text=`<@${e.recipientId}>, reminder: send ${mmPayLine(e)} to <@${e.depositorId}>, then press **I Sent The Payment**.`;}
+  const since=Math.max(e.fundedAt||0,e.handedAt||0);
+  if(!e.fiatSent&&!e.remR&&since&&now-since>=MM_REMIND_MS){key="remR";who=e.recipientId;text=`<@${e.recipientId}>, reminder: send ${mmPayLine(e)} to <@${e.depositorId}>, then press **I Sent The Payment**.`;}
   else if(e.fiatSent&&!e.remD&&now-(e.fiatSent.at||now)>=MM_REMIND_MS){key="remD";who=e.depositorId;text=`<@${e.depositorId}>, reminder: check your ${mmCheckWhere(e)}. Got ${mmPayLine(e)}? Press **Release Funds**.`;}
   if(!key)return;
   let did=false;
@@ -5461,7 +5473,8 @@ async function mmPostCard(channel,e,opts){
   const qr=e.flow&&e.state==="await"&&e.address?await mmQr(e.address):null;
   const payload={embeds:[mmCardEmbed(e,opts.note,!!qr)],components:mmCardRows(e)};
   if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
-  if(opts.ping&&opts.ping.length){payload.content=opts.ping.map(u=>`<@${u}>`).join(" ");payload.allowedMentions={users:opts.ping};}
+  const ping=(opts.ping||[]).filter(Boolean);                                       // (v60: a deal that waits for a new exchanger has no receiver to ping)
+  if(ping.length){payload.content=ping.map(u=>`<@${u}>`).join(" ");payload.allowedMentions={users:ping};}
   const found=e.cardId?await mmCardOf(channel,e.cardId):null,old=found||null;       // (v31: null = the card is gone · undefined = Discord could not be asked just now)
   if(found===undefined&&!opts.fresh)return null;                                    // v31: no second card is posted next to one that may be there. The next update tries again.
   if(opts.edit&&!old)return null;                                                   // v31: an update that must never become a new message (the amount worked out again)
@@ -7093,7 +7106,9 @@ async function mmSweepOne(e){
     if(since&&now-since>24*60*60*1000){
       let did=false;
       const x=await mmUpdate(id,y=>{if(y.state==="funded"&&Math.max(y.fundedAt||0,y.nudgedAt||0)===since){y.nudgedAt=now;did=true;}});
-      if(did){
+      if(did&&mmParked(x)){                                          // v60: waiting for a new exchanger: nobody in the ticket can move it on, so only the owners hear about it
+        mmAlertOwners({embeds:[mmKE("warn").setTitle("Still Waiting For An Exchanger").setDescription(`**${x.id}** has held **${mmAmt(x,x.gotRaw)}** for over a day${x.channelId?` in <#${x.channelId}>`:""}. <@${x.parked.from}> was taken off it <t:${Math.floor(x.parked.at/1000)}:R> and nobody has claimed the ticket since.`).setTimestamp()],components:mmLinkRow(x)});
+      }else if(did){
         const ch=await mmChannelOf(x);
         if(ch)await mmSayTemp(ch,{tmp:MM_TMP_LONG_MS,content:`<@${x.depositorId}> <@${x.recipientId}>`,embeds:[mmEmb(x,"warn","Still Holding Funds")
           .setDescription(`The middleman is still holding **${mmAmt(x,x.gotRaw)}** for this ticket. Finish the exchange and press **Release Funds** on the card, or use **Help**, then **Refund**, if it is called off. Stuck? Type \`$mm help\`.`).setFooter(kFoot(x.id))],allowedMentions:{users:[x.depositorId,x.recipientId]}}).catch(()=>{});
@@ -7428,6 +7443,7 @@ async function mmSaveAddress(e,which,raw,uid,opts){
   const okKey=which==="payout"?"payoutOk":"refundOk";
   const x=await mmUpdate(e.id,y=>{
     if(!["await","short","confirming","review","funded"].includes(y.state))throw new MmError("state","The address can't be changed at this stage. Nothing changed and the funds are safe.");
+    if(which==="payout"&&y.parked&&!opts.owner)throw new MmError("parked",MM_PARKED_TEXT);
     if(y.flow>=5&&!opts.owner){
       const who=which==="payout"?y.recipientId:y.depositorId;
       if(uid!==who)throw new MmError("no",`Only <@${who}> sets this address. Nothing changed and the funds are safe.`);
@@ -7523,6 +7539,7 @@ async function mmDecide(id,kind,by,opts){
     const was=x.state,early=(was==="confirming"||was==="review"||was==="short")&&(!!opts.owner||(!!opts.early&&kind==="refund"&&was!=="review"));
     if(x.state!=="funded"&&!early)throw new MmError("state",mmStateWhy(x));
     if(x.dispute&&!opts.owner)throw new MmError("dispute","This deal is in dispute. Nothing changed and the funds are safe. Only J can release or refund it now.");
+    if(kind==="release"&&x.parked)throw new MmError("parked",MM_PARKED_TEXT);          // v60: nobody to release to until a new exchanger takes the deal
     const key=kind==="release"?"rel":"ref",other=kind==="release"?"ref":"rel";
     if(opts.tag!=null){
       const to=kind==="release"?x.payout:x.refundTo,cur=to?mmAddrTag(to):"-";
@@ -7649,7 +7666,9 @@ async function mmCancelDo(e,uid,owner){
     const chp=await mmChannelOf(e).catch(()=>null);
     if(chp)await chp.send({content:bossPing(),embeds:[mmEmb(e,"warn","Cancel After Payment Sent").setDescription(`<@${uid}> asked to cancel after <@${e.recipientId}> said the payment was sent.\n\n${kNote("Both sides still have to agree. J, please take a look.")}`)],allowedMentions:{users:[BOSS_ID]}}).catch(()=>{});
   }
-  if(!owner&&!e.ref)return mmCancelAsk(e,uid);                      // after a deposit both sides have to agree (an owner can do it alone)
+  const alone=mmParked(e)&&uid===e.depositorId;                      // v60: no exchanger on the deal: the client's own word is enough to get the crypto back
+  if(!owner&&!e.ref&&!alone)return mmCancelAsk(e,uid);              // after a deposit both sides have to agree (an owner can do it alone)
+  if(alone)mmSaveTicket(e.channelId,t=>{if(t.mmHandoff&&t.mmHandoff.id===e.id)delete t.mmHandoff;});
   const r=await mmGoPayout(id,"refund",uid,{owner,early:true,...(e.ref?{ask:true,again:true}:{})});
   return `The exchange is called off. ${mmPayoutText(r,"refund")}`;
 }
@@ -7686,8 +7705,9 @@ async function mmOpenDispute(e,uid,reasonRaw){
   if(did){
     if(ch){
       await mmRefreshCard(ch,x);
-      await ch.send({content:`${bossPing()} <@${other}>`,embeds:[mmEmb(x,"bad","Dispute Opened").setDescription(`<@${uid}> opened a dispute. The funds stay locked until J decides.\n> ${reason}\n\n<@${other}>, press **Add Your Side** so J hears both of you.`).setFooter(kFoot(x.id)).setTimestamp()],
+      if(other)await ch.send({content:`${bossPing()} <@${other}>`,embeds:[mmEmb(x,"bad","Dispute Opened").setDescription(`<@${uid}> opened a dispute. The funds stay locked until J decides.\n> ${reason}\n\n<@${other}>, press **Add Your Side** so J hears both of you.`).setFooter(kFoot(x.id)).setTimestamp()],
         components:[new ActionRowBuilder().addComponents(kBtn(`mm_dstmt__${x.id}`,"Add Your Side",ButtonStyle.Secondary))],allowedMentions:{users:[BOSS_ID,other]}}).catch(()=>{});
+      else await ch.send({content:bossPing(),embeds:[mmEmb(x,"bad","Dispute Opened").setDescription(`<@${uid}> opened a dispute. The funds stay locked until J decides.\n> ${reason}`).setFooter(kFoot(x.id)).setTimestamp()],allowedMentions:{users:[BOSS_ID]}}).catch(()=>{});      // (v60: no exchanger on the deal while it waits for a new one)
       log(ch.guild,`MM DISPUTE: #${ch.name} | ${x.id} | by ${uid} | ${reason.slice(0,150)}`);
     }
     mmDisputeAlert(x,false);
@@ -8575,9 +8595,10 @@ async function mmOwnerRun(e,act,arg,uid){
     return "Dispute cleared. The two sides can use the buttons again.";
   }
   if(act==="fiat"){                                                  // v25: "I Sent The Payment", pressed by an owner for the receiver
+    need(!mmParked(e),MM_PARKED_TEXT);
     need(e.state==="funded"&&!e.rel&&!e.ref&&!e.dispute,"That step is over. Nothing changed.");
     need(!e.fiatSent,"That is already marked as sent. Nothing changed.");
-    const x=await mmUpdate(id,y=>{if(y.state==="funded"&&!y.rel&&!y.ref&&!y.fiatSent){y.fiatSent={by:uid,at:Date.now(),owner:true};mmNote(y,"payment marked as sent by an owner",uid);}});
+    const x=await mmUpdate(id,y=>{if(y.state==="funded"&&!y.rel&&!y.ref&&!y.fiatSent&&!y.parked){y.fiatSent={by:uid,at:Date.now(),owner:true};mmNote(y,"payment marked as sent by an owner",uid);}});
     const c=await mmChannelOf(x);
     if(c&&x.fiatSent&&x.fiatSent.by===uid)await mmPostCard(c,x,{fresh:true,drop:true,ping:[x.depositorId]});
     return `Marked as sent for <@${x.recipientId}>. <@${x.depositorId}> was asked to check and release.`;
@@ -8817,14 +8838,16 @@ async function mmRoute(interaction,cid){
   need(party||owner,"Only the two people in this exchange (or J) can use the middleman.");
   const flagged=!!(ticket&&ticket.reported);
   if(!owner&&["mm_release","mm_refund","mm_go","mm_cancel","mm_cc","mm_sent"].includes(head)&&mmFrozenFor(e))throw new MmError("state",MM_FROZEN_TEXT);
+  if(mmParked(e)&&["mm_sent","mm_release","mm_cont"].includes(head))throw new MmError("parked",MM_PARKED_TEXT);      // v60
   if(owner&&await mmOwnerOverride(interaction,head,parts,{e,uid,isDep,isRec}))return;          // v25: an owner using a party's button gets the owner check
   if(head==="mm_sent"){                                              // v20: the person who sends the payment says so, and the other side is asked to check
+    need(!mmParked(e),MM_PARKED_TEXT);
     need(isRec||owner,`Only <@${e.recipientId}> sends the payment, so only they press this. Nothing changed.`);
     need(!flagged||owner,"This ticket is flagged. J has to review it first. Nothing changed.");
     need(e.state==="funded"&&!e.rel&&!e.ref&&!e.dispute,mmStateWhy(e)||"That step is over. Nothing changed.");
     if(e.fiatSent)return interaction.reply({content:"That is already marked as sent. Nothing changed.",flags:64});
     await interaction.deferUpdate().catch(()=>{});
-    const x=await mmUpdate(id,y=>{if(y.state==="funded"&&!y.rel&&!y.ref&&!y.fiatSent)y.fiatSent={by:uid,at:Date.now()};});
+    const x=await mmUpdate(id,y=>{if(y.state==="funded"&&!y.rel&&!y.ref&&!y.fiatSent&&!y.parked)y.fiatSent={by:uid,at:Date.now()};});
     if(ch&&x.fiatSent&&x.fiatSent.by===uid)await mmPostCard(ch,x,{fresh:true,drop:true,ping:[x.depositorId]});
     return;
   }
@@ -9925,6 +9948,7 @@ function buildClaimEmbed(ticket,mode){
   if(mode==="mmConfirmed"){
     return card("ok","Middleman Confirmed","Middleman starting",`Both of you confirmed the middleman.`,NO_FIRST);
   }
+  if(mode==="mmHandoff")return card("ok","Ticket Claimed","The middleman holds the funds",who,"The middleman already holds the client's crypto, so it is safe to pay first. Follow the card below.");
   const why=String(ticket.mmReason||"This exchange needs a middleman.").replace(/\*\*/g,"");
   if(mode==="mmAuto")return card("warn","Middleman Required","Middleman starts below",`${who}\n${why}`,NO_FIRST);
   if(mode==="mmPaused")return card("warn","Middleman Required","J takes this one",`${who}\n${why}`,       // (v29: the bot's middleman is paused by an owner: the card says so instead of promising a card that will not come)
@@ -10032,12 +10056,17 @@ async function claimTicket(interaction,opts={}){
   if(ticket.claimedBy){
     return interaction.reply({content:ticket.claimedBy===interaction.user.id?"You already claimed this ticket.":`This ticket was already claimed by <@${ticket.claimedBy}>.`,flags:64});
   }
-  if(!owner&&ticket.passed&&ticket.passed[interaction.user.id])                       // v48: the client chose Continue Ticket after this exchanger's deal was called off
-    return interaction.reply({content:"Your deal on this ticket was called off and the client asked for another exchanger, so you can't claim it again.",flags:64});
+  if(!owner&&ticket.passed&&ticket.passed[interaction.user.id])                       // v48: the client chose Continue Ticket after this exchanger's deal was called off (v60: or J took them off with $handoff)
+    return interaction.reply({content:ticket.mmHandoff&&ticket.mmHandoff.from===interaction.user.id?"J took you off this ticket, so you can't claim it again.":"Your deal on this ticket was called off and the client asked for another exchanger, so you can't claim it again.",flags:64});
   if(isSuspended(interaction.user.id)&&!owner)
     return interaction.reply({content:"Your exchanger access is suspended pending review by J, so you can't claim tickets.",flags:64});
   if(isOnHold(interaction.user.id)&&!owner)
     return interaction.reply({content:"New claims are paused while J reviews recent activity on your account. You can keep working your open tickets.",flags:64});
+  if(ticket.mmHandoff){                                              // v60: handed off with $handoff while the middleman holds the client's crypto: the claimer takes that deal over
+    const pk=_mmCache.get(ticket.mmHandoff.id);
+    if(pk&&ticket.mmId===pk.id&&mmParked(pk)&&pk.state==="funded"&&!pk.rel&&!pk.ref&&!pk.out)return claimHandoff(interaction,ticket,tickets,owner);
+    delete ticket.mmHandoff;_mem.tickets=tickets;save("tickets",tickets);      // the deal moved on (the client got a refund): an ordinary claim
+  }
 
   // A ticket open to several methods: the exchanger says which one they'll use (decided for them when only one of its methods is theirs)
   let chosen=null;
@@ -10346,11 +10375,122 @@ async function answerCheckin(interaction){
     .setTitle(`Check-In`).setDescription(`<@${ticket.userId}> says everything is fine.`).setTimestamp()],components:[]}).catch(()=>{});
 }
 
+// ── v60: $handoff ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// The exchanger on a ticket can't finish it, but the client's crypto is already held by the built-in middleman. An owner types $handoff: the exchanger is taken
+// off (and can't claim it again), the deal waits with no receiver (see MM_PARKED_TEXT), and the ticket goes back to the queue. Whoever claims it next takes the
+// deal over and pays the client as agreed. Only when the CLIENT deposited (the exchanger is the one who pays and receives the crypto), the deposit is final
+// (Funds Secured), nothing is decided yet, and no dispute is open. If the exchanger pressed "I Sent The Payment", only `$handoff force` does it.
+async function mmHandoffPark(id,prev,by,force){
+  return mmUpdate(id,y=>{
+    if(y.state!=="funded"||y.rel||y.ref||y.out)throw new MmError("state","This deal moved on in the meantime, so it can't be handed over. Nothing changed and the funds are safe.");
+    if(y.dispute)throw new MmError("dispute","This deal is in dispute. Decide the dispute first. Nothing changed and the funds are safe.");
+    if(y.recipientId!==prev||y.parked)throw new MmError("no","This deal's receiver is not the exchanger on the ticket. Nothing changed and the funds are safe.");
+    if(y.fiatSent&&!force)throw new MmError("paid","The exchanger marked the payment as sent. Nothing changed and the funds are safe.");
+    const now=Date.now();
+    y.parked={from:prev,at:now,by,...(y.fiatSent?{forced:true}:{})};
+    y.handoffs=[...(y.handoffs||[]),{from:prev,at:now,by,...(y.fiatSent?{paid:y.fiatSent}:{})}].slice(-10);
+    y.recipientId=null;y.exchangerId=null;y.nudgedAt=now;
+    for(const k of ["payout","payoutOk","fiatSent","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
+    mmNote(y,`${prev} was taken off the deal ($handoff)${y.parked.forced?" after marking the payment as sent":""}: it waits for a new exchanger`,by);
+  });
+}
+// The next claimer takes the deal over: they are the receiver from now on, with their own payout address and their own "I Sent The Payment"
+async function mmHandoffTake(id,uid){
+  return mmUpdate(id,y=>{
+    if(!mmParked(y)||y.state!=="funded"||y.rel||y.ref||y.out)throw new MmError("moved","The middleman deal on this ticket just changed.");
+    if(uid===y.depositorId)throw new MmError("no","The client can't take over their own deal.");
+    const now=Date.now(),from=y.parked.from,h=y.handoffs||[],last=h[h.length-1];
+    if(last&&!last.to){last.to=uid;last.toAt=now;}
+    y.recipientId=uid;y.exchangerId=uid;y.handedAt=now;y.nudgedAt=now;
+    for(const k of ["parked","payout","payoutOk","fiatSent","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
+    mmNote(y,`took over the deal after ${from} was taken off it ($handoff)`,uid);
+  });
+}
+// The ticket side. Nothing held: exactly $unclaim. Returns {ok} or {ok:false,text} (the owner is told why).
+async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
+  if(!ticket||ticket.status!=="open")return {ok:false,text:"This ticket is no longer open."};
+  const prev=ticket.claimedBy,C=ticket.userId;
+  if(!prev)return {ok:false,text:"Nobody has claimed this ticket, so there is nobody to take off it."};
+  const a=mmActive(channel.id);
+  if(!a||!mmHolds(channel.id)){
+    const done=await releaseClaim(channel,ticket,tickets,{by,lead:`<@${prev}> was taken off this ticket. It is back in the queue: any exchanger can claim it.`});
+    return done?{ok:true,plain:true}:{ok:false,text:"It couldn't be given back to the queue. The ticket says why."};
+  }
+  const e=await mmFresh(a.id);
+  if(!e||MM_TERMINAL.has(e.state))return {ok:false,text:"The middleman deal just finished. Try again."};
+  if(e.kind||!(e.flow>=5))return {ok:false,text:"This middleman deal is from an older version, so it can't be handed over. Finish it or refund it first."};
+  if(e.depositorId===prev)return {ok:false,text:`The crypto held here came from <@${prev}>, so it is theirs and can't go to another exchanger. Refund it to them first (Help, then Cancel Deal, or \`$mm help\`), then type \`$handoff\` again.`};
+  if(e.depositorId!==C||e.recipientId!==prev)return {ok:false,text:"The two sides of this deal don't match the ticket, so it can't be handed over. Type `$mm doctor` in the ticket to see why."};
+  if(e.state==="short")return {ok:false,text:"The deposit is short. Settle that first (the exchanger accepts it with Continue, or the deal is cancelled), then hand it over."};
+  if(e.state==="confirming"||e.state==="review")return {ok:false,text:"The deposit isn't final yet. Wait until the card says Funds Secured, then type `$handoff` again."};
+  if(e.state!=="funded")return {ok:false,text:"A payout is already running for this deal, so it can't be handed over. Let it finish."};
+  if(e.rel)return {ok:false,text:`<@${C}> already released the funds to <@${prev}>, so they belong to <@${prev}> now. This can't be handed over.`};
+  if(e.ref)return {ok:false,text:"A refund is already decided for this deal, so there is nothing to hand over."};
+  if(e.dispute)return {ok:false,text:"This deal is in dispute. Decide the dispute first, then hand it over."};
+  if(e.fiatSent&&!force)return {ok:false,text:`<@${prev}> pressed **I Sent The Payment**. If you hand it over now and they really paid, they lose that money. Check with <@${C}> that nothing arrived, then type \`$handoff force\`.`};
+  let x;
+  try{x=await mmHandoffPark(e.id,prev,by,force);}
+  catch(err){if(!(err instanceof MmError))console.error("[handoff] park:",err&&err.message);return {ok:false,text:err instanceof MmError?err.message:"That didn't work. Nothing changed and the funds are safe."};}
+  // the claim goes; the deal stays linked to the ticket for the next claim (the payment method stays as it is: the deal says how the client is paid)
+  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
+  for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","reported","mmRequired","mmPending","mmPendingUntil","mmConfirmedAt","mmReason","claimMessageId",
+    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged"])delete ticket[k];
+  ticket.passed={...(ticket.passed||{}),[prev]:Date.now()};          // they can't take it back (an owner can)
+  ticket.mmHandoff={id:x.id,from:prev,at:Date.now(),by};
+  resetSafetyFields(ticket);_safety.delete(channel.id);
+  ticket.reopenedAt=Date.now();
+  tickets[channel.id]=ticket;_mem.tickets=tickets;save("tickets",tickets);
+  for(const id of staleMsgs){const m=await channel.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});}
+  for(const id of new Set([prev,...hoppers]))if(!CONFIG.OWNER_IDS.includes(id)&&!(ticket.addedUsers&&ticket.addedUsers[id]))await channel.permissionOverwrites.delete(id).catch(()=>{});
+  await mmPostCard(channel,x,{fresh:true,drop:true});                // the deal card: "Waiting For An Exchanger", only Help
+  const oldPanel=await findPanelMessage(channel,ticket);
+  const fresh=await postOpenPanel(channel,ticket,{title:"New Exchanger Needed",
+    lead:`<@${prev}> stepped away. The middleman already holds **${mmMoney(x,x.gotRaw)}** from <@${C}>. Whoever claims this ticket sends <@${C}> ${mmPayLine(x)} and gets the crypto, so nobody goes first.`});
+  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.edit({components:[]}).catch(()=>{});}
+  else await refreshPanel(channel,ticket);
+  await refreshTicketCard(channel,ticket);
+  mmStage(x);
+  mmDm(prev,{content:`You were taken off the ticket **#${channel.name}**. The client's crypto stays with the middleman for the next exchanger, so don't send anything for that ticket.`});
+  log(channel.guild,`HANDOFF: #${channel.name} | ${x.id} | ${mmAmt(x,x.gotRaw)} held | from <@${prev}> | by <@${by}>${x.parked.forced?" | forced after I Sent The Payment":""}`);
+  return {ok:true,e:x};
+}
+// A claim on a handed-off ticket: the claimer takes the deal over. No go-first check and no middleman prompt: the crypto is already held, so paying first is safe.
+async function claimHandoff(interaction,ticket,tickets,owner){
+  const ch=interaction.channel,uid=interaction.user.id,lim=parseExchangerLimit(interaction.member),id=ticket.mmHandoff.id;
+  if(!ticket.panelMessageId&&interaction.message)ticket.panelMessageId=interaction.message.id;
+  ticket.claimedBy=uid;ticket.claimedAt=Date.now();if(!ticket.firstClaimedAt)ticket.firstClaimedAt=ticket.claimedAt;      // (locked before any await: two clicks can't both claim it)
+  ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:{amount:lim.amount}):null;
+  if(owner)ticket.ownerClaim=true;else delete ticket.ownerClaim;
+  ticket.mmRequired=true;ticket.mmReason="The middleman already holds the client's crypto.";delete ticket.mmPending;
+  const undo=()=>{for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","mmRequired","mmReason"])delete ticket[k];_mem.tickets=tickets;save("tickets",tickets);};
+  await interaction.deferUpdate().catch(()=>{});
+  try{await ch.permissionOverwrites.edit(interaction.user,_CLAIM_PERMS);}
+  catch(err){undo();console.error("[claim] permission edit failed:",err.message);return interaction.followUp({content:"Couldn't claim this ticket (permission update failed). Try again.",flags:64}).catch(()=>{});}
+  let x=null;
+  try{x=await mmHandoffTake(id,uid);}catch(err){if(!(err instanceof MmError))console.error("[handoff] take:",err&&err.message);}
+  if(!x){                                                            // the client called the deal off in the same moment: nothing is taken over
+    undo();delete ticket.mmHandoff;_mem.tickets=tickets;save("tickets",tickets);
+    if(!CONFIG.OWNER_IDS.includes(uid)&&!(ticket.addedUsers&&ticket.addedUsers[uid]))await ch.permissionOverwrites.delete(uid).catch(()=>{});
+    return interaction.followUp({content:"The middleman deal on this ticket just changed. Press **Claim Ticket** again.",flags:64}).catch(()=>{});
+  }
+  delete ticket.mmHandoff;
+  _mem.tickets=tickets;save("tickets",tickets);
+  await retireNudge(ch,ticket);
+  await refreshPanel(ch,ticket,{card:false});
+  await refreshTicketCard(ch,ticket);
+  const sent=await ch.send({content:`<@${uid}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmHandoff")],allowedMentions:{users:[...new Set([uid,ticket.userId])]}}).catch(()=>null);
+  if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
+  await mmPostCard(ch,x,{fresh:true,drop:true,ping:[uid,x.depositorId]});      // "Funds Secured": the new exchanger pays the client, then presses I Sent The Payment
+  mmStage(x);
+  const from=((x.handoffs||[]).slice(-1)[0]||{}).from;
+  log(interaction.guild,`CLAIM: #${ch.name} | ${interaction.user.tag} | client <@${ticket.userId}> | took over ${x.id} (${mmAmt(x,x.gotRaw)} held)${from?` from <@${from}>`:""}`);
+}
+
 // Gives a ticket back to the queue (used by $unclaim). A fresh embed with new buttons goes out and re-pings the payment method's exchangers.
 async function releaseClaim(channel,ticket,tickets,{by=null,title=null,lead=null}={}){
   const prev=ticket.claimedBy;
   if(!prev)return false;
-  {const _mw=await mmBeforeClose(channel,!by||isOwner(by)).catch(()=>null);if(_mw){await channel.send({content:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return false;}}      // the built-in middleman bot may hold funds
+  {const _mw=await mmBeforeClose(channel,!by||isOwner(by)).catch(()=>null);if(_mw){await channel.send({content:_mw===MM_HOLD_TEXT&&by&&isOwner(by)?MM_HOLD_OWNER_TEXT:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return false;}}      // the built-in middleman bot may hold funds (v60: an owner is pointed to $handoff)
   const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId].filter(Boolean);
   const hoppers=Object.keys(ticket.hoppedIn||{});
   delete ticket.claimedBy;delete ticket.claimedAt;delete ticket.claimLimit;delete ticket.ownerClaim;delete ticket.reported;
@@ -14258,6 +14398,7 @@ const OP_HELP=[
   "`$rescan MM-0050` · look for a payment again · `$mm close MM-0050 confirm` · close a deal",
   "`$mm doctor` (in a ticket) · what the middleman knows about it",
   "`$mm btc <address>` / `$mm ltc <address>` · use your own address instead (you release by hand)",
+  "`$handoff` (in a ticket) · take the exchanger off while the middleman keeps the client's crypto · the next claimer finishes it · `$handoff force` if they pressed I Sent The Payment",
   "",
   "**Reports**",
   "`$panel` · this panel · `$audit` · the safety check",
@@ -15180,6 +15321,19 @@ client.on(Events.MessageCreate,async message=>{
       if(!_clDm){const _clNote=await message.channel.send({content:_clMsg,allowedMentions:{parse:[]}}).catch(()=>null);if(_clNote)setTimeout(()=>_clNote.delete().catch(()=>{}),6000);}
       return;
     }
+    // $handoff — OWNERS ONLY (v60): the exchanger is taken off while the built-in middleman keeps holding the client's crypto; whoever claims next takes the deal over.
+    // Nothing held: the same as $unclaim. `$handoff force`: also when the exchanger pressed I Sent The Payment. The owner is told by DM when it can't be done.
+    {const _ho=message.content.trim().match(/^\$handoff(?:\s+(force))?\s*$/i);
+    if(_ho&&ticket&&isOwner(message.author.id,message.member)){
+      message.delete().catch(()=>{});
+      const _tks=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
+      _tks[message.channel.id]=ticket;
+      const _r=await handoffClaim(message.channel,ticket,_tks,{by:message.author.id,force:!!_ho[1]}).catch(err=>{console.error("[handoff]",err&&err.message);return {ok:false,text:"That didn't work. Nothing changed and the funds are safe."};});
+      if(!_r.ok&&!await mmDm(message.author.id,{content:`\`$handoff\` in <#${message.channel.id}>: ${_r.text}`,allowedMentions:{parse:[]}})){
+        const _n=await message.channel.send({content:_r.text,allowedMentions:{parse:[]}}).catch(()=>null);if(_n)setTimeout(()=>_n.delete().catch(()=>{}),20000);
+      }
+      return;
+    }}
     // $unclaim — give the ticket back to the queue
     if(message.content.trim()==="$unclaim"&&ticket&&ticket.status==="open"&&ticket.claimedBy&&(message.author.id===ticket.claimedBy||isOwner(message.author.id,message.member))){
       const _tks=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
