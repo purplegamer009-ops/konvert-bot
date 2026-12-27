@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v60";
+const BOT_VERSION="v61";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -13728,10 +13728,113 @@ async function endGiveaway(guild,channel){
   catch{}
 }
 
+// ── v61: the "Exchange Complete" post is a picture ─────────────────────────────────────────────────────────────────────────────
+// Hawk's design (assets/exchange-card.png: the background, the Konvert and Discord logos, the wordmark, the card and "Exchange Complete" stay exactly as they are)
+// with this exchange written into it: the amount, what was swapped for what, the client's and the exchanger's names as they show in the server, and when it was
+// completed (Toronto time). The four parts of the row get the same room either side, so it stays balanced for any amount, coin or name: a long name gets
+// smaller, then shortened with "…". Names keep only what the font can draw (fancy lettering becomes plain letters, emoji go). If the picture can't be made
+// or posted (no drawing library or font, no permission to attach files), the old embed (buildDealEmbed) goes out, so a completed exchange always gets its post.
+const XC={W:1672,H:941,cx:835.5,left:116,right:1555,maxPad:56,minPad:26,
+  amount:{wt:700,px:80,ls:-3,y:717,color:"#ffffff"},pair:{wt:400,px:46,ls:-0.5,y:705,color:"#ffffff"},
+  label:{wt:400,px:28,y:671,color:"#b5bfd4"},name:{wt:600,px:38,min:26,y:722,max:300},
+  client:"#9a3df0",exchanger:"#0a9cec",div:{y0:647,y1:730,w:2.6,color:"#b4bed1"},
+  foot:{wt:600,px:25,ls:3.5,y:865,color:"#a6aec4",dot:"#8c2fed",r:4.5,gap:28,cx:836},ms:8000};
+let _xcBase=null;
+function xcClean(raw,fallback){
+  let s=String(raw||"").normalize("NFKC").replace(/[^\u0020-\u007E\u00A0-\u00AC\u00AE-\u0148\u014A-\u01C3\u01C5-\u024F\u0374-\u0376\u037A-\u037F\u0384-\u038A\u038C\u038E-\u03A1\u03A3-\u03D7\u03DC-\u03DD\u03F0-\u03F6\u03F9-\u03FA\u03FC-\u0479\u0480-\u049D\u04A0-\u04FF\u2010-\u2027\u20AC]/g,"").replace(/\s+/g," ").trim();      // (exactly the letters Inter SemiBold has)
+  return s||fallback;
+}
+async function xcName(guild,id,fallback){
+  if(!id)return fallback;
+  const m=guild&&guild.members?await guild.members.fetch(id).catch(()=>null):null;
+  let n=xcClean(m&&m.displayName,"");
+  if(!n){const u=await client.users.fetch(id).catch(()=>null);n=xcClean(u&&(u.globalName||u.username),"");}
+  return n||fallback;
+}
+function xcWhen(ms){
+  const p=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:"America/Toronto",month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true}).formatToParts(new Date(ms)).map(x=>[x.type,x.value]));
+  return `${p.month} ${p.day}, ${p.year} at ${p.hour}:${p.minute} ${p.dayPeriod} ET`.toUpperCase();
+}
+// The picture for one exchange: {amountUSD, pair ("USDT → Interac"), client, exchanger (names), at (ms)} → a PNG, or null without the drawing library
+async function exchangeCardPng(d){
+  const lib=priceLib();if(!lib)return null;
+  if(!_xcBase)_xcBase=await lib.loadImage(fs.readFileSync(path.join(__dirname,"assets","exchange-card.png")));
+  const cv=lib.createCanvas(XC.W,XC.H),ctx=cv.getContext("2d");
+  ctx.drawImage(_xcBase,0,0,XC.W,XC.H);
+  ctx.textBaseline="alphabetic";ctx.textAlign="left";
+  const set=(wt,px,ls)=>{ctx.font=`${wt} ${px}px KxInter${wt}`;ctx.letterSpacing=`${ls||0}px`;};
+  const width=(t,wt,px,ls)=>{set(wt,px,ls);return ctx.measureText(t).width-(ls&&t.length?ls:0);};      // (the spacing after the last letter is not part of the text)
+  const put=(t,wt,px,ls,x,y,color)=>{set(wt,px,ls);ctx.fillStyle=color;ctx.fillText(t,x,y);};
+  // the names: as big as the design, smaller when long, then shortened
+  const fitName=(t,max)=>{
+    let px=XC.name.px;while(px>XC.name.min&&width(t,XC.name.wt,px)>max)px-=1;
+    let s=t;if(width(s,XC.name.wt,px)>max){while(s.length>1&&width(s.trimEnd()+"…",XC.name.wt,px)>max)s=s.slice(0,-1);s=s.trimEnd()+"…";}
+    return {t:s,px};
+  };
+  const at=s=>s.startsWith("@")?s:"@"+s;
+  const amountT=fmtUSD(Number(d.amountUSD)||0);
+  // a very long pair (several methods at once) is shortened on the payment side, so what was received always shows and the row never runs off the card
+  const pw=t=>width(t,XC.pair.wt,XC.pair.px,XC.pair.ls);
+  let pairT=String(d.pair||"Exchange");
+  if(pw(pairT)>560){
+    const sides=pairT.split(" \u2192 ");
+    if(sides.length===2){let [a,b]=sides;while(a.length>3&&pw(`${a.trimEnd()}… \u2192 ${b}`)>560)a=a.slice(0,-1);pairT=`${a.trimEnd()}… \u2192 ${b}`;}
+    else{while(pairT.length>3&&pw(pairT.trimEnd()+"…")>560)pairT=pairT.slice(0,-1);pairT=pairT.trimEnd()+"…";}
+  }
+  let scale=1,nameMax=XC.name.max,parts,pad;
+  for(let i=0;i<12;i++){
+    const aPx=Math.round(XC.amount.px*scale),pPx=Math.round(XC.pair.px*scale);
+    const cN=fitName(at(d.client),nameMax),eN=fitName(at(d.exchanger),nameMax);
+    parts=[
+      {w:width(amountT,XC.amount.wt,aPx,XC.amount.ls*scale),draw:(x,w)=>put(amountT,XC.amount.wt,aPx,XC.amount.ls*scale,x+(w-width(amountT,XC.amount.wt,aPx,XC.amount.ls*scale))/2,XC.amount.y,XC.amount.color)},
+      {w:width(pairT,XC.pair.wt,pPx,XC.pair.ls),draw:(x,w)=>put(pairT,XC.pair.wt,pPx,XC.pair.ls,x+(w-width(pairT,XC.pair.wt,pPx,XC.pair.ls))/2,XC.pair.y,XC.pair.color)},
+      ...[["Client",cN,XC.client],["Exchanger",eN,XC.exchanger]].map(([label,n,color])=>({
+        w:Math.max(width(label,XC.label.wt,XC.label.px),width(n.t,XC.name.wt,n.px)),
+        draw:(x,w)=>{
+          put(label,XC.label.wt,XC.label.px,0,x+(w-width(label,XC.label.wt,XC.label.px))/2,XC.label.y,XC.label.color);
+          put(n.t,XC.name.wt,n.px,0,x+(w-width(n.t,XC.name.wt,n.px))/2,XC.name.y-Math.round((XC.name.px-n.px)*0.4),color);
+        }})),
+    ];
+    pad=(XC.right-XC.left-parts.reduce((s,p)=>s+p.w,0))/8;
+    if(pad>=XC.minPad)break;
+    if(nameMax>220)nameMax-=40;else scale=Math.max(0.7,scale-0.05);              // too full: names give way first, then the amount and the pair get smaller
+  }
+  pad=Math.min(Math.max(pad,8),XC.maxPad);
+  const total=parts.reduce((s,p)=>s+p.w+2*pad,0);
+  let x=XC.cx-total/2;
+  ctx.lineCap="round";ctx.lineWidth=XC.div.w;ctx.strokeStyle=XC.div.color;
+  parts.forEach((p,i)=>{
+    const w=p.w+2*pad;p.draw(x,w);x+=w;
+    if(i<parts.length-1){ctx.beginPath();ctx.moveTo(x,XC.div.y0);ctx.lineTo(x,XC.div.y1);ctx.stroke();}
+  });
+  // the line under the card: KONVERT EXCHANGE • VERIFIED • DEC 26, 2026 AT 6:56 PM ET
+  const F=XC.foot,bits=["KONVERT EXCHANGE","VERIFIED",xcWhen(d.at||Date.now())],ws=bits.map(b=>width(b,F.wt,F.px,F.ls));
+  const fw=ws.reduce((s,w)=>s+w,0)+(bits.length-1)*(2*F.gap+2*F.r);
+  let fx=F.cx-fw/2;
+  bits.forEach((b,i)=>{
+    put(b,F.wt,F.px,F.ls,fx,F.y,F.color);fx+=ws[i];
+    if(i<bits.length-1){fx+=F.gap+F.r;ctx.beginPath();ctx.arc(fx,F.y-9,F.r,0,Math.PI*2);ctx.fillStyle=F.dot;ctx.fill();fx+=F.r+F.gap;}
+  });
+  return cv.encode("png",PRICE_PNG);
+}
+// What one completed exchange looks like on the card
+async function vouchCardPng(guild,data){
+  const d=dealOf({method:data.methodValue||data.method,direction:data.direction,coin:data.coin,recvCoin:data.recvCoin,amountUSD:data.amountUSD,feeUSD:data.feeUSD});
+  const [clientName,exName]=await Promise.all([xcName(guild,data.clientId,"Client"),xcName(guild,data.exchangerId,"Exchanger")]);
+  return exchangeCardPng({amountUSD:data.amountUSD,pair:d.plain?d.label:d.pair,client:clientName,exchanger:exName,at:data.at||Date.now()});
+}
 async function postVouch(guild,data){
   if(!CONFIG.VOUCH_CHANNEL){console.error("postVouch: VOUCH_CHANNEL_ID not set");return;}
   const ch=guild.channels.cache.get(CONFIG.VOUCH_CHANNEL);
   if(!ch){console.error("postVouch: channel not found:",CONFIG.VOUCH_CHANNEL);return;}
+  try{                                                                // v61: the picture; a review (from /vouch) goes with it as a quote
+    const png=await Promise.race([vouchCardPng(guild,data),new Promise(r=>{const t=setTimeout(()=>r(null),XC.ms);if(t.unref)t.unref();})]);
+    if(png){
+      const review=data.message?String(data.message).replace(/\s+/g," ").trim().slice(0,300):"";
+      await ch.send({...(review?{content:`> ${review}`}:{}),files:[{attachment:png,name:"exchange-complete.png"}],allowedMentions:{parse:[]}});
+      return;
+    }
+  }catch(e){console.log("[vouch] the picture could not be posted, the embed is used:",String(e&&e.message||e).slice(0,160));}
   try{await ch.send({embeds:[buildDealEmbed(data)]});}catch(e){console.error("postVouch error:",e.message);}
 }
 
@@ -14033,7 +14136,7 @@ async function completeTrade(interaction,ticket,tickets){
   const _postOnce=async()=>{
     if(_vouchPosted)return;
     _vouchPosted=true;
-    await postVouch(interaction.guild,{clientId:ticket.userId,exchangerId:ticket.completedBy,method:methodLabel(ticket.method),methodValue:ticket.method,feeUSD:ticket.feeUSD,amountUSD:ticket.amountUSD,direction:ticket.direction,coin:ticket.coin,recvCoin:ticket.recvCoin||null,message:null,rating:5,referredBy:null});
+    await postVouch(interaction.guild,{clientId:ticket.userId,exchangerId:ticket.completedBy,method:methodLabel(ticket.method),methodValue:ticket.method,feeUSD:ticket.feeUSD,amountUSD:ticket.amountUSD,direction:ticket.direction,coin:ticket.coin,recvCoin:ticket.recvCoin||null,message:null,rating:5,referredBy:null,at:ticket.completedAt||Date.now()});
     updateStatChannel(interaction.guild).catch(()=>{});
     if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,"Exchange completed")===false)return;
     setTimeout(()=>interaction.channel.delete().catch(()=>{}),2000);
