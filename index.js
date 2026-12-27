@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v61";
+const BOT_VERSION="v62";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -349,10 +349,10 @@ function parseMethodTag(tag){
   return out.slice(0,MAX_TICKET_METHODS);
 }
 
-const COINS=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","MATIC","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","FTM","NEAR","ARB","OP","MANA","SAND","APE","IMX","GALA","AXS","ENJ","CHZ","FLOW","ICP","HBAR","VET","EOS","ZEC","DASH","XMR","XLM","ALGO","EGLD","THETA","KLAY","ROSE","ONE","CELO","QTUM","ZIL","ICX","ONT","WAVES","BAT","GRT","MKR","AAVE","COMP","SNX","YFI","SUSHI","CRV","1INCH","BAL","BAND","KNC","ZRX","REN","NMR","ANKR","CELR","SKL","STORJ","ORN","OGN","LRC","PERP","DYDX","CAKE","TWT","ALPHA","AUTO","BAKE","BNX","C98","CHESS","MBOX","MDX","SFP","TKO","XVS","BIFI","ELF","FOR","FRONT","HARD","INJ","KAVA","LINA","MITH","NAV","NULS","PAXG","PEARL","QNT","RAY","RSR","RUNE","SRM","STX","TFUEL","VGX","WAXP","WRX","XTZ","ZEN"];
+const COINS=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","POL","MATIC","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","FTM","NEAR","ARB","OP","MANA","SAND","APE","IMX","GALA","AXS","ENJ","CHZ","FLOW","ICP","HBAR","VET","EOS","ZEC","DASH","XMR","XLM","ALGO","EGLD","THETA","KLAY","ROSE","ONE","CELO","QTUM","ZIL","ICX","ONT","WAVES","BAT","GRT","MKR","AAVE","COMP","SNX","YFI","SUSHI","CRV","1INCH","BAL","BAND","KNC","ZRX","REN","NMR","ANKR","CELR","SKL","STORJ","ORN","OGN","LRC","PERP","DYDX","CAKE","TWT","ALPHA","AUTO","BAKE","BNX","C98","CHESS","MBOX","MDX","SFP","TKO","XVS","BIFI","ELF","FOR","FRONT","HARD","INJ","KAVA","LINA","MITH","NAV","NULS","PAXG","PEARL","QNT","RAY","RSR","RUNE","SRM","STX","TFUEL","VGX","WAXP","WRX","XTZ","ZEN"];
 const COIN_NAMES={bitcoin:"BTC",ethereum:"ETH",solana:"SOL",litecoin:"LTC",tether:"USDT","usd coin":"USDC","usdc":"USDC",ripple:"XRP","binance coin":"BNB",cardano:"ADA",dogecoin:"DOGE",polygon:"MATIC",avalanche:"AVAX",polkadot:"DOT",chainlink:"LINK",tron:"TRX","shiba inu":"SHIB",uniswap:"UNI",cosmos:"ATOM",fantom:"FTM","near protocol":"NEAR",near:"NEAR",arbitrum:"ARB",optimism:"OP",decentraland:"MANA",sandbox:"SAND",apecoin:"APE","immutable x":"IMX",gala:"GALA","axie infinity":"AXS",enjin:"ENJ",chiliz:"CHZ",flow:"FLOW","internet computer":"ICP",hedera:"HBAR",vechain:"VET",stellar:"XLM",algorand:"ALGO",elrond:"EGLD",theta:"THETA",klaytn:"KLAY",rose:"ROSE",harmony:"ONE",celo:"CELO",qtum:"QTUM",zilliqa:"ZIL",icon:"ICX",ontology:"ONT",waves:"WAVES","basic attention token":"BAT",bat:"BAT","the graph":"GRT",maker:"MKR",aave:"AAVE",compound:"COMP",synthetix:"SNX","yearn finance":"YFI",sushiswap:"SUSHI",sushi:"SUSHI",curve:"CRV","1inch":"1INCH",balancer:"BAL",band:"BAND",kyber:"KNC","0x":"ZRX",ren:"REN",numerai:"NMR",ankr:"ANKR",celer:"CELR",skale:"SKL",storj:"STORJ",loopring:"LRC",perpetual:"PERP",dydx:"DYDX",pancakeswap:"CAKE",cake:"CAKE",injective:"INJ",kava:"KAVA",stacks:"STX",thorchain:"RUNE",rune:"RUNE",tezos:"XTZ",quant:"QNT","pax gold":"PAXG","horizen":"ZEN","theta fuel":"TFUEL",wazirx:"WRX",wax:"WAXP",eos:"EOS",zcash:"ZEC",dash:"DASH",monero:"XMR"};
 function resolveCoin(input){const s=(input||"").trim().toLowerCase();const byName=COIN_NAMES[s];if(byName)return byName;const up=(input||"").trim().toUpperCase();if(COINS.includes(up))return up;return up;}
-const GECKO={BTC:"bitcoin",ETH:"ethereum",SOL:"solana",LTC:"litecoin",USDT:"tether",USDC:"usd-coin",XRP:"ripple",BNB:"binancecoin",ADA:"cardano",DOGE:"dogecoin",MATIC:"matic-network",AVAX:"avalanche-2",DOT:"polkadot",LINK:"chainlink",TRX:"tron",SHIB:"shiba-inu",UNI:"uniswap",ATOM:"cosmos",FTM:"fantom",NEAR:"near"};
+const GECKO={BTC:"bitcoin",ETH:"ethereum",SOL:"solana",LTC:"litecoin",USDT:"tether",USDC:"usd-coin",XRP:"ripple",BNB:"binancecoin",ADA:"cardano",DOGE:"dogecoin",POL:"polygon-ecosystem-token",MATIC:"matic-network",AVAX:"avalanche-2",DOT:"polkadot",LINK:"chainlink",TRX:"tron",SHIB:"shiba-inu",UNI:"uniswap",ATOM:"cosmos",FTM:"fantom",NEAR:"near"};
 const COIN_LOGO={POL:"https://assets.coingecko.com/coins/images/4713/large/polygon.png",BTC:"https://assets.coingecko.com/coins/images/1/large/bitcoin.png",ETH:"https://assets.coingecko.com/coins/images/279/large/ethereum.png",SOL:"https://assets.coingecko.com/coins/images/4128/large/solana.png",LTC:"https://assets.coingecko.com/coins/images/2/large/litecoin.png",USDT:"https://assets.coingecko.com/coins/images/325/large/Tether.png",USDC:"https://assets.coingecko.com/coins/images/6319/large/usdc.png",XRP:"https://assets.coingecko.com/coins/images/44/large/xrp-symbol-white-128.png",BNB:"https://assets.coingecko.com/coins/images/825/large/binance-coin-logo.png",ADA:"https://assets.coingecko.com/coins/images/975/large/cardano.png",DOGE:"https://assets.coingecko.com/coins/images/5/large/dogecoin.png"};
 
 // ── PERSISTENT STORAGE ──────────────────────────────────────────────────────
@@ -1446,6 +1446,11 @@ async function mmRpc(chainKey,method,params,opts){
       if(!r.ok){_drop(r);throw new Error("HTTP "+r.status);}
       const body=await r.json();
       if(body&&body.error){
+        const tv=/maxSupportedTransactionVersion"?\s*:\s*(\d+)/i.exec(String(body.error.message||""));      // v62: a newer Solana transaction version: asked again, allowing the one the node names
+        if(tv&&!opts._tv&&Array.isArray(params)&&params[1]&&typeof params[1]==="object"){
+          const v=Number(tv[1]);
+          if(v>(Number(params[1].maxSupportedTransactionVersion)||0)&&v<=9)return mmRpc(chainKey,method,[params[0],{...params[1],maxSupportedTransactionVersion:v},...params.slice(2)],{...opts,_tv:true,start:(opts.start||0)+k});
+        }
         const e=new Error(String(body.error.message||"RPC error"));
         e.rpcError=!MM_TRANSIENT_RE.test(e.message);e.rpcCode=body.error.code;      // a busy node is not an answer: the next one is asked
         throw e;
@@ -1761,8 +1766,11 @@ async function mmSendSol(job,onSigned){
   if(job.contract)return mmSendSolToken(job,onSigned);                  // USDT / USDC on Solana
   const wallet=job.signer,owed=job.owed||{native:0n};
   return MMDB.lock("send:sol:"+wallet.address,async()=>{
+   for(let tryNo=0;;tryNo++){
+   try{
     const dest=mmB58Dec(job.to);
-    const balance=BigInt((await mmRpc("sol","getBalance",[wallet.address,{commitment:"confirmed"}])).value);
+    let balance=BigInt((await mmRpc("sol","getBalance",[wallet.address,{commitment:"confirmed"}])).value);
+    if(tryNo>0){const p=await mmRpc("sol","getBalance",[wallet.address,{commitment:"processed"}]).catch(()=>null);if(p&&p.value!=null&&BigInt(p.value)>balance)balance=BigInt(p.value);}      // (v62: the newest view, so nothing that just arrived is left behind)
     const destBal=BigInt((await mmRpc("sol","getBalance",[job.to,{commitment:"confirmed"}])).value),rentMin=await mmSolRentMin();
     const amount=BigInt(job.amountRaw);let lamports=amount-MM_SOL_FEE;
     if(lamports<=0n)throw new MmError("dust","the amount is smaller than the network fee");
@@ -1773,9 +1781,15 @@ async function mmSendSol(job,onSigned){
     if(destBal+lamports<rentMin)throw new MmError("bad_recipient","the amount is too small to open a new Solana wallet");
     const bh=(await mmRpc("sol","getLatestBlockhash",[{commitment:"confirmed"}])).value,bhBytes=mmB58Dec(bh.blockhash);
     if(bhBytes.length!==32)throw new MmError("rpc","the network sent an unusable blockhash");
-    return mmSolSubmit(mmSolSignedTransfer(wallet,dest,lamports,bhBytes),bh,lamports,MM_SOL_FEE,onSigned);
+    return await mmSolSubmit(mmSolSignedTransfer(wallet,dest,lamports,bhBytes),bh,lamports,MM_SOL_FEE,onSigned);
+   }catch(err){
+    if(err instanceof MmError&&err.preflight&&tryNo<2){console.log(`[mm] ${job.dealId||"payout"}: the network's check refused the transfer (${String(err.message).slice(0,120)}); building it again from a fresh balance`);await _mmSleep(MM_SOL_REBUILD_MS);continue;}
+    throw err;
+   }
+   }
   });
 }
+let MM_SOL_REBUILD_MS=2500;
 // ── v19: Solana tokens (SPL): USDT and USDC on Solana ─────────────────────────────────────────────────────────
 // A token sits in a "token account" that belongs to a wallet. A wallet's usual one (its associated token account) has an address worked out from the wallet,
 // the token program and the mint (sha256, moved off the ed25519 curve so that nobody holds a key for it). People send tokens to the WALLET address; the
@@ -1846,8 +1860,9 @@ async function mmSolSubmit(signed,bh,sentRaw,feeRaw,onSigned){
   catch(e){
     if(e instanceof MmError&&e.code==="rpc")throw new MmError("unknown","the network did not acknowledge the transaction",{hash:signature});
     if(/already been processed|already processed/i.test(e.message))return {hash:signature,confirmed:true};
-    if(/insufficient (funds|lamports)/i.test(e.message))throw new MmError("no_gas",e.message);
-    throw new MmError("rejected",String(e.message).slice(0,200));
+    const pre=!!e.rpcError&&(e.rpcCode===-32002||/simulation failed/i.test(e.message));      // v62: refused by the node's own check, so it was never passed on
+    if(/insufficient (funds|lamports)/i.test(e.message)&&!/for rent/i.test(e.message))throw new MmError("no_gas",e.message,{preflight:pre,hash:signature});
+    throw new MmError("rejected",String(e.message).slice(0,200),{preflight:pre,hash:signature});
   }
   const t0=Date.now();
   for(;;){
@@ -11702,7 +11717,7 @@ function boostOtherTickets(guild,cid,t){
 
 // ---- 5. What the client and owners see ----
 // Only ever said when the system really suspects a scam (it is part of the Safety Check), never on a timer
-const IMPERSONATOR_NOTICE="**@3uce will NOT DM you first. @jswaps will NOT DM you first.** If you received a random DM from anyone claiming to be Konvert staff or an owner \u2014 it is an impersonator. Block and report them immediately. All communication happens inside this ticket only.";
+const IMPERSONATOR_NOTICE=`**Staff never DM you first, <@${BOSS_ID}> included.** Anyone who DMs you claiming to be Konvert is an impersonator: block and report them. Everything happens inside this ticket.`;
 function safetyCheckEmbed(t){
   return kEmbed("Safety","warn").setTitle(`Safety Check`)
     .setDescription(`<@${t.userId}>, a quick safety review has started on this ticket and J has been alerted.\nAs a precaution, **please hold off on sending any further funds** until they confirm.\n\n${IMPERSONATOR_NOTICE}`)
@@ -14030,8 +14045,8 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   const rulesEmbed=kEmbed("Safety","warn")
     .setTitle(`Before You Proceed`)
     .setDescription(
-      `**1 · Go-first limit**\nShown in your exchanger's name. ${MM_STRICT?'Above it (their other open tickets count too), with no limit shown, or if it says "Use MM Always", ':'Above it, or if it says "Use MM Always", '}Konvert's built-in server middleman bot holds the crypto inside this ticket. Never send anything before its card appears here.\n\n`
-      +"**2 · Impersonators**\n**@3uce** and **@jswaps** never DM first. Anyone who does is an impersonator.\n\n"
+      `**1 · Go-first limit**\nYour exchanger's name shows how much they go first, like **Up To $50**${MM_STRICT?" (their other open tickets count too)":""}. Above that amount, ${MM_STRICT?"when no limit is shown, ":""}or when it says **Use MM Always**, Konvert's built-in middleman holds the crypto inside this ticket. Never send anything before its card appears here.\n\n`
+      +`**2 · Impersonators**\nStaff never DM first, <@${BOSS_ID}> included. Anyone who DMs you first claiming to be Konvert is an impersonator.\n\n`
       +"**3 · Stay in the ticket**\nKeep every message and every payment detail inside this ticket."
     )
     .setFooter(kFoot("When in doubt, type $mm for the built-in middleman"));
@@ -14050,6 +14065,25 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   return ch;
 }
 
+// v62: a ticket's whole chat as text, oldest first: what each card said (title, text, fields) and every file, up to 1,000 messages
+async function transcriptLines(channel){
+  const all=new Map();let before=null;
+  for(let i=0;i<10;i++){
+    const page=await channel.messages.fetch({limit:100,...(before?{before}:{})}).catch(()=>null);
+    if(!page||!page.size)break;
+    let added=0;for(const m of page.values())if(!all.has(m.id)){all.set(m.id,m);added++;}
+    if(!added||page.size<100)break;
+    before=[...page.values()].reduce((a,m)=>!a||(m.createdTimestamp||0)<(a.createdTimestamp||0)?m:a,null).id;
+  }
+  const flat=s=>String(s||"").replace(/\s+/g," ").trim();
+  return [...all.values()].sort((a,b)=>(a.createdTimestamp||0)-(b.createdTimestamp||0)).map(m=>{
+    const bits=[];
+    if(m.content)bits.push(m.content);
+    for(const e of m.embeds||[]){const d=e.data||e,t=[d.title,d.description,...(d.fields||[]).map(f=>`${f.name}: ${f.value}`)].map(flat).filter(Boolean).join(" | ");if(t)bits.push(`[card] ${t.slice(0,900)}`);}
+    if(m.attachments&&typeof m.attachments.values==="function")for(const a of m.attachments.values())bits.push(`[file] ${a.url||a.name||"attachment"}`);
+    return `[${new Date(m.createdTimestamp||Date.now()).toISOString()}] ${(m.author&&(m.author.tag||m.author.username))||"unknown"}: ${bits.join(" ")||"(no text)"}`;
+  }).join("\n");
+}
 const _closedChannels=new Set();
 async function doCloseTicket(channel,guild,closedBy,reason){
   if(_closedChannels.has(channel.id)){console.log("[doCloseTicket] already closing:",channel.id);return;}
@@ -14059,8 +14093,7 @@ async function doCloseTicket(channel,guild,closedBy,reason){
   const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
   if(tickets[channel.id]){if(tickets[channel.id].status!=="vouched"){tickets[channel.id].status="closed";}tickets[channel.id].closedAt=Date.now();_mem.tickets=tickets;save("tickets",tickets);}
   try{
-    const msgs=await channel.messages.fetch({limit:100});
-    const lines=[...msgs.values()].reverse().map(m=>`[${new Date(m.createdTimestamp).toISOString()}] ${m.author.tag}: ${m.content||"[embed]"}`).join("\n");
+    const lines=await transcriptLines(channel);
     const fname=`transcript-${channel.name}-${Date.now()}.txt`,fpath=`./${fname}`;
     fs.writeFileSync(fpath,lines);
     if(CONFIG.LOG_CHANNEL){const lch=guild.channels.cache.get(CONFIG.LOG_CHANNEL);if(lch)await lch.send({content:`Transcript: **#${channel.name}** closed by ${closedBy.tag}. Reason: ${reason}`,files:[{attachment:fpath,name:fname}]});}
@@ -14076,19 +14109,24 @@ async function doCloseTicket(channel,guild,closedBy,reason){
 async function sendReceiptDM(clientUserId,exchangerId,ticketData,tradeCount,totalVolume,ticketKey){
   try{
     const clientUser=await client.users.fetch(clientUserId).catch(()=>null);
-    if(!clientUser)return;
+    if(!clientUser)return false;
     const tier=getTier(totalVolume),nextT=getNextTier(totalVolume);
     const tradeId=ticketKey?`KV-${String(ticketKey).slice(-6).toUpperCase()}`:`KV-${Date.now().toString(36).toUpperCase()}`;
     const fee=ticketData.feeUSD!=null?ticketData.feeUSD:calcFee(ticketData.amountUSD,ticketData.direction==="receive"?"receive":"send");
     const d=dealOf({...ticketData,feeUSD:fee});
+    const g=client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first()||null;
+    const png=await Promise.race([vouchCardPng(g,{clientId:clientUserId,exchangerId,method:methodLabel(ticketData.method),methodValue:ticketData.method,feeUSD:fee,amountUSD:ticketData.amountUSD,direction:ticketData.direction,coin:ticketData.coin,recvCoin:ticketData.recvCoin||null,at:ticketData.completedAt||Date.now()}).catch(()=>null),
+      new Promise(r=>{const t=setTimeout(()=>r(null),XC.ms);if(t.unref)t.unref();})]);      // (v62: the client's own Exchange Complete picture; the banner when it can't be made)
     await clientUser.send({embeds:[kEmbed("Receipt","ok").setTitle("Exchange Complete")
-      .setDescription(`${dealHead(d)}\n${kLedger([["Receipt ID",tradeId],...dealRows(d,{final:true})])}Your exchange has been verified and completed. This is your official receipt.`)
+      .setDescription(`${dealHead(d)}\n${kLedger([["Receipt ID",tradeId],...dealRows(d,{final:true})])}Your exchange is verified and complete. This is your official receipt.`)
       .addFields(
-        {name:"Date",value:`<t:${Math.floor(Date.now()/1000)}:F>`,inline:true},{name:"Exchanger",value:`<@${exchangerId}>`,inline:true},{name:"​",value:"​",inline:true},
+        {name:"Date",value:`<t:${Math.floor((ticketData.completedAt||Date.now())/1000)}:F>`,inline:true},{name:"Exchanger",value:`<@${exchangerId}>`,inline:true},
         {name:"Your Tier",value:`**${tier.label}**`,inline:true},{name:"Total Exchanges",value:`**${tradeCount}**`,inline:true},{name:"Total Volume",value:`**${fmtUSD(totalVolume)}**`,inline:true},
-        {name:nextT?`Next Tier: ${nextT.label}`:"Max Tier Reached",value:nextT?`${fmtUSD(Math.max(nextT.min-totalVolume,0))} away`:"You're at the top. Thank you.",inline:false},
-      ).setImage(IMG.DEAL).setFooter(kFoot("Keep this receipt for your records")).setTimestamp()]});
-  }catch(e){console.log("[receipt DM]",e.message);}
+        {name:nextT?`Next Tier · ${nextT.label}`:"Top Tier",value:nextT?`${fmtUSD(Math.max(nextT.min-totalVolume,0))} away`:"You're at the top. Thank you.",inline:true},
+      ).setImage(png?"attachment://exchange-complete.png":IMG.DEAL).setFooter(kFoot("Keep this receipt for your records")).setTimestamp()],
+      ...(png?{files:[{attachment:png,name:"exchange-complete.png"}]}:{})});
+    return true;
+  }catch(e){console.log("[receipt DM]",e.message);return false;}
 }
 
 async function completeTrade(interaction,ticket,tickets){
@@ -14130,7 +14168,8 @@ async function completeTrade(interaction,ticket,tickets){
   await handleReferralTrade(interaction.guild,ticket.userId,ticket.amountUSD);
   if(state.feedEnabled&&state.feedChannel){try{const feedCh=interaction.guild.channels.cache.get(state.feedChannel);if(feedCh){await feedCh.send(`**${dealOf(ticket).hero}**  ·  just now`);}}catch{}}
   try{const _vol=getUserVolume(ticket.userId);console.log(`[tierRole] userId=${ticket.userId} volume=${_vol}`);await applyTierRole(interaction.guild,ticket.userId,_vol);}catch(e){console.log("[tierRole error]",e.message);}
-  try{const volume=getUserVolume(ticket.userId);await sendReceiptDM(ticket.userId,interaction.user.id,ticket,getUserDealCount(ticket.userId),volume,ticketKey);}catch{}
+  let _receipt=false;
+  try{const volume=getUserVolume(ticket.userId);_receipt=await sendReceiptDM(ticket.userId,ticket.completedBy||interaction.user.id,ticket,getUserDealCount(ticket.userId),volume,ticketKey);}catch{}
   // Completion — 90s window to go vouch in the vouch channel, then auto-close.
   let _vouchPosted=false;
   const _postOnce=async()=>{
@@ -14147,7 +14186,9 @@ async function completeTrade(interaction,ticket,tickets){
   );
   const _vPrompt=kEmbed("Ticket","ok")
     .setTitle(`Exchange Complete`)
-    .setDescription(`<@${ticket.userId}> — thanks for exchanging with Konvert! Please leave a vouch in <#${VOUCH_POST_CHANNEL}>.`)
+    .setDescription([kHero(dealOf(ticket).hero),kNote(`Thanks for trading with Konvert, <@${ticket.userId}>.`),"",
+      _receipt?"Your receipt is in your DMs.":"Your receipt couldn't be sent because your DMs are closed. Type `/myexchanges` any time to see your exchanges.",
+      `A quick vouch in <#${VOUCH_POST_CHANNEL}> helps others trade safely.`].join("\n"))
     .setFooter(kFoot("This ticket closes in 90 seconds"));
   // Post publicly so the client actually sees it (btn_done defers ephemerally)
   await interaction.channel.send({content:`<@${ticket.userId}>`,embeds:[_vPrompt],components:[_vRow]}).catch(()=>{});
@@ -16969,7 +17010,7 @@ This is active immediately and persists until revoked or the bot restarts.
       if(interaction.customId==="select_method"){
         const _vals=interaction.values||[],_picked=TICKET_ONE?pickedMethods(_vals).slice(0,1):pickedMethods(_vals),method=(_vals.length===1&&_vals[0]==="crypto")?"crypto":_picked[0];
         if(!method)return interaction.update({embeds:[step1Embed()],components:methodPickRows()});
-        if(method==="crypto"){const c2cCoins=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","MATIC","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","NEAR","ARB","OP","CAKE","INJ","RUNE","KAVA"];const coinOpts=c2cCoins.map(c=>new StringSelectMenuOptionBuilder().setLabel(c).setValue(c).setDescription(`Exchange ${c}`));return interaction.update({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor(kAuthor()).setTitle(`Step 2 · Crypto to Crypto`).setDescription(`Select the coin you are **sending** and the coin you want to **receive** below.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"))],components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_send").setPlaceholder("Select coin you are SENDING...").addOptions(coinOpts)),new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_recv").setPlaceholder("Select coin you want to RECEIVE...").addOptions(coinOpts))]});}
+        if(method==="crypto"){const c2cCoins=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","POL","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","NEAR","ARB","OP","CAKE","INJ","RUNE","KAVA"];const coinOpts=c2cCoins.map(c=>new StringSelectMenuOptionBuilder().setLabel(c).setValue(c).setDescription(`Exchange ${c}`));return interaction.update({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor(kAuthor()).setTitle(`Step 2 · Crypto to Crypto`).setDescription(`Select the coin you are **sending** and the coin you want to **receive** below.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"))],components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_send").setPlaceholder("Select coin you are SENDING...").addOptions(coinOpts)),new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_recv").setPlaceholder("Select coin you want to RECEIVE...").addOptions(coinOpts))]});}
         return interaction.update({embeds:[step2Embed(_picked)],components:step2Rows(_picked)});
       }
       if(interaction.customId==="sel_claimmethod"){await claimTicket(interaction,{method:interaction.values[0],fromPicker:true});return;}
