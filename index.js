@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v62";
+const BOT_VERSION="v63";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -233,7 +233,7 @@ const SWAP_TIERS=[
   // Konvert Swap makes these four itself and keeps their ids in its own database: here they are found by the name it gives them
   {min:250000,id:null,name:"Eclipse"},{min:500000,id:null,name:"Nova"},{min:750000,id:null,name:"Void"},{min:1000000,id:null,name:"Infinity"},
 ];
-let TIER_ORDER_APPLY=false;                               // v63a: look and log only
+let TIER_ORDER_APPLY=true;                                // v63a looked first (the real layout is in the v63 notes); v63 puts it in order
 // The name Konvert Swap gives a tier role it makes: written like its Zenith role ("C2C Zenith {$100,000}" gives "C2C Eclipse {$250,000}"), the same rule as its tierRoleName
 function swapTierName(t,zen){
   const name=String((zen&&zen.name)||"");
@@ -256,19 +256,28 @@ function tierLadder(guild){
   }
   return {ladder:out,skipped};
 }
-// What the fair order would change: the tier roles as they stand now (highest first), as they should stand, and the moves between the two
-function tierOrderPlan(guild){
+// What the fair order would change: the tier roles as they stand now (highest first), as they should stand, and the moves between the two.
+// block = also make the ladder one piece: a role that sits between two tier roles (not a bot's own role) goes just above the ladder, the order of
+// those roles among themselves unchanged. Done once (an owner may place a role there on purpose later); after that only the tier order is kept.
+function tierOrderPlan(guild,{block=false}={}){
   const {ladder,skipped}=tierLadder(guild);
   const now=[...ladder].sort((a,b)=>b.role.comparePositionTo(a.role));
   const want=[...now].sort((a,b)=>b.min-a.min);           // a stable sort: equal amounts keep the order they have now
-  const slots=now.map(x=>x.role.rawPosition);
-  const shared=new Set(slots).size!==slots.length;         // two tier roles on one number: Discord then orders them by id, and a swap of numbers could do nothing
-  const moves=shared?[]:want.map((x,i)=>({x,position:slots[i]})).filter(m=>m.x.role.rawPosition!==m.position);
+  let roles=now.map(x=>x.role),target=want.map(x=>x.role),inside=[];
+  if(block&&now.length>1){
+    const all=[...guild.roles.cache.values()].sort((a,b)=>b.comparePositionTo(a)),ids=new Set(roles.map(r=>r.id));
+    const region=all.slice(all.indexOf(now[0].role),all.indexOf(now[now.length-1].role)+1);
+    const mid=region.filter(r=>!ids.has(r.id));
+    if(mid.length&&!mid.some(r=>r.managed)){inside=mid;roles=region;target=[...mid,...target];}
+  }
+  const slots=roles.map(r=>r.rawPosition);
+  const shared=new Set(slots).size!==slots.length;         // two roles on one number: Discord then orders them by id, and a swap of numbers could do nothing
+  const moves=shared?[]:target.map((role,i)=>({role,position:slots[i]})).filter(m=>m.role.rawPosition!==m.position);
   const me=guild.members.me,top=me&&me.roles?me.roles.highest:null;
-  const above=top?ladder.filter(x=>x.role.comparePositionTo(top)>=0):ladder;
-  return {now,want,slots,moves,shared,above,skipped,canManage:!!(me&&me.permissions&&me.permissions.has(PermissionFlagsBits.ManageRoles))};
+  const above=top?roles.filter(r=>r.comparePositionTo(top)>=0):roles;
+  return {now,want,inside,moves,shared,above,skipped,canManage:!!(me&&me.permissions&&me.permissions.has(PermissionFlagsBits.ManageRoles))};
 }
-async function tierOrderRun(guild,{dump=false,apply=TIER_ORDER_APPLY,why="start"}={}){
+async function tierOrderRun(guild,{dump=false,apply=TIER_ORDER_APPLY,why="start",block}={}){
   await guild.roles.fetch().catch(()=>{});
   if(dump){
     const me=guild.members.me,tier=new Map(tierLadder(guild).ladder.map(x=>[x.role.id,x]));
@@ -278,20 +287,25 @@ async function tierOrderRun(guild,{dump=false,apply=TIER_ORDER_APPLY,why="start"
       console.log(`[roles] p${r.rawPosition} ${r.id} "${r.name}" ${r.hoist?"hoist ":""}#${(r.color||0).toString(16).padStart(6,"0")} ${r.managed?`managed${r.tags&&r.tags.botId?":bot "+r.tags.botId:""} `:""}${r.icon||r.unicodeEmoji?"icon ":""}n${r.members.size}${t?` <= ${t.label} $${t.min}`:""}`);
     }
   }
-  const p=tierOrderPlan(guild);
+  if(block===undefined)block=!(await dbGet("konvert_tier_block").catch(()=>null));
+  const p=tierOrderPlan(guild,{block});
   const line=a=>a.map(x=>`${x.label} $${x.min}`).join(" > ");
   console.log(`[roles] tier ladder now: ${line(p.now)}`);
   if(p.skipped.length)console.log(`[roles] not on the ladder: ${p.skipped.join("; ")}`);
-  if(!p.moves.length){console.log(p.shared?"[roles] two tier roles share one place, nothing moved":"[roles] tier ladder is already in fair order");return {ok:true,moved:0,plan:p};}
-  console.log(`[roles] fair order: ${line(p.want)} (${p.moves.length} to move${apply?"":", look only"})`);
+  if(!p.moves.length){
+    if(block&&apply&&!p.shared)await dbSet("konvert_tier_block",{at:Date.now(),moved:0}).catch(()=>{});
+    console.log(p.shared?"[roles] two roles share one place, nothing moved":"[roles] tier ladder is already in fair order");return {ok:true,moved:0,plan:p};
+  }
+  console.log(`[roles] fair order: ${line(p.want)}${p.inside.length?` · just above it: ${p.inside.map(r=>r.name).join(", ")}`:""} (${p.moves.length} to move${apply?"":", look only"})`);
   if(!apply)return {ok:true,moved:0,plan:p,dry:true};
   if(!p.canManage)return {ok:false,why:"the bot has no Manage Roles permission",plan:p};
-  if(p.above.length)return {ok:false,why:`the bot's own role is not above ${p.above.map(x=>x.label).join(", ")}`,plan:p};
-  await guild.roles.setPositions(p.moves.map(m=>({role:m.x.role.id,position:m.position})));
+  if(p.above.length)return {ok:false,why:`the bot's own role is not above ${p.above.map(r=>r.name).join(", ")}`,plan:p};
+  await guild.roles.setPositions(p.moves.map(m=>({role:m.role.id,position:m.position})));
+  if(block)await dbSet("konvert_tier_block",{at:Date.now(),moved:p.moves.length,inside:p.inside.map(r=>r.id)}).catch(()=>{});
   await guild.roles.fetch().catch(()=>{});
   const after=tierOrderPlan(guild);
-  console.log(`[roles] moved ${p.moves.length} tier roles (${why}). Now: ${line(after.now)}${after.moves.length?` | still ${after.moves.length} out of order`:""}`);
-  return {ok:!after.moves.length,moved:p.moves.length,plan:after};
+  console.log(`[roles] moved ${p.moves.length} roles (${why}). Now: ${line(after.now)}${after.moves.length?` | still ${after.moves.length} out of order`:""}`);
+  return {ok:!after.moves.length,moved:p.moves.length,inside:p.inside,plan:after};
 }
 function progressBar(cur,min,max,len=12){
   if(max<=min)return "\u2593".repeat(len)+" MAX";
@@ -3595,15 +3609,22 @@ function mmNamedGone(ticket,list){
   return {missing,alive:(list||[]).some(a=>a.mine),paused:missing.some(m=>m.why==="gas"||m.why==="check")};
 }
 const mmPickNote=g=>g?`${g.missing.map(m=>`**${m.label}** ${m.why==="gas"?"is paused for a moment (J was alerted).":m.why==="check"?"can't be checked right now (J was alerted).":"isn't offered by the bot."}`).join("\n")}\nPick what you both agreed on, or ask for J in the dropdown.`:"";
-// v35: every option reads "MM for SOL" · "MM for USDT-Solana" and wears the coin's logo (a stablecoin's logo carries its network). No second line of text under it.
+// v63: every option says the coin and the network it is sent on, with the coin's logo (a stablecoin's logo carries its network): "USDT · BSC (BEP20)",
+// and under it what it is and how the payout goes: "Tether token, not BNB · auto payout" (the mix-up that loses money) or "Native coin · payout by J".
+// The ticket's coin first, then coins, then stablecoins.
+const MM_COIN_WORD={BTC:"Bitcoin",ETH:"Ethereum",SOL:"Solana",BNB:"BNB",LTC:"Litecoin",USDT:"Tether",USDC:"USD Coin",POL:"Polygon",AVAX:"Avalanche"};
+function mmPickOption(a){
+  const net=a.contract?(MM_NET_NAME[a.chain]||MM_CHAINS[a.chain].name):MM_CHAINS[a.chain].name,word=MM_COIN_WORD[a.coin]||a.coin;
+  const desc=`${a.contract?`${word} token, not ${MM_CHAINS[a.chain].native}`:"Native coin"}  ·  ${mmAutoOf(a)?"auto payout":"payout by J"}`;
+  const o=new StringSelectMenuOptionBuilder().setLabel(`${a.coin}  ·  ${net}`.slice(0,100)).setDescription(desc.slice(0,100)).setValue(a.coin+":"+a.chain),em=mmEmoOf(a);
+  if(em)o.setEmoji(em);
+  return o;
+}
 function mmPickSelect(list,owner,placeholder){
-  const opts=list.slice(0,owner?24:25).map(a=>{
-    const o=new StringSelectMenuOptionBuilder().setLabel(mmPickMM(a).slice(0,100)).setValue(a.coin+":"+a.chain),em=mmEmoOf(a);
-    if(em)o.setEmoji(em);
-    return o;
-  });
-  if(owner)opts.push(new StringSelectMenuOptionBuilder().setLabel("J takes this exchange").setValue("owner:owner"));
-  return new StringSelectMenuBuilder().setCustomId("mm_pickm").setPlaceholder(placeholder||"Start from dropdown").addOptions(opts);
+  const mine=list.filter(a=>a.mine),rest=list.filter(a=>!a.mine),sorted=[...mine,...rest.filter(a=>!a.contract),...rest.filter(a=>!!a.contract)];      // (the ticket's own coin stays first)
+  const opts=sorted.slice(0,owner?24:25).map(mmPickOption);
+  if(owner)opts.push(new StringSelectMenuOptionBuilder().setLabel("J takes this exchange").setDescription("J handles this deal himself").setValue("owner:owner"));
+  return new StringSelectMenuBuilder().setCustomId("mm_pickm").setPlaceholder(placeholder||"Choose the coin and network").addOptions(opts);
 }
 // v32: the coin picker is one short card. The deal on top, the ticket's coin as buttons (a stablecoin says its network on the button), every other coin in the dropdown.
 // (The v21 to v31 picker was a tall card with a Start button on every row: cards of that kind that are still in a ticket keep working until their step is over.)
@@ -5560,16 +5581,19 @@ function mmCardRows(e){
 const MM_CARD_RETRY_MS=800,MM_CARD_REPOST_MS=10*60*1000,_mmCardRepost=new Map();
 async function mmPostCard(channel,e,opts){
   opts=opts||{};
-  const qr=e.flow&&e.state==="await"&&e.address?await mmQr(e.address):null;
-  const payload={embeds:[mmCardEmbed(e,opts.note,!!qr)],components:mmCardRows(e)};
-  if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
+  const wait=!!(e.flow&&e.state==="await"&&e.address);
+  const pic=wait?await mmDepositPng(e):null,qr=wait&&!pic?await mmQr(e.address):null;      // v63: the deposit picture (QR, logo, amount, network, address); without it the small QR as before
+  const emb=mmCardEmbed(e,opts.note,!!qr);if(pic)emb.setImage("attachment://mm-deposit.png");
+  const payload={embeds:[emb],components:mmCardRows(e)};
+  if(pic)payload.files=[new AttachmentBuilder(pic,{name:"mm-deposit.png"})];
+  else if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
   const ping=(opts.ping||[]).filter(Boolean);                                       // (v60: a deal that waits for a new exchanger has no receiver to ping)
   if(ping.length){payload.content=ping.map(u=>`<@${u}>`).join(" ");payload.allowedMentions={users:ping};}
   const found=e.cardId?await mmCardOf(channel,e.cardId):null,old=found||null;       // (v31: null = the card is gone · undefined = Discord could not be asked just now)
   if(found===undefined&&!opts.fresh)return null;                                    // v31: no second card is posted next to one that may be there. The next update tries again.
   if(opts.edit&&!old)return null;                                                   // v31: an update that must never become a new message (the amount worked out again)
   if(old&&!opts.fresh){
-    const ed=()=>old.edit(e.flow?{...payload,attachments:[]}:payload).then(()=>true).catch(()=>false);      // (a card from the flow carries its QR only while it waits for the payment)
+    const ed=()=>old.edit(e.flow?{...payload,attachments:[]}:payload).then(()=>true).catch(()=>false);      // (a card from the flow carries its picture or QR only while it waits for the payment)
     if(await ed())return old;
     if(opts.edit)return null;
     await new Promise(r=>setTimeout(r,MM_CARD_RETRY_MS));
@@ -13907,6 +13931,76 @@ async function exchangeCardPng(d){
   });
   return cv.encode("png",PRICE_PNG);
 }
+// ── v63: the middleman's deposit picture ──────────────────────────────────────────────────────────────────────────────────
+// While a deal waits for the payment, its card carries a picture in the same style as the Exchange Complete card (assets/mm-card.png: that design with
+// the frame left empty): a QR code of the deposit address, the coin's logo, the amount to send, the network and the address. Every figure on it is the
+// one the card's text says (the same functions make both), and the QR holds the address only. The text stays the place to copy from.
+// No drawing library: the card keeps its small QR code instead, as before.
+const MMP={W:1672,H:941,qr:{x:128,y:478,s:268,pad:16},div:{x:436,y0:500,y1:724,w:2.6,color:"#b4bed1"},col:{x:484,r:1540},
+  label:{wt:600,px:26,ls:3.5,y:532,color:"#b5bfd4"},amount:{wt:700,px:84,min:52,ls:-2,y:622,color:"#ffffff"},usd:{wt:400,px:44,color:"#b5bfd4"},logo:{s:72,y:562},
+  net:{wt:600,px:34,y:682,label:"#b5bfd4",value:"#ffffff"},addr:{wt:600,px:30,min:18,y:738,edge:"#ffffff",mid:"#8f98ad",label:"#b5bfd4"},
+  foot:{wt:600,px:25,ls:3.5,y:865,color:"#a6aec4",dot:"#8c2fed",r:4.5,gap:28,cx:836}};
+let _mmpBase=null;const _mmpCache=new Map(),_mmpLogo=new Map();
+async function mmDepositPng(e){
+  try{
+    const lib=priceLib();if(!lib||!e||!e.address||!e.needRaw)return null;
+    if(_qrLib===undefined){try{_qrLib=require("qrcode");}catch{_qrLib=null;}}
+    if(!_qrLib||typeof _qrLib.create!=="function")return null;
+    const exact=mmRivals(e).length>0,shown=mmMoney(e,e.needRaw),m=/^(.*) \((\$[^)]*)\)$/.exec(shown);
+    const amountT=exact?`${mmFmtUnits(e.needRaw,e.decimals,e.dp)} ${e.coin}`:(m?m[1]:shown),usdT=exact?(e.usd>0?fmtUSD(e.usd):""):(m?m[2]:"");
+    const chain=MM_CHAINS[e.chain]||{name:String(e.chain||"")},netT=e.contract?(MM_NET_NAME[e.chain]||chain.name):chain.name;
+    const key=[e.id,e.address,amountT,usdT,netT].join("|");
+    if(_mmpCache.has(key))return _mmpCache.get(key);
+    if(!_mmpBase)_mmpBase=await lib.loadImage(fs.readFileSync(path.join(__dirname,"assets","mm-card.png")));
+    const cv=lib.createCanvas(MMP.W,MMP.H),ctx=cv.getContext("2d");
+    ctx.drawImage(_mmpBase,0,0,MMP.W,MMP.H);
+    ctx.textBaseline="alphabetic";ctx.textAlign="left";
+    const set=(wt,px,ls)=>{ctx.font=`${wt} ${px}px KxInter${wt}`;ctx.letterSpacing=`${ls||0}px`;};
+    const width=(t,wt,px,ls)=>{set(wt,px,ls);return ctx.measureText(t).width-(ls&&t.length?ls:0);};
+    const put=(t,wt,px,ls,x,y,color)=>{set(wt,px,ls);ctx.fillStyle=color;ctx.fillText(t,x,y);return x+width(t,wt,px,ls);};
+    const round=(x,y,w,h,r)=>{ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();};
+    // the QR code: dark squares on a white tile, the address and nothing else
+    const Q=MMP.qr,qm=_qrLib.create(String(e.address),{errorCorrectionLevel:"M"}).modules,n=qm.size,cell=Math.floor((Q.s-2*Q.pad)/n),off=Math.round((Q.s-cell*n)/2);
+    ctx.fillStyle="#ffffff";round(Q.x,Q.y,Q.s,Q.s,22);ctx.fill();
+    ctx.fillStyle="#0b0a1a";
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qm.get(r,c))ctx.fillRect(Q.x+off+c*cell,Q.y+off+r*cell,cell,cell);
+    ctx.lineCap="round";ctx.lineWidth=MMP.div.w;ctx.strokeStyle=MMP.div.color;ctx.beginPath();ctx.moveTo(MMP.div.x,MMP.div.y0);ctx.lineTo(MMP.div.x,MMP.div.y1);ctx.stroke();
+    const X=MMP.col.x,R=MMP.col.r;
+    put("SEND EXACTLY",MMP.label.wt,MMP.label.px,MMP.label.ls,X,MMP.label.y,MMP.label.color);
+    // the coin's logo (the files in assets/coins; a stablecoin's carries its network), then the amount and what it is worth, smaller when long
+    let ax=X;
+    const lk=mmEmoKey(e);
+    if(!_mmpLogo.has(lk)){const b=mmEmoPng(lk);_mmpLogo.set(lk,b?await lib.loadImage(b).catch(()=>null):null);}
+    const logo=_mmpLogo.get(lk);
+    if(logo){ctx.drawImage(logo,X,MMP.logo.y,MMP.logo.s,MMP.logo.s);ax=X+MMP.logo.s+22;}
+    let apx=MMP.amount.px,upx=MMP.usd.px;
+    const fits=()=>width(amountT,MMP.amount.wt,apx,MMP.amount.ls)+(usdT?18+width(`(${usdT})`,MMP.usd.wt,upx):0)<=R-ax;
+    while(!fits()&&apx>MMP.amount.min){apx-=2;upx=Math.max(28,Math.round(MMP.usd.px*apx/MMP.amount.px));}
+    const shiftY=Math.round((MMP.amount.px-apx)*0.35);
+    const aEnd=put(amountT,MMP.amount.wt,apx,MMP.amount.ls,ax,MMP.amount.y-shiftY,MMP.amount.color);
+    if(usdT&&fits())put(`(${usdT})`,MMP.usd.wt,upx,0,aEnd+18,MMP.amount.y-shiftY,MMP.usd.color);
+    // the network
+    const nx=put("Network  ",MMP.net.wt,MMP.net.px,0,X,MMP.net.y,MMP.net.label);
+    put(netT,MMP.net.wt,MMP.net.px,0,nx,MMP.net.y,MMP.net.value);
+    // the address: the first and last six characters bright (what people check), the middle quieter; smaller when long
+    const A=String(e.address),head=A.slice(0,6),tail=A.length>12?A.slice(-6):"",mid=A.slice(6,A.length-tail.length);
+    const toW=px=>width("To  ",MMP.addr.wt,px);
+    let px=MMP.addr.px;while(px>MMP.addr.min&&toW(px)+width(A,MMP.addr.wt,px)>R-X)px-=1;
+    let x=put("To  ",MMP.addr.wt,px,0,X,MMP.addr.y,MMP.addr.label);
+    x=put(head,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.edge);x=put(mid,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.mid);put(tail,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.edge);
+    // the line under the card: KONVERT MIDDLEMAN • MM-0069 • DETECTED AUTOMATICALLY
+    const F=MMP.foot,bits=["KONVERT MIDDLEMAN",String(e.id||"").toUpperCase(),"DETECTED AUTOMATICALLY"].filter(Boolean),ws=bits.map(b=>width(b,F.wt,F.px,F.ls));
+    let fx=F.cx-(ws.reduce((s,w)=>s+w,0)+(bits.length-1)*(2*F.gap+2*F.r))/2;
+    bits.forEach((b,i)=>{
+      put(b,F.wt,F.px,F.ls,fx,F.y,F.color);fx+=ws[i];
+      if(i<bits.length-1){fx+=F.gap+F.r;ctx.beginPath();ctx.arc(fx,F.y-9,F.r,0,Math.PI*2);ctx.fillStyle=F.dot;ctx.fill();fx+=F.r+F.gap;}
+    });
+    const png=await cv.encode("png",PRICE_PNG);
+    if(_mmpCache.size>=60)_mmpCache.delete(_mmpCache.keys().next().value);
+    _mmpCache.set(key,png);
+    return png;
+  }catch(err){console.log("[mm] deposit picture could not be drawn:",String(err&&err.message||err).slice(0,160));return null;}
+}
 // What one completed exchange looks like on the card
 async function vouchCardPng(guild,data){
   const d=dealOf({method:data.methodValue||data.method,direction:data.direction,coin:data.coin,recvCoin:data.recvCoin,amountUSD:data.amountUSD,feeUSD:data.feeUSD});
@@ -13917,15 +14011,21 @@ async function postVouch(guild,data){
   if(!CONFIG.VOUCH_CHANNEL){console.error("postVouch: VOUCH_CHANNEL_ID not set");return;}
   const ch=guild.channels.cache.get(CONFIG.VOUCH_CHANNEL);
   if(!ch){console.error("postVouch: channel not found:",CONFIG.VOUCH_CHANNEL);return;}
-  try{                                                                // v61: the picture; a review (from /vouch) goes with it as a quote
+  // v63: the client and the exchanger are both pinged (only those two: never everyone, never a role)
+  const ids=[...new Set([data.clientId,data.exchangerId].map(x=>String(x||"")).filter(x=>/^\d{15,25}$/.test(x)))];
+  const ping={...(ids.length?{content:ids.map(id=>`<@${id}>`).join(" ")}:{}),allowedMentions:{parse:[],users:ids}};
+  try{                                                                // v61: the picture · v63: inside a Konvert card; a review (from /vouch) is its quote
     const png=await Promise.race([vouchCardPng(guild,data),new Promise(r=>{const t=setTimeout(()=>r(null),XC.ms);if(t.unref)t.unref();})]);
     if(png){
       const review=data.message?String(data.message).replace(/\s+/g," ").trim().slice(0,300):"";
-      await ch.send({...(review?{content:`> ${review}`}:{}),files:[{attachment:png,name:"exchange-complete.png"}],allowedMentions:{parse:[]}});
+      const e=new EmbedBuilder().setColor(UI.brand).setAuthor(kAuthor("Verified Exchange")).setImage("attachment://exchange-complete.png")
+        .setFooter(kFoot(data.rating&&data.rating<5?`Rated ${data.rating}/5`:"Completed")).setTimestamp(new Date(Number(data.at)||Date.now()));
+      if(review)e.setDescription(`> ${review}`);
+      await ch.send({...ping,embeds:[e],files:[{attachment:png,name:"exchange-complete.png"}]});
       return;
     }
   }catch(e){console.log("[vouch] the picture could not be posted, the embed is used:",String(e&&e.message||e).slice(0,160));}
-  try{await ch.send({embeds:[buildDealEmbed(data)]});}catch(e){console.error("postVouch error:",e.message);}
+  try{await ch.send({...ping,embeds:[buildDealEmbed(data)]});}catch(e){console.error("postVouch error:",e.message);}
 }
 
 // ── Who can see a ticket ─────────────────────────────────────
@@ -14627,6 +14727,7 @@ const OP_HELP=[
   "**Server**",
   "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
   "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
+  "`$tierroles` · put the Exchange and Swap tier roles in fair order by dollar amount (the bot also checks it at start-up and every 6 hours)",
 ].join("\n");
 async function opPanel(uid){
   const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id),now=Date.now();
@@ -14685,7 +14786,7 @@ async function opInteraction(i){
   }finally{_opBusy.delete(key);}
 }
 async function bizCommand(message){
-  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts)(?:\s+(\S+))?\s*$/i.exec(raw);
+  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles)(?:\s+(\S+))?\s*$/i.exec(raw);
   if(!m)return false;
   const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
   if(!isOwner(message.author.id,message.member))return false;
@@ -14701,6 +14802,16 @@ async function bizCommand(message){
       r.failed?`${r.failed} could not be changed (the bot's log says why).`:"",
       r.kept.length?`Left alone: ${r.kept.join("; ")}.`:"",
     ].filter(Boolean).join("\n");
+    if(inServer)message.delete().catch(()=>{});
+    if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}
+    return true;
+  }
+  if(cmd==="tierroles"){                                                // v63: the tier roles of Exchange and Swap on one fair ladder, checked and fixed now
+    const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
+    const r=await tierOrderRun(g,{apply:true,why:"$tierroles"}).catch(e=>({ok:false,why:e.message}));
+    const p=r.plan,lad=p?p.now.map(x=>`${x.label} $${x.min.toLocaleString("en-US")}`).join(" > "):"";
+    const txt=[r.ok?(r.moved?`Moved ${r.moved} roles. The tier ladder is in fair order now, by dollar amount.`:"The tier ladder is already in fair order, by dollar amount."):`Not changed: ${r.why}.`,
+      lad?`Highest first: ${lad}`:"",p&&p.skipped.length?`Not on the ladder: ${p.skipped.join("; ")}.`:""].filter(Boolean).join("\n").slice(0,1900);
     if(inServer)message.delete().catch(()=>{});
     if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}
     return true;
@@ -15805,7 +15916,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -16479,9 +16590,14 @@ Deleting in 10 seconds.`)
           .setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Estimate only  ·  Final rate confirmed in your ticket"}).setTimestamp()]});
       }
 
-      if(cmd==="tierlist"){
-        const lines=TIERS.map(t=>`**${t.label}** \u2014 $${t.min.toLocaleString()}+${t.min>=7000?"  \u00B7  VIP":""}`).join("\n");
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Client Tiers",iconURL:IMG.LOGO}).setTitle("Client Tier Ranks").setDescription("Earn your tier by exchanging volume on Konvert. Tiers are auto-assigned after every exchange. All tiers from Godly Client and above receive a **0.75% VIP fee discount**.\n\u200b").addFields({name:"All Tiers",value:lines,inline:false}).setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Tiers auto-assigned after every exchange"}).setTimestamp()],ephemeral:false});
+      if(cmd==="tierlist"){                                              // v63: the house style, the ladder as one table, and how it sits next to Konvert Swap's tiers
+        const rows=TIERS.map(t=>[t.label,`$${t.min.toLocaleString("en-US")}${t.min?"+":""}${t.min>=7000?"  VIP":"     "}`]);
+        const e=kEmbed("Client Tiers").setTitle("Client Tier Ranks")
+          .setDescription([`Every exchange counts toward your tier, and the role is given automatically after each one. **Godly Client** and above get a **0.75% VIP fee discount**.`,
+            kLedger(rows,34).trimEnd(),
+            kNote("Konvert Swap's tiers share the same ladder on the server, by amount: whichever of your tiers is bigger shows first.")].join("\n\n"))
+          .setImage(IMG.BANNER).setFooter(kFoot("Tiers are given after every exchange")).setTimestamp();
+        return interaction.reply({embeds:[e],ephemeral:false});
       }
 
       if(cmd==="claimtag"){
@@ -17907,7 +18023,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
-    setTimeout(()=>tierOrderRun(guild,{dump:true}).catch(e=>console.log("[roles]",e.message)),30*1000);
+    setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
     // v46: the Ticket Closer role: found (or made, once) and given its place in every ticket that is open now
     setTimeout(()=>closerEnsure(guild).catch(e=>console.log("[closer]",e&&e.message)),26*1000);
