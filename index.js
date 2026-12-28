@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v65b";
+const BOT_VERSION="v65c";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14526,7 +14526,7 @@ function exTable(from=0,to=Infinity,rows){
 const _exGone=new Map();
 async function exMember(guild,id){
   const hit=guild.members.cache.get(id);if(hit)return hit;
-  if((_exGone.get(id)||0)>Date.now()-30*60000)return null;
+  if((_exGone.get(id)||0)>Date.now()-24*3600000)return null;                   // (somebody who comes back is in the cache at once)
   const m=await guild.members.fetch(id).catch(()=>null);if(!m)_exGone.set(id,Date.now());else _exGone.delete(id);
   return m;
 }
@@ -18588,8 +18588,8 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
-    setTimeout(()=>boardTick(guild).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
-    setTimeout(async()=>{try{const sm=await dbGet(EX_SAME_KEY).catch(()=>null);if(sm&&typeof sm==="object"){_exSame=sm;_exL=null;}exLog();if(!(await dbGet("konvert_exaudit2").catch(()=>null))){for(const x of await exAuditLines(guild))if(x)console.log("[exaudit] "+x);await dbSet("konvert_exaudit2",{at:Date.now()});}}catch(e){console.log("[exchangers]",e.message);}},36*1000);      // v65
+    setTimeout(()=>boardTick(guild).then(r=>{const c=r&&_board?guild.channels.cache.get(_board.channelId):null;if(c)console.log(`[board] is in #${c.name}${c.permissionsFor(guild.roles.everyone).has(PermissionFlagsBits.ViewChannel)?"":" (not everyone can see that channel)"}`);}).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
+    setTimeout(async()=>{try{const sm=await dbGet(EX_SAME_KEY).catch(()=>null);if(sm&&typeof sm==="object"){_exSame=sm;_exL=null;}exLog();await exRanking(guild);}catch(e){console.log("[exchangers]",e.message);}},36*1000);      // v65
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
