@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v63";
+const BOT_VERSION="v64";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -4453,6 +4453,7 @@ const mmHero5=h=>MM_V5()?String(h).replace(/(\$[\d,]+\.\d{2}) (?=(?:SOL|ETH|BNB|
 
 // ── the coin logos: files in this repository (assets/coins), served by GitHub like the banner. USDT and USDC wear the badge of their network ──
 const MM_LOGO_BASE="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/coins/",MM_LOGO_V=1;
+const MM_VAULT=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/vault/${k}.gif?v=1`;      // v64: the vault locks (secured) and opens (released, refunded)
 const MM_LOGO_SET=new Set(["btc","eth","sol","bnb","ltc","usdt-eth","usdt-bsc","usdt-sol","usdc-eth","usdc-bsc","usdc-sol"]);
 function mmLogoUrl(coin,chain){
   const c=String(coin||"").toLowerCase(),k=(c==="usdt"||c==="usdc")&&chain?`${c}-${chain}`:c;
@@ -4636,6 +4637,7 @@ function mmCardV21(e,note,qr){
       B.push(`${Rx} sent ${mmPayLine(e)}.`,`${Dx}, check your ${mmCheckWhere(e)}. Got it? Press **Release Funds**.`,kNote(`${held} is held.`));
     }else{
       emb=mmEmb(e,"ok","Funds Secured");
+      if(!e.dispute&&!mmFrozenFor(e))emb.setImage(MM_VAULT("secured"));
       B.push(kHero(`${held} held`),`${Rx}, send ${mmPayLine(e)} to ${Dx}, then press **I Sent The Payment**.`);
     }
     if(e.accepted)B.push(kNote(`<@${e.accepted.by}> accepted the shortfall.`));
@@ -4656,7 +4658,7 @@ function mmCardV21(e,note,qr){
     }
   }else if(e.state==="released"||e.state==="refunded"){
     const refund=e.state==="refunded";
-    emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released");
+    emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released").setImage(MM_VAULT(refund?"refunded":"released"));
     B.push(kHero(`${mmMoney(e,o.sentRaw||o.amountRaw||e.gotRaw||"0")} ${refund?"refunded":"released"}`),`${mmDestText(e,refund)}${o.txid?`  ·  ${mmTxLink(e,o.txid)}`:""}`);
   }else if(e.state==="cancelled"){
     emb=mmEmb(e,"mute","Deal Cancelled");
@@ -10242,7 +10244,7 @@ async function claimTicket(interaction,opts={}){
   };
   if(needsMm)payload.components=MM_AUTO?[]:[mmConfirmRow()];
   else payload.components=[new ActionRowBuilder().addComponents(kBtn("mm_start","Use Middleman",ButtonStyle.Secondary))];     // the client or the exchanger (an owner too) can ask for the built-in middleman any time
-  const sent=await ch.send(payload).catch(()=>null);
+  const sent=await sendBadged(ch,payload,interaction.member);          // v64: with the exchanger's badge
   if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
   if(needsMm&&MM_AUTO){                                             // a required middleman starts by itself: nobody confirms or chooses anything
     delete ticket.mmWanted;_mem.tickets=tickets;save("tickets",tickets);
@@ -10279,7 +10281,7 @@ async function confirmMiddleman(interaction){
     return interaction.followUp({content:"Couldn't unlock the exchanger (permission update failed). Press the button again.",flags:64}).catch(()=>{});
   }
   _mem.tickets=tickets;save("tickets",tickets);
-  await interaction.editReply({embeds:[buildClaimEmbed(ticket,"mmConfirmed")],components:[]}).catch(()=>{});
+  await interaction.editReply({embeds:[buildClaimEmbed(ticket,"mmConfirmed")],components:[],attachments:[]}).catch(()=>{});
   await refreshPanel(ch,ticket);
   await ch.send({content:`<@${ticket.claimedBy}> The client confirmed the middleman — you can chat now.`,allowedMentions:{users:[ticket.claimedBy]}}).catch(()=>{});
   await mmStartSafe(ch,ticket,interaction.user.id,"client confirmed");      // the built-in server middleman bot starts the setup (an owner steps in for anything it does not hold)
@@ -10312,7 +10314,7 @@ async function forceMiddleman(ch,owner,guild){
   if(q)await q.edit({components:[]}).catch(()=>{});
   if(wasPending)await ch.permissionOverwrites.edit(t.claimedBy,_CLAIM_PERMS,{type:1}).catch(()=>{});
   const cm=t.claimMessageId?await ch.messages.fetch(t.claimMessageId).catch(()=>null):null;
-  if(cm)await cm.edit({embeds:[buildClaimEmbed(t,"mmAuto")],components:[]}).catch(()=>{});     // the claim card says required, and its Use Middleman / Confirm button is gone
+  if(cm)await cm.edit({embeds:[buildClaimEmbed(t,"mmAuto")],components:[],attachments:[]}).catch(()=>{});     // the claim card says required, and its Use Middleman / Confirm button is gone
   await refreshPanel(ch,t).catch(()=>{});
   await ch.send({content:`<@${t.userId}> <@${t.claimedBy}> A middleman is now required on this ticket. It starts now — don't send anything to each other directly.`,allowedMentions:{users:[t.userId,t.claimedBy]}}).catch(()=>{});
   await mmBegin(ch,t,owner.id,"owner forced it");
@@ -10592,7 +10594,7 @@ async function claimHandoff(interaction,ticket,tickets,owner){
   await retireNudge(ch,ticket);
   await refreshPanel(ch,ticket,{card:false});
   await refreshTicketCard(ch,ticket);
-  const sent=await ch.send({content:`<@${uid}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmHandoff")],allowedMentions:{users:[...new Set([uid,ticket.userId])]}}).catch(()=>null);
+  const sent=await sendBadged(ch,{content:`<@${uid}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmHandoff")],allowedMentions:{users:[...new Set([uid,ticket.userId])]}},interaction.member);
   if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
   await mmPostCard(ch,x,{fresh:true,drop:true,ping:[uid,x.depositorId]});      // "Funds Secured": the new exchanger pays the client, then presses I Sent The Payment
   mmStage(x);
@@ -12908,6 +12910,8 @@ function _gStats(){
     "",
     _gline("stats","your exchange stats (or anyone's: pick a user), with the volume left to your next tier"),
     _gline("myexchanges","your personal exchange history"),
+    _gline("card","your member card, in the metal of your tier. Press **Flip Card** for your numbers"),
+    _gline("recap","your year on Konvert, in pictures, with a receipt to share"),
     _gline("rank","your spot on the leaderboard"),
     _gline("leaderboard","the top 10 clients by volume"),
     _gline("tierlist","every client tier and what it takes to reach it"),
@@ -12982,7 +12986,7 @@ function _gSafety(c){
     "# Stay Safe",
     "A few rules that keep every exchange safe.",
     "",
-    "**Staff will never DM you first.** Anyone who does is an impersonator. Block and report them.",
+    `**Staff will never DM you first.** Anyone who does is an impersonator. Not sure about someone? ${_gcmd("verify")} tells you if they are really Konvert.`,
     "**Stay inside your ticket.** Every deal, address and instruction happens there. Anything outside it is at your own risk.",
     `**Only send to addresses confirmed in your ticket.** Never to anything sent over DMs (${_gcmd("wallets")}).`,
     "**Pay from your own balance**, not a linked card or bank. Cards can be refused or cost extra.",
@@ -13168,6 +13172,7 @@ function guideOverview(c,who){
     _gline("estimate","a full quote before you open a ticket"),
     "",
     "**You**",
+    _gline("card","your member card"),
     _gline("stats","your volume, tier and progress"),
     _gline("tierlist","every tier and the VIP rate"),
     _gline("myexchanges","your exchange history"),
@@ -13394,6 +13399,9 @@ const COMMANDS=[
   new SlashCommandBuilder().setName("clearalerts").setDescription("Remove all your price alerts"),
   new SlashCommandBuilder().setName("exchangerstats").setDescription("View your exchanger performance stats").addUserOption(o=>o.setName("user").setDescription("Exchanger to check").setRequired(false)),
   new SlashCommandBuilder().setName("tierlist").setDescription("See all client tiers and their requirements"),
+  new SlashCommandBuilder().setName("card").setDescription("Your Konvert member card, in the metal of your tier").addUserOption(o=>o.setName("user").setDescription("Somebody else's card").setRequired(false)),
+  new SlashCommandBuilder().setName("verify").setDescription("Is this person really Konvert staff? Check before you trust anyone").addUserOption(o=>o.setName("user").setDescription("The person to check (you can paste an ID)").setRequired(true)),
+  new SlashCommandBuilder().setName("recap").setDescription("Your year on Konvert, in pictures"),
   new SlashCommandBuilder().setName("claimtag").setDescription("Manually activate your KONV tag perk if auto-detection did not work"),
   new SlashCommandBuilder().setName("giveaway").setDescription("[Owner] Start a KONV-tag-only giveaway").addStringOption(o=>o.setName("prize").setDescription("Prize description").setRequired(true)).addIntegerOption(o=>o.setName("minutes").setDescription("Duration in minutes").setRequired(true)).addIntegerOption(o=>o.setName("winners").setDescription("Number of winners (default 1)").setRequired(false)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("giveawayend").setDescription("[Owner] End active giveaway early").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
@@ -13410,6 +13418,7 @@ const COMMANDS=[
   new SlashCommandBuilder().setName("help").setDescription("How Konvert works and the commands you need").addStringOption(o=>o.setName("topic").setDescription("Open one topic in full (leave blank for the short guide)").setRequired(false).addChoices(...GUIDE_CHOICES)),
   new SlashCommandBuilder().setName("postguide").setDescription("[Owner] Post the short guide in this channel").addStringOption(o=>o.setName("topic").setDescription("Post one topic in full instead (leave blank for the short guide)").setRequired(false).addChoices(...GUIDE_CHOICES)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ].map(c=>c.toJSON());
+COMMANDS.push({name:"Verify with Konvert",type:2});                    // v64: right-click (or hold) a member, Apps: the same check as /verify
 
 async function registerCommands(){
   const _regRest=new REST({version:"10"}).setToken(CONFIG.TOKEN);
@@ -14221,7 +14230,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
     .setTitle(`Before You Proceed`)
     .setDescription(
       `**1 · Go-first limit**\nYour exchanger's name shows how much they go first, like **Up To $50**${MM_STRICT?" (their other open tickets count too)":""}. Above that amount, ${MM_STRICT?"when no limit is shown, ":""}or when it says **Use MM Always**, Konvert's built-in middleman holds the crypto inside this ticket. Never send anything before its card appears here.\n\n`
-      +`**2 · Impersonators**\nStaff never DM first, <@${BOSS_ID}> included. Anyone who DMs you first claiming to be Konvert is an impersonator.\n\n`
+      +`**2 · Impersonators**\nStaff never DM first, <@${BOSS_ID}> included. Anyone who DMs you first claiming to be Konvert is an impersonator. Check anyone with ${_gcmd("verify")}.\n\n`
       +"**3 · Stay in the ticket**\nKeep every message and every payment detail inside this ticket."
     )
     .setFooter(kFoot("When in doubt, type $mm for the built-in middleman"));
@@ -14304,6 +14313,370 @@ async function sendReceiptDM(clientUserId,exchangerId,ticketData,tradeCount,tota
   }catch(e){console.log("[receipt DM]",e.message);return false;}
 }
 
+// ═══ v64: pictures about people and the year (drawn by art.js, on its own thread) ═════════════════════════════════════════════════
+// /card: a member card in the material of the client's tier · the badge under a claim · /verify: is this person really Konvert? · /recap: a client's
+// year · $recap: the server's year · $board here: an airport board of the latest exchanges. All of it reads the same records /stats and the leaderboard
+// read, and none of it can touch a ticket, a deal or money. A picture that can't be made is left out: the message it belongs to always goes out.
+const ART={w:null,seq:0,jobs:new Map(),fails:0,off:process.env.ART_OFF==="1"};
+function artWorker(){
+  if(ART.off)return null;
+  if(ART.w)return ART.w;
+  try{
+    const {Worker}=require("worker_threads"),w=new Worker(path.join(__dirname,"art.js"),{workerData:{kxArt:true,dir:path.join(__dirname,"assets")}});
+    const gone=why=>{
+      if(ART.w!==w)return;
+      ART.w=null;ART.fails++;if(ART.fails>=5)ART.off=true;                 // it keeps falling over: no more pictures until the next restart
+      console.log(`[art] the drawing thread stopped (${String(why).slice(0,160)})${ART.off?", pictures are off now":""}`);
+      for(const [,j] of ART.jobs){clearTimeout(j.t);j.ok(null);}ART.jobs.clear();
+    };
+    w.on("message",m=>{const j=ART.jobs.get(m.id);if(!j)return;ART.jobs.delete(m.id);clearTimeout(j.t);if(m.ok){ART.fails=0;j.ok(m.out);}else{console.log(`[art] ${j.fn} could not be drawn: ${m.err}`);j.ok(null);}});
+    w.on("error",e=>gone(e&&e.message||e));w.on("exit",c=>gone(`exit ${c}`));
+    if(w.unref)w.unref();
+    ART.w=w;return w;
+  }catch(e){ART.off=true;console.log("[art] pictures are off:",String(e&&e.message||e).slice(0,160));return null;}
+}
+const _u8=u=>u?(Buffer.isBuffer(u)?u:Buffer.from(u.buffer,u.byteOffset,u.byteLength)):null;
+// One picture: a Buffer, or null when it could not be made in time. (The board gives {gif, still}.)
+let ART_MS=9000;
+async function art(fn,d,o={}){
+  const w=artWorker();if(!w)return null;
+  const out=await new Promise(ok=>{
+    const id=++ART.seq,t=setTimeout(()=>{if(ART.jobs.delete(id)){console.log(`[art] ${fn} took too long`);ok(null);}},o.ms||ART_MS);if(t.unref)t.unref();
+    ART.jobs.set(id,{ok,t,fn});if(w.ref)w.ref();                            // (the thread only keeps the program running while it has something to draw)
+    try{w.postMessage({id,fn,d,prev:o.prev||null});}catch(e){ART.jobs.delete(id);clearTimeout(t);console.log(`[art] ${fn}:`,e.message);ok(null);}
+  });
+  if(!ART.jobs.size&&ART.w&&ART.w.unref)ART.w.unref();
+  if(!out)return null;
+  return fn==="board"?{gif:_u8(out.gif),still:_u8(out.still),frames:out.frames}:_u8(out);
+}
+// A profile picture as bytes, or null (then the picture shows the first letter of the name)
+const _faces=new Map();
+async function faceBuf(who){
+  try{
+    if(!who||typeof who.displayAvatarURL!=="function")return null;
+    const url=who.displayAvatarURL({extension:"png",forceStatic:true,size:256}),hit=_faces.get(url);
+    if(hit&&Date.now()-hit.at<60*60*1000)return hit.b;
+    const r=await fetch(url,{signal:AbortSignal.timeout(2500)});if(!r||!r.ok)return null;
+    const b=Buffer.from(await r.arrayBuffer());if(!b.length||b.length>3e6)return null;
+    if(_faces.size>=80)_faces.delete(_faces.keys().next().value);
+    _faces.set(url,{b,at:Date.now()});return b;
+  }catch{return null;}
+}
+
+// ── What the records say ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+// A coin or a payment method as people know it. Tickets hold what was typed ("USDT BEP20", "LTC OR BTC"), old records hold "Paypal -> Litecoin".
+// Something that names no coin, or more than one, is null: it is left out of a "top coin", never guessed.
+const COIN_SAID={BITCOIN:"BTC",ETHEREUM:"ETH",SOLANA:"SOL",LITECOIN:"LTC",TETHER:"USDT",RIPPLE:"XRP",DOGECOIN:"DOGE",TRON:"TRX",MATIC:"POL",POLYGON:"POL",MONERO:"XMR",AVALANCHE:"AVAX",CARDANO:"ADA",TONCOIN:"TON"};
+function saidCoin(raw){
+  const w=String(raw||"").toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean).map(x=>COIN_SAID[x]||(/^USD[TC](?:ERC|BEP|SOL|TRC|BSC|SPL|BNB|ETH)/.test(x)?x.slice(0,4):x));
+  if(!w.length||w.includes("OR")||w.includes("ANY"))return null;
+  const known=[...new Set(w.filter(x=>COINS.includes(x)||x==="TON"||x==="SUI"||x==="PEPE"))],st=known.filter(x=>x==="USDT"||x==="USDC");
+  if(st.length)return st.length===1?st[0]:null;                              // "USDC SOL" is USDC on Solana
+  return known.length===1?known[0]:null;
+}
+const PAY_ALIAS={etransfer:"interac",interacetransfer:"interac",etransferinterac:"interac",cash:"cashapp",cashap:"cashapp",sepa:"iban",banktransfer:"bank",wiretransfer:"wire"};
+const PAY_SAID=new Set(["paypal","cashapp","zelle","venmo","applepay","googlepay","chime","bank","wire","iban","interac","revolut","skrill","upi","giftcard"]);
+function saidPay(raw){let k=String(raw||"").toLowerCase().replace(/[^a-z]/g,"");k=PAY_ALIAS[k]||k;return PAY_SAID.has(k)?bizMethod(k):null;}
+// Both sides of one exchange: {paid, got} as short words, and its coin and payment method when the record names them
+function sidesOf(t){
+  t=t||{};
+  if(t.method==="crypto"){const a=saidCoin(t.coin),b=saidCoin(t.recvCoin);return {paid:a||"Crypto",got:b||"Crypto",coin:a||b,pay:null};}
+  const m=String(t.method||"").split(/\s*(?:->|\u2192)\s*/);
+  if(m.length===2){const side=s=>saidPay(s)||saidCoin(s)||(/crypto/i.test(s)?"Crypto":cleanCoin(s)||"\u2014");return {paid:side(m[0]),got:side(m[1]),coin:saidCoin(m[0])||saidCoin(m[1])||saidCoin(t.coin),pay:saidPay(m[0])||saidPay(m[1])};}
+  const pay=saidPay(t.method)||methodLabel(t.method),coin=saidCoin(t.coin),c=coin||"Crypto";
+  return {...(t.direction==="receive"?{paid:c,got:pay}:{paid:pay,got:c}),coin,pay:saidPay(t.method)};
+}
+const realDone=t=>bizDone(t)&&t.method!=="adjustment_deal";
+const _tally=(list,f)=>{const m=new Map();for(const x of list){const k=f(x);if(k)m.set(k,(m.get(k)||0)+1);}return [...m.entries()].sort((a,b)=>b[1]-a[1]||String(a[0]).localeCompare(String(b[0])));};
+const _MON=["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"],_MONTH=["January","February","March","April","May","June","July","August","September","October","November","December"];
+const monYear=ms=>{const p=bizParts(ms);return `${_MON[p.m-1]} ${p.y}`;};
+const hourWord=h=>`${h%12||12} ${h<12?"AM":"PM"}`;
+const tierLevel=v=>TIERS.length-1-TIERS.indexOf(getTier(v));                  // 0 = New Client … 15 = Legendary Client
+const tierWord=t=>t.label==="Client"||t.label==="New Client"?t.label:t.label.replace(/ Client$/,"");
+const nameOnly=n=>{const s=String(n||"").split(/\s+[-|\u2013\u2014]\s+/)[0].trim();return s||String(n||"");};      // "Bob - Up To $500" is Bob
+// Client numbers: the order in which people finished their first exchange here
+function clientNumbers(rows){
+  const first=new Map();
+  for(const [,t] of rows||bizRows()){if(!realDone(t)||!t.userId)continue;const at=Number(t.completedAt)||0;if(!at)continue;const f=first.get(t.userId);if(f==null||at<f)first.set(t.userId,at);}
+  const order=[...first.entries()].sort((a,b)=>a[1]-b[1]||(a[0]<b[0]?-1:1));
+  return {first,no:new Map(order.map(([u],i)=>[u,i+1])),total:order.length};
+}
+
+// ── The member card ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+async function cardFacts(guild,user){
+  const rows=bizRows(),mine=rows.map(r=>r[1]).filter(t=>t.userId===user.id&&realDone(t)),nums=clientNumbers(rows),vol=getUserVolume(user.id),tier=getTier(vol),next=getNextTier(vol);
+  const member=guild?await guild.members.fetch(user.id).catch(()=>null):null,since=nums.first.get(user.id)||(member&&member.joinedTimestamp)||null;
+  const by=buildLeaderboardVolumes(),rank=Object.entries(by).sort((a,b)=>b[1]-a[1]).findIndex(([u])=>u===user.id)+1;
+  const coin=_tally(mine,t=>sidesOf(t).coin)[0],pay=_tally(mine,t=>sidesOf(t).pay)[0];
+  return {id:user.id,name:await xcName(guild,user.id,"Member"),tier:tierLevel(vol),tierName:tierWord(tier),no:nums.no.get(user.id)||null,since:since?monYear(since):null,
+    volume:fmtUSD(vol),count:getUserDealCount(user.id),rank:rank||null,of:Object.keys(by).length,coin:coin?coin[0]:null,method:pay?pay[0]:null,
+    next:next?{name:tierWord(next),left:fmtUSD(Math.max(next.min-vol,0)),pct:(vol-tier.min)/(next.min-tier.min)}:null,perk:isVipVolume(vol)?"VIP: 0.75% off fees":""};
+}
+const _cards=new Map();
+async function cardPicture(d,back){
+  const key=(back?"b|":"f|")+JSON.stringify(d),hit=_cards.get(key);if(hit)return hit;
+  const b=await art(back?"cardBack":"cardFront",d);
+  if(b){if(_cards.size>=24)_cards.delete(_cards.keys().next().value);_cards.set(key,b);}
+  return b;
+}
+async function cardPayload(guild,user,back){
+  const d=await cardFacts(guild,user),b=await cardPicture(d,back);
+  if(!b)return {embeds:[kEmbed("Member Card").setTitle(`${d.tierName} Member`).setDescription([`<@${user.id}>${d.no?`  ·  client no. **${d.no}**`:""}${d.since?`  ·  since **${d.since}**`:""}`,`**${d.volume}** exchanged  ·  **${d.count}** ${d.count===1?"exchange":"exchanges"}`,d.next?`${d.next.left} to ${d.next.name}`:"Top tier reached"].join("\n"))],allowedMentions:{parse:[]}};
+  const alt=back?`${d.name}: ${d.volume} exchanged in ${d.count} exchanges, rank ${d.rank||"none"} of ${d.of}, ${d.next?`${d.next.left} to ${d.next.name}`:"top tier"}`:`Konvert member card. ${d.tierName}. ${d.name}${d.no?`, client number ${d.no}`:""}${d.since?`, since ${d.since}`:""}. Seal ${sealCode(user.id)}`;
+  return {files:[{attachment:b,name:back?"konvert-card-back.png":"konvert-card.png",description:alt.slice(0,900)}],
+    components:[new ActionRowBuilder().addComponents(kBtn(`kx_card__${user.id}__${back?"f":"b"}`,back?"Show Front":"Flip Card",ButtonStyle.Secondary))],allowedMentions:{parse:[]}};
+}
+let _sealCode;const sealCode=id=>{if(_sealCode===undefined){try{_sealCode=require("./art.js").sealSpec;}catch{_sealCode=null;}}try{return _sealCode?_sealCode(id).code:"";}catch{return "";}};
+
+// A client who just moved up a tier: the new card, shown once (never for a tier they already had)
+function tierMove(uid,amount){
+  const now=getUserVolume(uid),before=Math.max(0,now-(parseFloat(amount)||0)),a=getTier(before),b=getTier(now);
+  return b.min>a.min?{from:a,to:b,vol:now}:null;
+}
+async function tierUpDM(guild,uid,up){
+  try{
+    const user=await client.users.fetch(uid);if(!user)return false;
+    const b=await cardPicture(await cardFacts(guild,user),false);if(!b)return false;
+    await user.send({embeds:[kEmbed("New Tier","ok").setTitle(`You're ${tierWord(up.to)==="Client"?"a Konvert client":tierWord(up.to)} now`).setDescription(`This is your member card${isVipVolume(up.vol)&&!isVipVolume(up.from.min)?", and **0.75% off fees** comes with it":""}.\nType \`/card\` in the server to show it.`).setImage("attachment://konvert-card.png")],files:[{attachment:b,name:"konvert-card.png"}]});
+    return true;
+  }catch{return false;}
+}
+const TIERUP_MIN=100;                      // in public only from Ghost ($100) up: the first $10 tier is every new client, and their exchange is posted already
+async function tierUpPost(guild,uid,up){
+  try{
+    if(!up||up.to.min<TIERUP_MIN||!CONFIG.VOUCH_CHANNEL)return false;
+    const ch=guild.channels.cache.get(CONFIG.VOUCH_CHANNEL),user=await client.users.fetch(uid).catch(()=>null);if(!ch||!user)return false;
+    const p=await cardPayload(guild,user,false);if(!p.files)return false;
+    await ch.send({...p,content:`<@${uid}> just unlocked **${tierWord(up.to)}**.`});      // (the exchange post above it has pinged them already)
+    return true;
+  }catch(e){console.log("[tier-up]",e.message);return false;}
+}
+
+// ── The badge, and /verify ───────────────────────────────────────────────────────────────────────────────────────────────────────
+const SWAP_BOT_ID="1528418047776395305",SCAMMER_ROLE_ID="1478412175822295090";
+function staffKind(member){
+  if(!member)return null;
+  if(isOwner(member.id,member))return "owner";
+  const has=id=>!!(id&&member.roles&&member.roles.cache&&member.roles.cache.has(id));
+  if(has(CONFIG.EXCHANGER_ROLE)||Object.values(CONFIG.ROLES||{}).some(has))return "exchanger";
+  return has(CONFIG.STAFF_ROLE)?"staff":null;
+}
+function exchangerRecord(uid){
+  let n=0,vol=0,first=0;
+  for(const [,t] of bizRows()){if(t&&t.completedBy===uid&&realDone(t)){n++;vol+=bizAmt(t);const at=Number(t.completedAt)||0;if(at&&(!first||at<first))first=at;}}
+  return {n,vol,first};
+}
+const _bfacts=r=>r.n?[[r.n.toLocaleString("en-US"),r.n===1?"exchange completed":"exchanges completed"],[formatVolumeShort(r.vol),"handled"]]:[];
+const _bline=r=>r.n?`Exchanging here since ${monYear(r.first)}`:"New here: no completed exchanges yet";
+async function badgeOf(member,kind){
+  const r=exchangerRecord(member.id);
+  return art("badge",{id:member.id,name:await xcName(member.guild,member.id,"Exchanger"),avatar:await faceBuf(member),kind,facts:kind==="staff"&&!r.n?[]:_bfacts(r),line:kind==="staff"&&!r.n?"Part of the Konvert team":_bline(r),foot:"Same account, same seal, even if the name changes."},{ms:3500});
+}
+let BADGE_MS=3000;
+// The claim card with the claimer's badge on it. It never holds a claim up for more than a few seconds, and the card goes out without it if it can't be made.
+async function withBadge(payload,member){
+  try{
+    const kind=staffKind(member);if(!kind||!payload||!payload.embeds||!payload.embeds[0])return payload;
+    const b=await Promise.race([badgeOf(member,kind),new Promise(r=>{const t=setTimeout(()=>r(null),BADGE_MS);if(t.unref)t.unref();})]);if(!b)return payload;
+    payload.embeds[0].setImage("attachment://exchanger.png");
+    return {...payload,files:[...(payload.files||[]),{attachment:b,name:"exchanger.png"}]};
+  }catch(e){console.log("[badge]",e.message);return payload;}
+}
+async function sendBadged(ch,payload,member){
+  const p=await withBadge(payload,member);let sent=await ch.send(p).catch(()=>null);
+  if(!sent&&p!==payload){payload.embeds[0].setImage(null);sent=await ch.send(payload).catch(()=>null);}      // the picture was refused: the card goes out without it
+  return sent;
+}
+// Who is this account, going by its ID, its roles and the bot's own lists (never by its name)
+async function whoIs(guild,user){
+  const U=`<@${user.id}>`,SCAM="If they say they are staff, it's a scam. Staff never DM you first.",DEAL="Even then, only deal inside a Konvert ticket. Staff never DM you first.";
+  if(client.user&&user.id===client.user.id)return {ok:true,kind:"staff",title:"OFFICIAL KONVERT BOT",line:"This is the real bot",say:`${U} is the real Konvert Exchange bot.`,foot:"The middleman's address is only ever on this bot's own card."};
+  if(user.id===SWAP_BOT_ID)return {ok:true,kind:"staff",title:"OFFICIAL KONVERT BOT",line:"This is the real Konvert Swap bot",say:`${U} is the real Konvert Swap bot.`,foot:"Swaps only happen inside its own tickets."};
+  if(user.bot)return {ok:false,kind:"none",title:"NOT A KONVERT BOT",line:"This bot doesn't belong to Konvert",say:`${U} is **not** a Konvert bot.`,foot:"Never send crypto to an address this bot gives you."};
+  const member=guild?await guild.members.fetch(user.id).catch(()=>null):null,kind=staffKind(member),roles=member&&member.roles&&member.roles.cache?member.roles.cache:null;
+  if(kind==="owner")return {ok:true,kind,member,say:`${U} is a **real Konvert owner**.`,foot:DEAL};
+  if((load("blacklist")||{})[user.id])return {ok:false,kind:"alert",title:"BANNED FROM KONVERT",line:"Konvert does not trade with this account",say:`${U} is **banned from Konvert**. Don't deal with them.`,foot:"Don't send them anything."};
+  if(roles&&roles.has(SCAMMER_ROLE_ID))return {ok:false,kind:"alert",title:"MARKED AS A SCAMMER",line:"Do not deal with this account",say:`${U} is **marked as a scammer** on this server. Don't deal with them.`,foot:"Don't send them anything."};
+  if(kind==="exchanger"&&isSuspended(user.id))return {ok:false,kind:"alert",title:"EXCHANGER ON HOLD",line:"J is reviewing this exchanger right now",say:`${U} is an exchanger, but J is **reviewing them right now**. Don't start a deal with them.`,foot:"Already in a ticket with them? Wait for J before you send anything."};
+  if(kind)return {ok:true,kind,member,say:`${U} is a **real Konvert ${kind==="staff"?"staff member":"exchanger"}**.`,foot:DEAL};
+  const look=tgLooks([user.username,user.globalName,member&&member.nickname].filter(Boolean));
+  if(look)return {ok:false,kind:"alert",title:"IMPERSONATOR",line:`The name is made to look like ${look}`,say:`${U} is **not** ${look}. The name is made to look like it.`,foot:"Block them and don't send anything."};
+  if(guild&&!member)return {ok:false,kind:"none",line:"This account isn't even in the Konvert server",say:`${U} is **not Konvert staff**, and isn't even in this server.`,foot:SCAM};
+  return {ok:false,kind:"none",line:"A regular member. They don't work for Konvert.",say:`${U} is **not Konvert staff**. They are a regular member.`,foot:SCAM};
+}
+async function verifyPayload(guild,user){
+  const w=await whoIs(guild,user),r=w.ok&&w.member?exchangerRecord(user.id):null,name=await xcName(guild,user.id,"This account");
+  const b=await art("badge",{id:user.id,name,avatar:await faceBuf(w.member||user),kind:w.kind,title:w.title,line:w.line||(r?(w.kind==="staff"&&!r.n?"Part of the Konvert team":_bline(r)):""),facts:r?_bfacts(r):[],foot:"Checked just now by the bot."},{ms:6000});
+  const e=kEmbed("Verify",w.ok?"ok":w.kind==="alert"?"bad":"mute").setTitle(w.ok?"This Is Really Konvert":w.kind==="alert"?"Do Not Trade With Them":user.bot?"Not A Konvert Bot":"Not Konvert Staff").setDescription(`${w.say}\n${w.foot}`).setFooter(kFoot(`Account ID ${user.id}  ·  a screenshot of this proves nothing, check it yourself`));
+  if(b)e.setImage("attachment://verify.png");
+  return {embeds:[e],...(b?{files:[{attachment:b,name:"verify.png",description:`${w.title||w.kind}: ${name}`.slice(0,900)}]}:{}),allowedMentions:{parse:[]}};
+}
+
+// ── The year in pictures ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+// In December this year, from January to November the year that ended.
+const recapYear=now=>{const p=bizParts(now||Date.now());return p.m===12?p.y:p.y-1;};
+const _inYear=y=>{const a=bizUtc(y,1,1),b=bizUtc(y+1,1,1);return t=>{const at=Number(t.completedAt)||0;return at>=a&&at<b;};};
+function recapFacts(uid,year,rows){
+  rows=rows||bizRows();
+  const inY=_inYear(year),done=rows.filter(([,t])=>realDone(t)&&t.userId),mine=done.filter(([,t])=>t.userId===uid&&inY(t)).sort((a,b)=>a[1].completedAt-b[1].completedAt);
+  if(!mine.length)return null;
+  const only=!done.some(([,t])=>t.userId===uid&&!inY(t)),by={};
+  if(!done.some(([,t])=>!inY(t)))Object.assign(by,buildLeaderboardVolumes());      // every record is from this year: exactly the leaderboard's numbers (staff corrections included)
+  else for(const [,t] of done)if(inY(t))by[t.userId]=(by[t.userId]||0)+bizAmt(t);
+  const volume=only&&by[uid]!=null?getUserVolume(uid):(by[uid]!=null?by[uid]:mine.reduce((s,[,t])=>s+bizAmt(t),0));by[uid]=volume;
+  const crowd=Object.values(by).filter(v=>v>0).sort((a,b)=>a-b),below=crowd.filter(v=>v<volume-0.005).length,above=crowd.filter(v=>v>volume+0.005).length;
+  const hours=Array(24).fill(0);for(const [,t] of mine)hours[bizParts(Number(t.createdAt)||Number(t.completedAt)).h]++;
+  const quick=mine.filter(([k,t])=>/^\d{15,22}$/.test(String(k))&&Number(t.createdAt)>0&&t.completedAt-t.createdAt>=60000).map(([,t])=>(t.completedAt-t.createdAt)/60000).sort((a,b)=>a-b)[0];
+  const months=_tally(mine,([,t])=>String(bizParts(t.completedAt).m).padStart(2,"0")),peak=hours.indexOf(Math.max(...hours)),big=mine.reduce((a,b)=>bizAmt(b[1])>bizAmt(a[1])?b:a)[1];
+  const share=(a,b)=>hours.reduce((s,n,h)=>s+((a<=b?h>=a&&h<=b:h>=a||h<=b)?n:0),0),part=[["Night Owl",share(23,4)],["Early Bird",share(5,10)],["Day Trader",share(11,16)],["After Hours",share(17,22)]].sort((a,b)=>b[1]-a[1])[0];
+  const mate=_tally(mine,([,t])=>t.completedBy&&t.completedBy!==uid?t.completedBy:null)[0];
+  return {uid,year,count:only?Math.max(mine.length,getUserDealCount(uid)):mine.length,real:mine.length,volume,crowd,me:Math.min(below,crowd.length-1),rank:above+1,of:crowd.length,pct:Math.floor(below/crowd.length*100),
+    coins:_tally(mine,([,t])=>sidesOf(t).coin),pays:_tally(mine,([,t])=>sidesOf(t).pay),hours,peak,type:part[0],month:_MONTH[Number(months[0][0])-1],monthN:months[0][1],fast:quick||null,big:bizAmt(big),
+    first:mine[0][1],mate:mate&&mate[1]>=2?{id:mate[0],n:mate[1]}:null,no:clientNumbers(rows).no.get(uid)||null};
+}
+const recapPages=f=>["cover","money",...(f.real>=2&&f.coins.length&&f.pays.length?["taste"]:[]),...(f.real>=3?["clock"]:[]),...(f.mate?["mate"]:[]),"receipt"];
+const _dayWord=ms=>{const p=bizParts(ms);return `${_MONTH[p.m-1]} ${p.d}`;};
+async function recapPicture(guild,user,f,page){
+  const id=user.id,name=await xcName(guild,id,"You"),member=guild?await guild.members.fetch(id).catch(()=>null):null;
+  if(page==="cover")return art("recapCover",{id,name,year:f.year});
+  if(page==="money"){const s=sidesOf(f.first);return art("recapMoney",{id,amount:fmtUSD(f.volume),line:f.pct>=50?`More than ${f.pct} of every 100 clients`:f.real===1?`${s.paid} \u2192 ${s.got} on ${_dayWord(f.first.completedAt)}. Your first one here.`:`In ${f.count} exchanges, the first on ${_dayWord(f.first.completedAt)}`,crowd:f.crowd,me:f.me});}
+  if(page==="taste")return art("recapTaste",{id,coins:f.coins.slice(0,3),methods:f.pays.slice(0,4),count:f.real});
+  if(page==="clock")return art("recapClock",{id,hours:f.hours,peak:f.peak,title:f.type,text:`Your busiest hour is ${hourWord(f.peak)}.`,extra:[[f.month,"busiest month"],...(f.fast&&f.fast<24*60?[[bizMin(f.fast),"fastest exchange"]]:[])]});
+  if(page==="mate"){const m=guild?await guild.members.fetch(f.mate.id).catch(()=>null):null,part=f.mate.n/f.real;return art("recapPartner",{id,name,avatar:await faceBuf(member||user),n:f.mate.n,line:part>=0.995?"exchanges together. Every single one.":part>0.5?"exchanges together. More than half of your year.":part===0.5?"exchanges together. Half of your year.":"exchanges together",other:{id:f.mate.id,name:nameOnly(await xcName(guild,f.mate.id,"Exchanger")),avatar:await faceBuf(m)}});}
+  const mate=f.mate?nameOnly(await xcName(guild,f.mate.id,"Exchanger")):null;
+  return art("receipt",{id,head:[`${f.year} RECEIPT`,...(f.no?[`CLIENT NO. ${String(f.no).padStart(4,"0")}`]:[])],rows:[["CLIENT",name],["EXCHANGES",String(f.count)],...(f.coins[0]?[["TOP COIN",`${f.coins[0][0]} x${f.coins[0][1]}`]]:[]),...(f.pays[0]?[["TOP METHOD",`${f.pays[0][0]} x${f.pays[0][1]}`]]:[]),
+    ...(mate?[["GO-TO",`${mate} x${f.mate.n}`]]:[]),...(f.real>1?[["BIGGEST",fmtUSD(f.big)]]:[]),...(f.fast&&f.fast<24*60?[["FASTEST",bizMin(f.fast)]]:[]),null,...(f.real>=3?[["TYPE",f.type]]:[]),["RANK",`#${f.rank} of ${f.of}`]],
+    total:["TOTAL",fmtUSD(f.volume)],tail:["THANK YOU FOR TRADING WITH KONVERT"],code:`KV-${f.year}-${sealCode(id)}`});
+}
+const _pages=new Map();
+async function recapPage(guild,user,f,i){
+  const pages=recapPages(f),n=Math.max(0,Math.min(pages.length-1,i)),page=pages[n],key=[user.id,f.year,page,f.count,f.volume].join("|");
+  let b=_pages.get(key);if(!b){b=await recapPicture(guild,user,f,page);if(b){if(_pages.size>=40)_pages.delete(_pages.keys().next().value);_pages.set(key,b);}}
+  const last=n===pages.length-1,row=new ActionRowBuilder();
+  if(n>0)row.addComponents(kBtn(`kx_recap__${f.year}__${n-1}`,"Back",ButtonStyle.Secondary));
+  if(!last)row.addComponents(kBtn(`kx_recap__${f.year}__${n+1}`,"Next",ButtonStyle.Primary));
+  else row.addComponents(kBtn(`kx_share__${f.year}`,"Post It Here",ButtonStyle.Success));
+  const alt={cover:`Your ${f.year} on Konvert`,money:`You moved ${fmtUSD(f.volume)} in ${f.count} exchanges`,taste:`Top coin ${f.coins[0]?f.coins[0][0]:"unknown"}, top method ${f.pays[0]?f.pays[0][0]:"unknown"}`,clock:`${f.type}. Busiest hour ${hourWord(f.peak)}, busiest month ${f.month}`,mate:f.mate?`${f.mate.n} exchanges with your go-to exchanger`:"",receipt:`Your ${f.year} receipt: ${f.count} exchanges, ${fmtUSD(f.volume)}, rank ${f.rank} of ${f.of}`}[page];
+  return {content:b?(last?"Your receipt. Save it, or post it.":""):alt,files:b?[{attachment:b,name:`konvert-${f.year}-${page}.png`,description:alt.slice(0,900)}]:[],components:[row],allowedMentions:{parse:[]}};
+}
+const recapNone=y=>`You have no exchanges in ${y} yet. Open one in <#${CONFIG.EXCHANGE_CHANNEL}> and your ${y} starts here.`;
+// The whole server's year, on one receipt
+function recapServer(year,rows){
+  rows=rows||bizRows();
+  const inY=_inYear(year),done=rows.map(r=>r[1]).filter(t=>bizDone(t)&&inY(t)),real=done.filter(realDone);if(!real.length)return null;
+  const days=_tally(real,t=>bizDayKey(t.completedAt)),months=_tally(real,t=>String(bizParts(t.completedAt).m).padStart(2,"0")),hours=_tally(real,t=>String(bizParts(Number(t.createdAt)||t.completedAt).h).padStart(2,"0"));
+  const [dy,dm,dd]=days[0][0].split("-").map(Number);
+  return {year,count:done.length,volume:done.reduce((s,t)=>s+bizAmt(t),0),clients:new Set(real.map(t=>t.userId).filter(Boolean)).size,exchangers:new Set(real.map(t=>t.completedBy).filter(Boolean)).size,
+    coin:_tally(real,t=>sidesOf(t).coin)[0]||null,pay:_tally(real,t=>sidesOf(t).pay)[0]||null,month:[_MONTH[Number(months[0][0])-1],months[0][1]],day:[`${_MON[dm-1]} ${dd}`,days[0][1],dy],hour:hourWord(Number(hours[0][0]))};
+}
+const KONVERT_SEAL="konvert-server-93";                  // Konvert's own seal (violet and cyan)
+async function recapServerPost(year){
+  const s=recapServer(year);if(!s)return null;
+  const b=await art("receipt",{id:KONVERT_SEAL,head:[`${year} RECEIPT`,"THE WHOLE SERVER"],rows:[["EXCHANGES",s.count.toLocaleString("en-US")],["CLIENTS",s.clients.toLocaleString("en-US")],["EXCHANGERS",String(s.exchangers)],null,...(s.coin?[["TOP COIN",`${s.coin[0]} x${s.coin[1]}`]]:[]),...(s.pay?[["TOP METHOD",`${s.pay[0]} x${s.pay[1]}`]]:[]),
+    ["BUSIEST MONTH",s.month[0]],["BUSIEST DAY",`${s.day[0]} (${s.day[1]})`],["PEAK HOUR",`${s.hour} ET`]],total:["TOTAL",formatVolumeShort(s.volume)],tail:["THANK YOU FOR TRADING WITH KONVERT"],code:`KV-${year}`});
+  if(!b)return null;
+  return {content:`## Konvert's ${year}, on one receipt\n**${s.count.toLocaleString("en-US")}** exchanges for **${s.clients.toLocaleString("en-US")}** clients. Yours is waiting: press the button.`,files:[{attachment:b,name:`konvert-${year}.png`,description:`Konvert in ${year}: ${s.count} exchanges, ${formatVolumeShort(s.volume)}, ${s.clients} clients`}],
+    components:[new ActionRowBuilder().addComponents(kBtn(`kx_mine__${year}`,`See My ${year}`,ButtonStyle.Primary))],allowedMentions:{parse:[]}};
+}
+
+// ── The board ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// $board here (owners) puts it in a channel. It is redrawn when an exchange finishes, and looked at every ten minutes (a new day turns times into dates).
+const BOARD_KEY="konvert_board";let _board=undefined,_boardBusy=false;
+function boardData(now){
+  const rows=bizRows().map(r=>r[1]).filter(realDone).sort((a,b)=>(Number(b.completedAt)||0)-(Number(a.completedAt)||0)).slice(0,7),today=bizDayKey(now||Date.now()),s=exchangeStats();
+  return {rows:rows.map(t=>{const p=bizParts(Number(t.completedAt)||0),q=sidesOf(t);return {when:bizDayKey(Number(t.completedAt)||0)===today?`${String(p.h).padStart(2,"0")}:${String(p.mi).padStart(2,"0")}`:`${_MON[p.m-1]} ${String(p.d).padStart(2,"0")}`,paid:q.paid,got:q.got,amount:"$"+Math.round(bizAmt(t)).toLocaleString("en-US")};}),
+    foot:[[s.count.toLocaleString("en-US"),"EXCHANGES"],[formatVolumeShort(s.volume),"EXCHANGED"],[clientNumbers().total.toLocaleString("en-US"),"CLIENTS"]]};
+}
+async function boardTick(guild,{force=false}={}){
+  if(_boardBusy)return null;
+  if(_board===undefined)_board=(await dbGet(BOARD_KEY).catch(()=>null))||null;
+  const b=_board;if(!b||!b.channelId)return null;
+  _boardBusy=true;
+  try{
+    const d=boardData(),sig=JSON.stringify(d);if(!force&&b.sig===sig&&b.msgId)return {same:true};
+    const ch=guild.channels.cache.get(b.channelId)||await guild.channels.fetch(b.channelId).catch(()=>null);
+    if(!ch){console.log("[board] its channel is gone, so it is off");_board=null;await dbSet(BOARD_KEY,{off:true}).catch(()=>{});return null;}
+    let msg=null;if(b.msgId){try{msg=await ch.messages.fetch(b.msgId);}catch(e){if(!(e&&(e.code===10008||/unknown message/i.test(String(e.message)))))return null;}}      // (Discord could not be asked: try again later, never a second board)
+    if(b.msgId&&!msg&&!force){console.log("[board] somebody deleted it, so it is off");_board=null;await dbSet(BOARD_KEY,{off:true}).catch(()=>{});return null;}
+    const t0=Date.now(),r=await art("board",d,{prev:msg?b.last||null:null,ms:25000});if(!r)return null;
+    const body={files:[{attachment:r.gif||r.still,name:r.gif?"konvert-board.gif":"konvert-board.png",description:`Latest exchanges: ${d.rows.slice(0,3).map(x=>`${x.paid} to ${x.got}, ${x.amount}`).join("; ")}`.slice(0,900)}],allowedMentions:{parse:[]}};
+    if(msg)await msg.edit({...body,attachments:[]});else msg=await ch.send(body);
+    _board={channelId:b.channelId,msgId:msg.id,sig,last:d,at:Date.now()};await dbSet(BOARD_KEY,_board).catch(()=>{});
+    console.log(`[board] redrawn in ${Date.now()-t0} ms (${r.frames} letters flipped)`);
+    return {done:true,msg};
+  }catch(e){console.log("[board]",e.message);return null;}
+  finally{_boardBusy=false;}
+}
+
+// ── Buttons and commands ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+const _shareAt=new Map(),_kxRate=new Map();
+let KX_MAX=8;                                                          // pictures one person can ask for in half a minute (so nobody can keep the drawing thread busy)
+function kxTooFast(uid){
+  const now=Date.now(),a=(_kxRate.get(uid)||[]).filter(t=>now-t<30000);
+  if(a.length>=KX_MAX){_kxRate.set(uid,a);return true;}
+  a.push(now);_kxRate.set(uid,a);if(_kxRate.size>500)for(const [k,v] of _kxRate)if(!v.some(t=>now-t<30000))_kxRate.delete(k);
+  return false;
+}
+const KX_SLOW="That's a lot of pictures at once. Try again in half a minute.";
+async function kxCommand(interaction,cmd){
+  const guild=interaction.guild;
+  if(kxTooFast(interaction.user.id))return interaction.reply({content:KX_SLOW,flags:64});
+  if(cmd==="card"){
+    const user=interaction.options.getUser("user")||interaction.user;
+    if(user.bot)return interaction.reply({content:"Bots don't get a member card.",flags:64});
+    await interaction.deferReply();
+    return interaction.editReply(await cardPayload(guild,user,false));
+  }
+  if(cmd==="verify"){
+    const user=(interaction.options&&interaction.options.getUser&&interaction.options.getUser("user"))||interaction.targetUser;
+    if(!user)return interaction.reply({content:"Pick the person to check.",flags:64});
+    await interaction.deferReply({flags:64});
+    return interaction.editReply(await verifyPayload(guild,user));
+  }
+  if(cmd==="recap"){
+    await interaction.deferReply({flags:64});
+    const y=recapYear(),f=recapFacts(interaction.user.id,y);
+    return interaction.editReply(f?await recapPage(guild,interaction.user,f,0):{content:recapNone(y)});
+  }
+}
+async function kxInteraction(i){
+  const [head,a,b]=String(i.customId).split("__"),guild=i.guild;
+  if(kxTooFast(i.user.id)){await i.reply({content:KX_SLOW,flags:64});return true;}
+  if(head==="kx_card"&&/^\d{15,25}$/.test(a||"")){
+    await i.deferUpdate();
+    const user=await client.users.fetch(a).catch(()=>null);if(!user)return true;
+    const p=await cardPayload(guild,user,b==="b");if(!p.files)return true;                // the other side could not be drawn: the card stays as it is
+    await i.editReply({...p,attachments:[]});return true;
+  }
+  if(head==="kx_recap"){
+    await i.deferUpdate();
+    const f=recapFacts(i.user.id,Number(a)||recapYear());if(!f)return true;
+    await i.editReply({...await recapPage(guild,i.user,f,Number(b)||0),attachments:[]});return true;
+  }
+  if(head==="kx_mine"){
+    await i.deferReply({flags:64});
+    const y=Number(a)||recapYear(),f=recapFacts(i.user.id,y);
+    await i.editReply(f?await recapPage(guild,i.user,f,0):{content:recapNone(y)});return true;
+  }
+  if(head==="kx_share"){
+    const y=Number(a)||recapYear(),f=recapFacts(i.user.id,y),ch=i.channel,no=t=>i.reply({content:t,flags:64});
+    if(!f){await no(recapNone(y));return true;}
+    if(!ch||(_mem.tickets||{})[ch.id]||(CONFIG.TICKET_CATEGORY&&ch.parentId===CONFIG.TICKET_CATEGORY)){await no("Tickets are for exchanges only. Open `/recap` in a chat channel to post it there.");return true;}
+    const pm=typeof ch.permissionsFor==="function"&&i.member?ch.permissionsFor(i.member):null;
+    if(pm&&!pm.has(PermissionFlagsBits.SendMessages)){await no("You can't post in this channel. Open `/recap` in a chat channel to post it there.");return true;}
+    const wait=(_shareAt.get(i.user.id)||0)+10*60*1000-Date.now();
+    if(wait>0){await no(`You just posted it. You can post it again in ${Math.ceil(wait/60000)} min.`);return true;}
+    _shareAt.set(i.user.id,Date.now());
+    await i.deferUpdate();
+    const p=await recapPage(guild,i.user,f,99);
+    const sent=p.files.length?await ch.send({content:`<@${i.user.id}>'s ${y} on Konvert`,files:p.files,components:[new ActionRowBuilder().addComponents(kBtn(`kx_mine__${y}`,`See My ${y}`,ButtonStyle.Primary))],allowedMentions:{parse:[]}}).catch(()=>null):null;
+    if(!sent)_shareAt.delete(i.user.id);
+    await i.followUp({content:sent?"Posted.":"That didn't post. Try again in a moment.",flags:64}).catch(()=>{});return true;
+  }
+  return false;
+}
+// ═══ end v64 ═══
+
 async function completeTrade(interaction,ticket,tickets){
   if(interaction.channel&&mmHolds(interaction.channel.id)){        // last safety net: the built-in middleman bot still holds funds for this ticket
     const note={content:MM_HOLD_TEXT,allowedMentions:{parse:[]}};
@@ -14343,14 +14716,17 @@ async function completeTrade(interaction,ticket,tickets){
   await handleReferralTrade(interaction.guild,ticket.userId,ticket.amountUSD);
   if(state.feedEnabled&&state.feedChannel){try{const feedCh=interaction.guild.channels.cache.get(state.feedChannel);if(feedCh){await feedCh.send(`**${dealOf(ticket).hero}**  ·  just now`);}}catch{}}
   try{const _vol=getUserVolume(ticket.userId);console.log(`[tierRole] userId=${ticket.userId} volume=${_vol}`);await applyTierRole(interaction.guild,ticket.userId,_vol);}catch(e){console.log("[tierRole error]",e.message);}
-  let _receipt=false;
+  let _receipt=false;const _up=tierMove(ticket.userId,ticket.amountUSD);      // v64: moved up a tier with this one?
   try{const volume=getUserVolume(ticket.userId);_receipt=await sendReceiptDM(ticket.userId,ticket.completedBy||interaction.user.id,ticket,getUserDealCount(ticket.userId),volume,ticketKey);}catch{}
+  if(_up&&_receipt)tierUpDM(interaction.guild,ticket.userId,_up).catch(()=>{});
   // Completion — 90s window to go vouch in the vouch channel, then auto-close.
   let _vouchPosted=false;
   const _postOnce=async()=>{
     if(_vouchPosted)return;
     _vouchPosted=true;
     await postVouch(interaction.guild,{clientId:ticket.userId,exchangerId:ticket.completedBy,method:methodLabel(ticket.method),methodValue:ticket.method,feeUSD:ticket.feeUSD,amountUSD:ticket.amountUSD,direction:ticket.direction,coin:ticket.coin,recvCoin:ticket.recvCoin||null,message:null,rating:5,referredBy:null,at:ticket.completedAt||Date.now()});
+    if(_up)await tierUpPost(interaction.guild,ticket.userId,_up);      // v64: their new card, right under the exchange
+    boardTick(interaction.guild).catch(()=>{});                          // v64: the board flips to the new exchange
     updateStatChannel(interaction.guild).catch(()=>{});
     if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,"Exchange completed")===false)return;
     setTimeout(()=>interaction.channel.delete().catch(()=>{}),2000);
@@ -14434,27 +14810,6 @@ function bizStats(from,to,rows){
   if(waits.length){const n=waits.length;s.claimMedian=n%2?waits[(n-1)/2]:(waits[n/2-1]+waits[n/2])/2;s.claimAvg=waits.reduce((a,b)=>a+b,0)/n;}
   s.avgDeal=s.exchanges?s.volume/s.exchanges:0;
   return s;
-}
-// v64a: look only. Prints totals about the stored exchanges (never a name or an id), so the new pictures are built on what is really there.
-function wrapLook(){
-  const rows=bizRows(),done=rows.filter(([,t])=>bizDone(t)),by=f=>{const m={};for(const [k,t] of done){const x=f(t,k);m[x]=(m[x]||0)+1;}return Object.entries(m).sort((a,b)=>b[1]-a[1]).slice(0,40).map(([k,v])=>`${k}:${v}`).join(" ");};
-  const yr=t=>{const a=Number(t.completedAt)||0;return a?String(bizParts(a).y):"none";};
-  console.log(`[look] rows ${rows.length} done ${done.length} | year ${by(yr)}`);
-  console.log(`[look] month ${by(t=>{const a=Number(t.completedAt)||0;if(!a)return "none";const p=bizParts(a);return `${p.y}-${String(p.m).padStart(2,"0")}`;})}`);
-  console.log(`[look] method ${by(t=>t.method||"none")}`);
-  console.log(`[look] coin ${by(t=>t.coin?String(t.coin).toUpperCase().slice(0,12):"none")}`);
-  console.log(`[look] direction ${by(t=>t.direction||"none")} | completedBy ${by(t=>t.completedBy?"yes":"no")} | createdAt ${by(t=>Number(t.createdAt)>0?"yes":"no")} | claimedAt ${by(t=>Number(t.claimedAt)>0?"yes":"no")} | snowflake key ${by((t,k)=>/^\d{15,22}$/.test(k)?"yes":"no")}`);
-  const cl={},ex={};for(const [,t] of done){if(yr(t)==="2026"&&t.userId)cl[t.userId]=(cl[t.userId]||0)+1;if(t.completedBy)ex[t.completedBy]=(ex[t.completedBy]||0)+1;}
-  const d=Object.values(cl).sort((a,b)=>b-a),e=Object.values(ex).sort((a,b)=>b-a);
-  console.log(`[look] clients in 2026: ${d.length} | exchanges each, top ${d.slice(0,12).join(",")} | with 1: ${d.filter(x=>x===1).length}, 2-4: ${d.filter(x=>x>1&&x<5).length}, 5+: ${d.filter(x=>x>4).length}`);
-  console.log(`[look] exchangers ever: ${e.length} | completed each: ${e.slice(0,30).join(",")}`);
-  const mins=done.filter(([,t])=>Number(t.claimedAt)>0&&Number(t.completedAt)>Number(t.claimedAt)).map(([,t])=>(t.completedAt-t.claimedAt)/60000).sort((a,b)=>a-b),q=p=>mins.length?mins[Math.floor((mins.length-1)*p)].toFixed(1):"-";
-  const tot=done.filter(([,t])=>Number(t.createdAt)>0&&Number(t.completedAt)>Number(t.createdAt)).map(([,t])=>(t.completedAt-t.createdAt)/60000).sort((a,b)=>a-b),r=p=>tot.length?tot[Math.floor((tot.length-1)*p)].toFixed(1):"-";
-  console.log(`[look] claim to complete (min), ${mins.length}: p10 ${q(.1)} p25 ${q(.25)} p50 ${q(.5)} p75 ${q(.75)} p90 ${q(.9)} | open to complete, ${tot.length}: p10 ${r(.1)} p50 ${r(.5)} p90 ${r(.9)}`);
-  const a=done.map(([,t])=>bizAmt(t)).sort((x,y)=>x-y);console.log(`[look] amounts: median $${a.length?a[a.length>>1].toFixed(0):0} max $${a.length?a[a.length-1].toFixed(0):0} | adjustment rows ${rows.filter(([,t])=>t&&t.method==="adjustment").length} | adjustment_deal ${rows.filter(([,t])=>t&&t.method==="adjustment_deal").length}`);
-  const own=id=>CONFIG.OWNER_IDS.includes(id)||PERMANENT_OWNER_IDS.includes(id);      // the biggest ones, without saying whose
-  for(const [k,t] of [...done].sort((x,y)=>bizAmt(y[1])-bizAmt(x[1])).slice(0,12)){const p=bizParts(Number(t.completedAt)||0);console.log(`[look] big $${bizAmt(t).toFixed(2)} | ${p.y}-${String(p.m).padStart(2,"0")}-${String(p.d).padStart(2,"0")} | ${String(t.method).slice(0,30)} | ${t.direction||"-"} | ${String(t.coin||"-").slice(0,12)} | ${/^\d{15,22}$/.test(k)?"ticket":"manual"} | client is owner ${own(t.userId)} | done by owner ${own(t.completedBy)} | same person ${t.userId===t.completedBy}`);}
-  const mm=[..._mmCache.values()];const st={};for(const x of mm)st[x.state]=(st[x.state]||0)+1;console.log(`[look] mm deals in memory: ${mm.length} ${JSON.stringify(st)}`);
 }
 const BIZ_METHOD={paypal:"PayPal",cashapp:"Cash App",zelle:"Zelle",venmo:"Venmo",applepay:"Apple Pay",googlepay:"Google Pay",chime:"Chime",bank:"Bank",wire:"Wire",iban:"IBAN",interac:"Interac",revolut:"Revolut",skrill:"Skrill",upi:"UPI",giftcard:"Gift Card",crypto:"Crypto",custom:"Custom",manual:"Manual",adjustment_deal:"Adjustment"};
 function bizMethod(m){const k=String(m||"other").toLowerCase().replace(/[^a-z_]/g,"");return BIZ_METHOD[k]||(k?k[0].toUpperCase()+k.slice(1):"Other");}
@@ -14749,6 +15104,7 @@ const OP_HELP=[
   "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
   "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
   "`$tierroles` · put the Exchange and Swap tier roles in fair order by dollar amount (the bot also checks it at start-up and every 6 hours)",
+  "`$board here` / `$board off` · the airport board of the latest exchanges · `$recap` · posts the server's year on one receipt, with a button for everyone's own",
 ].join("\n");
 async function opPanel(uid){
   const open=(await MMDB.list("e:")).map(([,x])=>x).filter(x=>x&&x.id),now=Date.now();
@@ -14807,7 +15163,7 @@ async function opInteraction(i){
   }finally{_opBusy.delete(key);}
 }
 async function bizCommand(message){
-  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles)(?:\s+(\S+))?\s*$/i.exec(raw);
+  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)(?:\s+(\S+))?\s*$/i.exec(raw);
   if(!m)return false;
   const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
   if(!isOwner(message.author.id,message.member))return false;
@@ -14826,6 +15182,30 @@ async function bizCommand(message){
     if(inServer)message.delete().catch(()=>{});
     if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}
     return true;
+  }
+  if(cmd==="recap"||cmd==="board"){                                      // v64: the server's year on a receipt, posted here · the airport board of the latest exchanges
+    const g=message.guild,tell=async txt=>{if(!await dm({content:txt})&&inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}};
+    if(!g){await dm({content:`Type \`$${cmd}${cmd==="board"?" here":""}\` in the channel where it should go.`});return true;}
+    message.delete().catch(()=>{});
+    if(cmd==="recap"){
+      const y=/^20\d\d$/.test(arg)?Number(arg):recapYear(),p=await recapServerPost(y);
+      if(!p){await tell(recapServer(y)?"The picture could not be drawn. Try again in a minute.":`There are no exchanges on record for ${y}.`);return true;}
+      await message.channel.send(p).catch(e=>tell(`I couldn't post here: ${e.message}`));return true;
+    }
+    if(arg==="here"){
+      const old=_board===undefined?await dbGet(BOARD_KEY).catch(()=>null):_board;
+      if(old&&old.msgId){const oc=g.channels.cache.get(old.channelId),om=oc?await oc.messages.fetch(old.msgId).catch(()=>null):null;if(om)await om.delete().catch(()=>{});}
+      _board={channelId:message.channel.id,msgId:null,at:Date.now()};
+      const r=await boardTick(g,{force:true});
+      if(!r||!r.done){_board=null;await tell("The board could not be posted here. Check that I can send messages and files in that channel.");}
+      return true;
+    }
+    if(arg==="off"){
+      const b=_board===undefined?await dbGet(BOARD_KEY).catch(()=>null):_board;
+      if(b&&b.msgId){const c=g.channels.cache.get(b.channelId),m=c?await c.messages.fetch(b.msgId).catch(()=>null):null;if(m)await m.delete().catch(()=>{});}
+      _board=null;await dbSet(BOARD_KEY,{off:true}).catch(()=>{});await tell("The board is off. `$board here` in a channel puts it up again.");return true;
+    }
+    const r=await boardTick(g,{force:true});await tell(r?`The board is in <#${_board.channelId}> and was redrawn.`:"There is no board yet. Type `$board here` in the channel where it should go.");return true;
   }
   if(cmd==="tierroles"){                                                // v63: the tier roles of Exchange and Swap on one fair ladder, checked and fixed now
     const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());
@@ -15937,7 +16317,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -16129,6 +16509,8 @@ client.on(Events.InteractionCreate,async interaction=>{
   try{
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("op_")){await opInteraction(interaction).catch(err=>console.error("[panel] button:",err&&err.message));return;}      // v58: the owner panel
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("bal_")){await balInteraction(interaction).catch(err=>console.error("[bal] button:",err&&err.message));return;}      // v50: $bal's Refresh
+    if(typeof interaction.customId==="string"&&interaction.customId.startsWith("kx_")&&await kxInteraction(interaction))return;      // v64: card, recap
+    if(interaction.isUserContextMenuCommand&&interaction.isUserContextMenuCommand())return void await kxCommand(interaction,"verify");      // v64: Apps > Verify with Konvert
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("mm_")&&await mmInteraction(interaction))return;       // the built-in server middleman bot's buttons, menus and forms
     if(interaction.isChatInputCommand()){
       // Owner-only commands: check OWNER_IDS regardless of Discord permissions
@@ -16138,6 +16520,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       }
       const cmd=interaction.commandName;
 
+      if(cmd==="card"||cmd==="verify"||cmd==="recap")return void await kxCommand(interaction,cmd);      // v64
       if(cmd==="help"||cmd==="postguide"){return handleGuide(interaction,{post:cmd==="postguide"});}
 
       if(cmd==="postexchange"){await interaction.channel.send({embeds:[mainEmbed()],components:mainButtons()});return interaction.reply({content:"Exchange embed posted.",flags:64});}
@@ -18043,7 +18426,8 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
-    setTimeout(()=>{try{wrapLook();}catch(e){console.log("[look]",e.message);}},33*1000);      // v64a: totals only, to see what the year's records hold
+    setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
+    setTimeout(()=>boardTick(guild).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
