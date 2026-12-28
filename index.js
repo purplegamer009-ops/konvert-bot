@@ -14435,6 +14435,25 @@ function bizStats(from,to,rows){
   s.avgDeal=s.exchanges?s.volume/s.exchanges:0;
   return s;
 }
+// v64a: look only. Prints totals about the stored exchanges (never a name or an id), so the new pictures are built on what is really there.
+function wrapLook(){
+  const rows=bizRows(),done=rows.filter(([,t])=>bizDone(t)),by=f=>{const m={};for(const [k,t] of done){const x=f(t,k);m[x]=(m[x]||0)+1;}return Object.entries(m).sort((a,b)=>b[1]-a[1]).slice(0,40).map(([k,v])=>`${k}:${v}`).join(" ");};
+  const yr=t=>{const a=Number(t.completedAt)||0;return a?String(bizParts(a).y):"none";};
+  console.log(`[look] rows ${rows.length} done ${done.length} | year ${by(yr)}`);
+  console.log(`[look] month ${by(t=>{const a=Number(t.completedAt)||0;if(!a)return "none";const p=bizParts(a);return `${p.y}-${String(p.m).padStart(2,"0")}`;})}`);
+  console.log(`[look] method ${by(t=>t.method||"none")}`);
+  console.log(`[look] coin ${by(t=>t.coin?String(t.coin).toUpperCase().slice(0,12):"none")}`);
+  console.log(`[look] direction ${by(t=>t.direction||"none")} | completedBy ${by(t=>t.completedBy?"yes":"no")} | createdAt ${by(t=>Number(t.createdAt)>0?"yes":"no")} | claimedAt ${by(t=>Number(t.claimedAt)>0?"yes":"no")} | snowflake key ${by((t,k)=>/^\d{15,22}$/.test(k)?"yes":"no")}`);
+  const cl={},ex={};for(const [,t] of done){if(yr(t)==="2026"&&t.userId)cl[t.userId]=(cl[t.userId]||0)+1;if(t.completedBy)ex[t.completedBy]=(ex[t.completedBy]||0)+1;}
+  const d=Object.values(cl).sort((a,b)=>b-a),e=Object.values(ex).sort((a,b)=>b-a);
+  console.log(`[look] clients in 2026: ${d.length} | exchanges each, top ${d.slice(0,12).join(",")} | with 1: ${d.filter(x=>x===1).length}, 2-4: ${d.filter(x=>x>1&&x<5).length}, 5+: ${d.filter(x=>x>4).length}`);
+  console.log(`[look] exchangers ever: ${e.length} | completed each: ${e.slice(0,30).join(",")}`);
+  const mins=done.filter(([,t])=>Number(t.claimedAt)>0&&Number(t.completedAt)>Number(t.claimedAt)).map(([,t])=>(t.completedAt-t.claimedAt)/60000).sort((a,b)=>a-b),q=p=>mins.length?mins[Math.floor((mins.length-1)*p)].toFixed(1):"-";
+  const tot=done.filter(([,t])=>Number(t.createdAt)>0&&Number(t.completedAt)>Number(t.createdAt)).map(([,t])=>(t.completedAt-t.createdAt)/60000).sort((a,b)=>a-b),r=p=>tot.length?tot[Math.floor((tot.length-1)*p)].toFixed(1):"-";
+  console.log(`[look] claim to complete (min), ${mins.length}: p10 ${q(.1)} p25 ${q(.25)} p50 ${q(.5)} p75 ${q(.75)} p90 ${q(.9)} | open to complete, ${tot.length}: p10 ${r(.1)} p50 ${r(.5)} p90 ${r(.9)}`);
+  const a=done.map(([,t])=>bizAmt(t)).sort((x,y)=>x-y);console.log(`[look] amounts: median $${a.length?a[a.length>>1].toFixed(0):0} max $${a.length?a[a.length-1].toFixed(0):0} | adjustment rows ${rows.filter(([,t])=>t&&t.method==="adjustment").length} | adjustment_deal ${rows.filter(([,t])=>t&&t.method==="adjustment_deal").length}`);
+  const mm=[..._mmCache.values()];const st={};for(const x of mm)st[x.state]=(st[x.state]||0)+1;console.log(`[look] mm deals in memory: ${mm.length} ${JSON.stringify(st)}`);
+}
 const BIZ_METHOD={paypal:"PayPal",cashapp:"Cash App",zelle:"Zelle",venmo:"Venmo",applepay:"Apple Pay",googlepay:"Google Pay",chime:"Chime",bank:"Bank",wire:"Wire",iban:"IBAN",interac:"Interac",revolut:"Revolut",skrill:"Skrill",upi:"UPI",giftcard:"Gift Card",crypto:"Crypto",custom:"Custom",manual:"Manual",adjustment_deal:"Adjustment"};
 function bizMethod(m){const k=String(m||"other").toLowerCase().replace(/[^a-z_]/g,"");return BIZ_METHOD[k]||(k?k[0].toUpperCase()+k.slice(1):"Other");}
 // all time: exactly the server counter (no date needed), plus its fees
@@ -18022,6 +18041,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
+    setTimeout(()=>{try{wrapLook();}catch(e){console.log("[look]",e.message);}},33*1000);      // v64a: totals only, to see what the year's records hold
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
