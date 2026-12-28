@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v64b";
+const BOT_VERSION="v65";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -12914,6 +12914,8 @@ function _gStats(){
     _gline("recap","your year on Konvert, in pictures, with a receipt to share"),
     _gline("rank","your spot on the leaderboard"),
     _gline("leaderboard","the top 10 clients by volume"),
+    _gline("exchangerboard","the top exchangers: this week, this month and all time"),
+    _gline("exchangerstats","how much any exchanger has exchanged, and their rank"),
     _gline("tierlist","every client tier and what it takes to reach it"),
   ])];
 }
@@ -13006,7 +13008,7 @@ function _gExchangers(){
     _gline("mywallets","see your saved addresses"),
     _gline("postwallets","post your addresses in this ticket"),
     _gline("clearwallet","remove a saved address"),
-    _gline("exchangerstats","your performance stats (or another exchanger's)"),
+    _gline("exchangerstats","how much you have exchanged (or another exchanger), with your rank"),
     "",
     "## Find tickets",
     _gline("queue","the tickets waiting for an exchanger that you can take, longest first"),
@@ -13056,7 +13058,6 @@ function _gOwners(){
     _gline("grantowner","give someone full owner permissions"),
     _gline("revokeowner","remove someone's owner permissions"),
     _gline("listowners","list every owner"),
-    _gline("exchangerboard","exchanger leaderboard"),
   ]),_gembed([
     "## Clients and stats",
     _gline("clientinfo","full info on any client"),
@@ -13346,7 +13347,7 @@ const COMMANDS=[
   new SlashCommandBuilder().setName("note").setDescription("[Owner] Add a staff note to this ticket").addStringOption(o=>o.setName("text").setDescription("Note").setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("volume").setDescription("[Owner] Server volume stats").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("snapshot").setDescription("[Owner] Full server snapshot").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
-  new SlashCommandBuilder().setName("exchangerboard").setDescription("[Owner] Exchanger leaderboard").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+  new SlashCommandBuilder().setName("exchangerboard").setDescription("The top exchangers: this week, this month and all time"),
   new SlashCommandBuilder().setName("thankclient").setDescription("[Owner] Send a thank-you DM to a client").addUserOption(o=>o.setName("client").setDescription("Client to thank").setRequired(true)).addNumberOption(o=>o.setName("amount").setDescription("Amount (USD)").setRequired(false)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("passes").setDescription("[Owner] View exchange pass holders").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName("postinfo").setDescription("[Owner] Post the Info embed").setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
@@ -13397,7 +13398,7 @@ const COMMANDS=[
   new SlashCommandBuilder().setName("alert").setDescription("Get a DM when a coin hits your target price").addStringOption(o=>o.setName("coin").setDescription("Coin ticker e.g. BTC").setRequired(true)).addNumberOption(o=>o.setName("price").setDescription("Target price in USD").setRequired(true)).addStringOption(o=>o.setName("direction").setDescription("Alert when price goes above or below").setRequired(true).addChoices({name:"Above",value:"above"},{name:"Below",value:"below"})),
   new SlashCommandBuilder().setName("myalerts").setDescription("View your active price alerts"),
   new SlashCommandBuilder().setName("clearalerts").setDescription("Remove all your price alerts"),
-  new SlashCommandBuilder().setName("exchangerstats").setDescription("View your exchanger performance stats").addUserOption(o=>o.setName("user").setDescription("Exchanger to check").setRequired(false)),
+  new SlashCommandBuilder().setName("exchangerstats").setDescription("How much you, or any exchanger, have exchanged").addUserOption(o=>o.setName("user").setDescription("Another exchanger (leave blank for yourself)").setRequired(false)),
   new SlashCommandBuilder().setName("tierlist").setDescription("See all client tiers and their requirements"),
   new SlashCommandBuilder().setName("card").setDescription("Your Konvert member card, in the metal of your tier").addUserOption(o=>o.setName("user").setDescription("Somebody else's card").setRequired(false)),
   new SlashCommandBuilder().setName("verify").setDescription("Is this person really Konvert staff? Check before you trust anyone").addUserOption(o=>o.setName("user").setDescription("The person to check (you can paste an ID)").setRequired(true)),
@@ -14402,27 +14403,6 @@ function clientNumbers(rows){
   return {first,no:new Map(order.map(([u],i)=>[u,i+1])),total:order.length};
 }
 
-// v65a: look only. How exchanges are credited to exchangers, and which channel announcements go to. It changes nothing.
-async function exLook(guild){
-  await guild.members.fetch().catch(()=>{});
-  const rows=bizRows(),done=rows.filter(([,t])=>bizDone(t)),real=done.filter(([,t])=>realDone(t)),man=k=>!/^\d{15,22}$/.test(String(k)),day=t=>{const a=Number(t.completedAt)||0;return a?bizDayKey(a):"?";};
-  const by=new Map();for(const [k,t] of real){const u=t.completedBy||"none",e=by.get(u)||{n:0,v:0,man:0,self:0,max:0,f:Infinity,l:0,str:0};e.n++;e.v+=bizAmt(t);if(man(k))e.man++;if(t.userId===u)e.self++;e.max=Math.max(e.max,bizAmt(t));const a=Number(t.completedAt)||0;if(a){e.f=Math.min(e.f,a);e.l=Math.max(e.l,a);}if(typeof t.amountUSD==="string")e.str++;by.set(u,e);}
-  console.log(`[ex] real ${real.length} by ${by.size} people | vouched ${real.filter(([,t])=>t.status==="vouched").length} completed ${real.filter(([,t])=>t.status==="completed").length} | amounts stored as text ${real.filter(([,t])=>typeof t.amountUSD==="string").length} | by hand ${real.filter(([k])=>man(k)).length}`);
-  for(const [u,e] of [...by.entries()].sort((a,b)=>b[1].n-a[1].n)){const m=guild.members.cache.get(u),us=m?m.user:await client.users.fetch(u).catch(()=>null);console.log(`[ex] ${u} "${(m&&m.displayName)||(us&&(us.globalName||us.username))||"?"}" ${m?"here":"left"} ${staffKind(m)||"-"} n${e.n} $${e.v.toFixed(2)} hand${e.man} self${e.self} max$${e.max.toFixed(0)} ${e.f<Infinity?bizDayKey(e.f):"?"}..${e.l?bizDayKey(e.l):"?"}`);}
-  const adj=new Map();for(const [,t] of done)if(t.method==="adjustment_deal"){const e=adj.get(t.completedBy)||{n:0,v:0};e.n++;e.v+=bizAmt(t);adj.set(t.completedBy,e);}
-  console.log(`[ex] staff corrections that were counted as exchanges: ${[...adj.entries()].map(([u,e])=>`${u} x${e.n} $${e.v.toFixed(2)}`).join(" | ")||"none"}`);
-  for(const [k,t] of real.filter(([,t])=>t.userId===t.completedBy))console.log(`[ex] self ${k} ${day(t)} $${bizAmt(t)} ${t.method} ${t.coin||"-"} claimedBy ${t.claimedBy||"-"} user ${t.userId} notes ${String(t.notes||"").slice(0,60)}`);
-  const mis=real.filter(([,t])=>t.claimedBy&&t.completedBy&&t.claimedBy!==t.completedBy);console.log(`[ex] claimed by one, credited to another: ${mis.length} of ${real.filter(([,t])=>t.claimedBy).length}`);for(const [k,t] of mis.slice(0,30))console.log(`[ex] mis ${k} ${day(t)} $${bizAmt(t)} ${t.method} claimed ${t.claimedBy} credited ${t.completedBy} client ${t.userId}`);
-  const tick=real.filter(([k])=>!man(k));let dbl=0;for(const [k,t] of real.filter(([k])=>man(k))){const twin=tick.find(([,x])=>x.userId===t.userId&&Math.abs(bizAmt(x)-bizAmt(t))<0.011*Math.max(1,bizAmt(t))&&Math.abs((x.completedAt||0)-(t.completedAt||0))<36*3600e3);if(twin){dbl++;if(dbl<=40)console.log(`[ex] twin ${k} ${day(t)} $${bizAmt(t)} "${t.method}" by ${t.completedBy} ~ ticket ${twin[0]} ${day(twin[1])} $${bizAmt(twin[1])} ${twin[1].method} by ${twin[1].completedBy} apart ${Math.round(Math.abs(twin[1].completedAt-t.completedAt)/60000)}min`);}}
-  const hand=real.filter(([k])=>man(k));let hd=0;for(let i=0;i<hand.length;i++)for(let j=i+1;j<hand.length;j++){const a=hand[i][1],b=hand[j][1];if(a.userId===b.userId&&a.completedBy===b.completedBy&&bizAmt(a)===bizAmt(b)&&Math.abs(a.completedAt-b.completedAt)<10*60e3){hd++;if(hd<=20)console.log(`[ex] same twice by hand ${hand[i][0]} ${hand[j][0]} $${bizAmt(a)} ${day(a)} apart ${Math.round(Math.abs(a.completedAt-b.completedAt)/1000)}s`);}}
-  console.log(`[ex] by hand that match a ticket: ${dbl} | entered by hand twice: ${hd}`);
-  for(const [k,t] of real.filter(([,t])=>bizAmt(t)>=50000)){const {walletInfo,...r}=t;console.log(`[ex] huge ${k} ${JSON.stringify(r).slice(0,900)}`);}
-  const near=rows.filter(([,t])=>t&&t.method==="adjustment").map(([,t])=>parseFloat(t.amountUSD)||0).sort((a,b)=>a-b);console.log(`[ex] negative corrections: ${near.length}, biggest ${near.slice(0,6).join(", ")}`);
-  const src={};for(const [k,t] of hand){const n=String(t.notes||"none").replace(/\d+/g,"#").slice(0,40);src[n]=(src[n]||0)+1;}console.log(`[ex] where hand entries came from: ${JSON.stringify(src)}`);
-  for(const c of [...guild.channels.cache.values()].filter(c=>c.type!==4&&!(_mem.tickets||{})[c.id]&&!(CONFIG.TICKET_CATEGORY&&c.parentId===CONFIG.TICKET_CATEGORY)).sort((a,b)=>(a.rawPosition||0)-(b.rawPosition||0))){const ev=c.permissionsFor?c.permissionsFor(guild.roles.everyone):null;console.log(`[chan] ${c.id} type${c.type} "${c.name}" in "${c.parent?c.parent.name:"-"}" everyone:${ev?`${ev.has(PermissionFlagsBits.ViewChannel)?"see":"-"}/${ev.has(PermissionFlagsBits.SendMessages)?"write":"-"}`:"?"}`);}
-  for(const c of [...guild.channels.cache.values()].filter(c=>(c.type===5||/announ|news|update/i.test(c.name||""))&&c.messages)){const ms=await c.messages.fetch({limit:12}).catch(()=>null);if(!ms){console.log(`[chan] #${c.name}: could not read`);continue;}for(const m of ms.values())console.log(`[chan] #${c.name} ${new Date(m.createdTimestamp).toISOString().slice(0,16)} by ${m.author&&m.author.username}${m.author&&m.author.bot?" (bot)":""} everyone:${m.mentions&&m.mentions.everyone} roles:${m.mentions&&m.mentions.roles?m.mentions.roles.size:0} | ${String(m.content||"").replace(/\s+/g," ").slice(0,140)} | ${(m.embeds||[]).map(e=>e.title||(e.description||"").slice(0,60)).join(" / ")}`);}
-}
-
 // ── The member card ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 async function cardFacts(guild,user){
   const rows=bizRows(),mine=rows.map(r=>r[1]).filter(t=>t.userId===user.id&&realDone(t)),nums=clientNumbers(rows),vol=getUserVolume(user.id),tier=getTier(vol),next=getNextTier(vol);
@@ -14473,6 +14453,147 @@ async function tierUpPost(guild,uid,up){
   }catch(e){console.log("[tier-up]",e.message);return false;}
 }
 
+// ── Who did an exchange: one rule behind every exchanger number (v65) ────────────────────────────────────────────────────────────
+// The badge, /verify, /exchangerstats, /exchangerboard, the weekly report, the dashboard, the digest and the recap all count with this. A finished exchange
+// counts for the exchanger it is credited to, except:
+//   · a staff correction (/adjuststats): it moves a client's total, nobody exchanged anything
+//   · one credited to the client themselves: nobody is their own exchanger (old tickets could be closed that way)
+//   · the same exchange twice, by ticket and by hand (/vouch): same client and amount within 15 minutes, with the same method or exchanger. It counts once,
+//     for the person named by hand (the name was typed for that exchange on purpose)
+//   · one that staff took back: a correction of minus exactly that amount for the same client. (The same amount given to somebody else is a move between two
+//     accounts, not a take-back: then it still counts.)
+// Some old records hold a typed name in place of an account ("jswaps"): it counts for the account with exactly that username, or for nobody.
+// Nothing is rewritten: the records stay as they are.
+// One person with more than one account is one exchanger: _exSame says which account counts as which. It starts with J's own accounts (Konvert has one owner, J:
+// the first account's last exchange is on August 7, 2026, the current one's first on August 8) and `$same @other @main` changes it.
+const EX_TWICE_MS=15*60*1000,_exAcc=x=>/^\d{15,25}$/.test(String(x||""));
+const EX_SAME_KEY="konvert_ex_same",EX_SAME_START={"1203760586379370601":"1506173494398812220","1477675719579537458":"1506173494398812220","998806462153359410":"1506173494398812220"};
+let _exSame={...EX_SAME_START};
+const exMain=id=>_exSame[id]||id;
+function exNames(rows){
+  const m=new Map(),put=(n,id)=>{const k=String(n||"").replace(/#\d{1,4}$/,"").trim().toLowerCase();if(!k||!_exAcc(id))return;if(m.has(k)&&m.get(k)!==id)m.set(k,null);else if(!m.has(k))m.set(k,id);};      // (two accounts with one name: nobody)
+  const g=client.guilds&&client.guilds.cache?(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first()):null;
+  const now=new Map();if(g&&g.members&&g.members.cache)for(const x of g.members.cache.values())if(x&&x.user&&x.user.username)now.set(String(x.user.username).toLowerCase(),x.id);
+  for(const [,t] of rows)if(t&&t.userTag&&t.userId)put(t.userTag,t.userId);
+  for(const [k,id] of now)m.set(k,id);                                       // who wears the name today comes first
+  return m;
+}
+function exLedgerOf(rows){
+  const real=rows.filter(([,t])=>realDone(t)),left={self:[],twice:[],back:[],name:[]},who=new Map(),skip=new Set();let names=null;
+  for(const [k,t] of real){
+    let w=t.completedBy;
+    if(w&&!_exAcc(w)){if(!names)names=exNames(rows);w=names.get(String(w).replace(/^@/,"").trim().toLowerCase())||null;if(!w){left.name.push([k,t]);skip.add(k);continue;}}
+    if(!w){left.name.push([k,t]);skip.add(k);continue;}
+    who.set(k,exMain(String(w)));
+  }
+  // by ticket and by hand
+  const hand=real.filter(([k])=>String(k).startsWith("manual_")&&!skip.has(k)),byClient=new Map();
+  for(const r of real){if(String(r[0]).startsWith("manual_"))continue;const a=byClient.get(r[1].userId)||[];a.push(r);byClient.set(r[1].userId,a);}
+  for(const [k,t] of hand){
+    const p=sidesOf(t).pay,twin=(byClient.get(t.userId)||[]).filter(([q,x])=>!left.twice.some(z=>z[0]===q)&&Math.abs(bizAmt(x)-bizAmt(t))<0.005&&Math.abs((Number(x.completedAt)||0)-(Number(t.completedAt)||0))<=EX_TWICE_MS&&((p&&sidesOf(x).pay===p)||who.get(q)===who.get(k)))
+      .sort((a,b)=>Math.abs(a[1].completedAt-t.completedAt)-Math.abs(b[1].completedAt-t.completedAt))[0];
+    if(twin){left.twice.push(twin);skip.add(twin[0]);}
+  }
+  for(const [k,t] of real)if(!skip.has(k)&&who.get(k)===exMain(String(t.userId))){left.self.push([k,t]);skip.add(k);}
+  // taken back by staff
+  const done=rows.filter(([,t])=>bizDone(t)),fix=rows.filter(([,t])=>t&&t.method==="adjustment"&&parseFloat(t.amountUSD)<0).sort((a,b)=>(Number(a[1].completedAt)||0)-(Number(b[1].completedAt)||0)),used=new Set();
+  for(const [,n] of fix){
+    const amt=-parseFloat(n.amountUSD),at=Number(n.completedAt)||Infinity;
+    if(done.some(([,t])=>t.method==="adjustment_deal"&&t.userId!==n.userId&&Math.abs(bizAmt(t)-amt)<0.005&&Math.abs((Number(t.completedAt)||0)-at)<7*86400000))continue;      // moved to another account
+    const hit=done.filter(([k,t])=>t.userId===n.userId&&!used.has(k)&&Math.abs(bizAmt(t)-amt)<0.005&&(Number(t.completedAt)||0)<=at+60000).sort((a,b)=>(b[1].completedAt||0)-(a[1].completedAt||0))[0];
+    if(!hit)continue;
+    used.add(hit[0]);if(realDone(hit[1])&&!skip.has(hit[0])){left.back.push(hit);skip.add(hit[0]);}
+  }
+  const list=[],whoOf=new Map();
+  for(const [k,t] of real){if(skip.has(k))continue;const w=who.get(k);whoOf.set(k,w);list.push({k,t,who:w,amt:bizAmt(t),at:Number(t.completedAt)||0});}
+  list.sort((a,b)=>a.at-b.at);
+  return {list,whoOf,left,total:real.length};
+}
+let _exL=null;const _exW=new WeakMap();
+function exLedger(rows){
+  if(rows){if(!_exW.has(rows))_exW.set(rows,exLedgerOf(rows));return _exW.get(rows);}
+  const src=_mem.tickets,n=src?Object.keys(src).length:0;
+  if(!_exL||_exL.src!==src||_exL.n!==n||Date.now()-_exL.at>3000)_exL={src,n,at:Date.now(),l:exLedgerOf(bizRows())};
+  return _exL.l;
+}
+// Everyone's exchanges in [from, to): account -> {n, vol}
+function exTable(from=0,to=Infinity,rows){
+  const m=new Map();for(const x of exLedger(rows).list){if(!(x.at>=from&&x.at<to))continue;const e=m.get(x.who)||{n:0,vol:0};e.n++;e.vol+=x.amt;m.set(x.who,e);}
+  return m;
+}
+// The ranking: by amount, then by number. It is for the people who exchange here today: exchangers, staff and J. Not on it: who left or lost the role, bots, banned
+// accounts, marked scammers, and an exchanger J is reviewing right now.
+const _exGone=new Map();
+async function exMember(guild,id){
+  const hit=guild.members.cache.get(id);if(hit)return hit;
+  if((_exGone.get(id)||0)>Date.now()-30*60000)return null;
+  const m=await guild.members.fetch(id).catch(()=>null);if(!m)_exGone.set(id,Date.now());else _exGone.delete(id);
+  return m;
+}
+const exBad=(m,id)=>!isOwner(id,m)&&!!((load("blacklist")||{})[id]||_hasRole(m,SCAMMER_ROLE_ID)||isSuspended(id));
+async function exRanking(guild,from=0,to=Infinity){
+  const all=await Promise.all([...exTable(from,to)].map(async([id,e])=>({id,member:await exMember(guild,id),n:e.n,vol:e.vol})));
+  return all.filter(r=>r.member&&!(r.member.user&&r.member.user.bot)&&staffKind(r.member)&&!exBad(r.member,r.id)).sort((a,b)=>b.vol-a.vol||b.n-a.n||(a.id<b.id?-1:1));
+}
+// "Bear - Up To $75" is Bear, "Rdx - 🐐" is Rdx: the limit is not part of a name (what else somebody writes there stays)
+const exShort=n=>{const s=String(n||"").replace(/\s*[-|\u2013\u2014~\u2022\u00b7]*\s*(?:up\s*to|use\s*mm|mm\s*always|always\s*mm)\b.*$/i,"").replace(/[\s\-|\u2013\u2014~\u2022\u00b7]+$/,"").trim();return s||String(n||"");};
+const EX_PERIODS={w:["This Week",now=>bizWeekStart(now)],m:["This Month",now=>{const p=bizParts(now);return bizUtc(p.y,p.m,1);}],a:["All Time",()=>0]};
+const _exN=n=>`${n.toLocaleString("en-US")} ${n===1?"exchange":"exchanges"}`,_exM=v=>"$"+Math.round(v).toLocaleString("en-US");
+const EX_NOTE="By amount exchanged, among the people who exchange here today.";
+async function exBoardPayload(guild,period){
+  const key=EX_PERIODS[period]?period:"a",[label,start]=EX_PERIODS[key],all=await exRanking(guild,start(Date.now())),top=all.slice(0,10);
+  const names=await Promise.all(top.map(async r=>exShort(await xcName(guild,r.id,"Exchanger")))),faces=await Promise.all(top.map(r=>faceBuf(r.member)));
+  const row=new ActionRowBuilder().addComponents(...Object.entries(EX_PERIODS).map(([k,[l]])=>{const b=kBtn(`kx_eb__${k}`,l,k===key?ButtonStyle.Primary:ButtonStyle.Secondary);if(k===key)b.setDisabled(true);return b;}),kBtn("kx_ex__me","My Stats",ButtonStyle.Success));
+  const b=await art("exBoard",{period:label.toUpperCase(),note:EX_NOTE,rows:top.map((r,i)=>({id:r.id,name:names[i],avatar:faces[i],total:_exM(r.vol),count:_exN(r.n),owner:staffKind(r.member)==="owner"})),more:all.length>10?`+${all.length-10} more`:`${all.length} exchangers`});
+  const lines=top.map((r,i)=>`**${i+1}.** ${names[i]}  ·  **${_exM(r.vol)}**  ·  ${_exN(r.n)}`);
+  if(!b)return {embeds:[kEmbed("Exchangers").setTitle(`Top Exchangers · ${label}`).setDescription([lines.join("\n")||"Nobody yet.",kNote(EX_NOTE)].join("\n\n"))],files:[],components:[row],allowedMentions:{parse:[]}};
+  return {embeds:[],files:[{attachment:b,name:`konvert-exchangers-${key}.png`,description:`Top exchangers, ${label.toLowerCase()}: ${top.map((r,i)=>`${i+1}. ${names[i]} ${_exM(r.vol)}`).join(", ")||"nobody yet"}`.slice(0,1000)}],components:[row],allowedMentions:{parse:[]}};
+}
+// One exchanger's numbers, or null when the account never finished an exchange as an exchanger
+async function exFacts(guild,user){
+  const id=exMain(user.id),L=exLedger().list.filter(x=>x.who===id);if(!L.length)return null;
+  const now=Date.now(),sum=a=>a.reduce((s,x)=>s+x.amt,0),since=k=>L.filter(x=>x.at>=EX_PERIODS[k][1](now)),wk=since("w"),mo=since("m"),rank=await exRanking(guild),pos=rank.findIndex(r=>r.id===id)+1,p=bizParts(now),months=[];
+  for(let i=11;i>=0;i--){const y=p.y+Math.floor((p.m-1-i)/12),m=((p.m-1-i)%12+12)%12,a=bizUtc(y,m+1,1),b=m===11?bizUtc(y+1,1,1):bizUtc(y,m+2,1);months.push([_MON[m],+sum(L.filter(x=>x.at>=a&&x.at<b)).toFixed(2)]);}
+  const pay=_tally(L,x=>sidesOf(x.t).pay)[0],coin=_tally(L,x=>sidesOf(x.t).coin)[0];
+  return {id,n:L.length,vol:sum(L),avg:sum(L)/L.length,clients:new Set(L.map(x=>x.t.userId).filter(Boolean)).size,big:Math.max(...L.map(x=>x.amt)),week:{n:wk.length,vol:sum(wk)},month:{n:mo.length,vol:sum(mo)},pay:pay?pay[0]:null,coin:coin?coin[0]:null,first:L[0].at,rank:pos||null,of:rank.length,months,fees:L.reduce((s,x)=>s+(ticketFee(x.t)||0),0)};
+}
+// Somebody who never exchanged for a client still gets an answer: their own numbers as a client
+function exNobody(user,self,name){
+  const v=getUserVolume(user.id),n=getUserDealCount(user.id),who=self?"You haven't":`**${name}** hasn't`;
+  if(!(v>0)||!n)return `${who} finished an exchange on Konvert yet.${self&&CONFIG.EXCHANGE_CHANNEL?` The first one starts in <#${CONFIG.EXCHANGE_CHANNEL}>.`:""}`;
+  return `${who} exchanged for a client yet. As a client: **${fmtUSD(v)}** in **${_exN(n)}** (${tierWord(getTier(v))}). ${self?"`/card` shows it as a card.":`\`/card\` shows their card.`}`;
+}
+async function exStatsPayload(guild,user,f){
+  const member=await exMember(guild,f.id),name=exShort(await xcName(guild,f.id,"Exchanger")),kind=staffKind(member);
+  const b=await art("exStats",{id:f.id,name,avatar:await faceBuf(member||(f.id===user.id?user:null)),kind,since:f.first?monYear(f.first):null,total:fmtUSD(f.vol),rank:f.rank,of:f.of,months:f.months.map(([l,v])=>[l[0],v]),
+    cells:[["EXCHANGES",f.n.toLocaleString("en-US")],["AVERAGE",fmtUSD(f.avg)],["CLIENTS",f.clients.toLocaleString("en-US")],["BIGGEST",fmtUSD(f.big)],["THIS WEEK",fmtUSD(f.week.vol)],["THIS MONTH",fmtUSD(f.month.vol)],["TOP METHOD",f.pay||"\u2014"],["TOP COIN",f.coin||"\u2014"]]});
+  const text=`**${fmtUSD(f.vol)}** exchanged in **${_exN(f.n)}**${f.rank?`  ·  rank **#${f.rank}** of ${f.of}`:""}\nThis week **${fmtUSD(f.week.vol)}** (${f.week.n})  ·  this month **${fmtUSD(f.month.vol)}** (${f.month.n})\nAverage ${fmtUSD(f.avg)}  ·  ${f.clients} ${f.clients===1?"client":"clients"}  ·  biggest ${fmtUSD(f.big)}`;
+  const row=new ActionRowBuilder().addComponents(kBtn("kx_ebn__a","Leaderboard",ButtonStyle.Secondary),kBtn("kx_ex__me","My Stats",ButtonStyle.Secondary));
+  if(!b)return {embeds:[kEmbed("Exchanger Stats").setTitle(name).setDescription(text)],components:[row],allowedMentions:{parse:[]}};
+  return {files:[{attachment:b,name:"konvert-exchanger.png",description:`${name}: ${text.replace(/\*\*/g,"").replace(/\s*\n/g,". ")}`.slice(0,1000)}],components:[row],allowedMentions:{parse:[]}};
+}
+const exFees=(f,self)=>`${self?"Only you can see this":"Only you can see this (owner)"}: the Konvert fees on ${self?"your":"these"} ${_exN(f.n)} come to **${fmtUSD(f.fees)}**.`;
+// /vouch for an exchange that is already on record from its own ticket (same client and amount, finished in the last 15 minutes): it is not added a second time. The
+// ticket's credit goes to the exchanger that was named (that is what /vouch was used for each time it happened). The same /vouch again within five minutes says it
+// really is another exchange: then it is added, and the first one gets its exchanger back.
+const _vouchSeen=new Map();
+function vouchTwin(clientId,exchId,amount){
+  const now=Date.now(),key=`${clientId}:${exchId}:${Number(amount).toFixed(2)}`,seen=_vouchSeen.get(key),all=_mem.tickets||{};
+  if(seen&&now-seen.at<5*60*1000){_vouchSeen.delete(key);const t=all[seen.k];if(t&&seen.was!==undefined&&t.completedBy===exchId){t.completedBy=seen.was;save("tickets",all);_exL=null;}return null;}
+  const hit=Object.entries(all).filter(([k,t])=>bizIsTicket(k,t)&&bizDone(t)&&t.userId===clientId&&Math.abs(bizAmt(t)-Number(amount))<0.005&&now-(Number(t.completedAt)||0)<=EX_TWICE_MS).sort((a,b)=>b[1].completedAt-a[1].completedAt)[0];
+  if(!hit)return null;
+  const [k,t]=hit,was=t.completedBy,same=was===exchId,again="\nIf this really is another exchange, run the same command again within 5 minutes.";
+  _vouchSeen.set(key,{at:now,k,...(same?{}:{was})});
+  if(!same){t.completedBy=exchId;save("tickets",all);_exL=null;}
+  return `This exchange is already on record from its ticket (**${fmtUSD(bizAmt(t))}**, <t:${Math.floor(t.completedAt/1000)}:R>), so it was not added twice. ${same?"Nothing was changed.":`It was credited to <@${was}>; it is now credited to <@${exchId}>.`}${again}`;
+}
+// Once per start: how the records add up, so a wrong number can be traced
+function exLog(){
+  const l=exLedger(),s=a=>`${a.length} ($${a.reduce((x,[,t])=>x+bizAmt(t),0).toFixed(2)})`;
+  console.log(`[exchangers] ${l.total} finished exchanges: ${l.list.length} count for ${new Set(l.list.map(x=>x.who)).size} exchangers ($${l.list.reduce((x,y)=>x+y.amt,0).toFixed(2)}) | left out: own exchange ${s(l.left.self)}, entered twice ${s(l.left.twice)}, taken back by staff ${s(l.left.back)}, no account for the name ${s(l.left.name)}`);
+  return l;
+}
+
 // ── The badge, and /verify ───────────────────────────────────────────────────────────────────────────────────────────────────────
 const SWAP_BOT_ID="1528418047776395305",SCAMMER_ROLE_ID="1478412175822295090";
 // Every staff role on the server (from its role list, Dec 28 2026), beside the ones in the bot's settings: /verify must never call a real one fake.
@@ -14490,8 +14611,7 @@ function staffKind(member){
 }
 const staffTitle=member=>{const id=Object.keys(SHOW_STAFF_ROLES).find(x=>_hasRole(member,x));return id?SHOW_STAFF_ROLES[id]:"Part of the Konvert team";};
 function exchangerRecord(uid){
-  let n=0,vol=0,first=0;
-  for(const [,t] of bizRows()){if(t&&t.completedBy===uid&&realDone(t)){n++;vol+=bizAmt(t);const at=Number(t.completedAt)||0;if(at&&(!first||at<first))first=at;}}
+  const id=exMain(uid);let n=0,vol=0,first=0;for(const x of exLedger().list)if(x.who===id){n++;vol+=x.amt;if(x.at&&(!first||x.at<first))first=x.at;}
   return {n,vol,first};
 }
 const _bfacts=r=>r.n?[[r.n.toLocaleString("en-US"),r.n===1?"exchange completed":"exchanges completed"],[formatVolumeShort(r.vol),"handled"]]:[];
@@ -14557,7 +14677,7 @@ function recapFacts(uid,year,rows){
   const quick=mine.filter(([k,t])=>/^\d{15,22}$/.test(String(k))&&Number(t.createdAt)>0&&t.completedAt-t.createdAt>=60000).map(([,t])=>(t.completedAt-t.createdAt)/60000).sort((a,b)=>a-b)[0];
   const months=_tally(mine,([,t])=>String(bizParts(t.completedAt).m).padStart(2,"0")),peak=hours.indexOf(Math.max(...hours)),big=mine.reduce((a,b)=>bizAmt(b[1])>bizAmt(a[1])?b:a)[1];
   const share=(a,b)=>hours.reduce((s,n,h)=>s+((a<=b?h>=a&&h<=b:h>=a||h<=b)?n:0),0),part=[["Night Owl",share(23,4)],["Early Bird",share(5,10)],["Day Trader",share(11,16)],["After Hours",share(17,22)]].sort((a,b)=>b[1]-a[1])[0];
-  const mate=_tally(mine,([,t])=>t.completedBy&&t.completedBy!==uid?t.completedBy:null)[0];
+  const whoOf=exLedger().whoOf,mate=_tally(mine,([k])=>whoOf.get(k)||null)[0];
   return {uid,year,count:only?Math.max(mine.length,getUserDealCount(uid)):mine.length,real:mine.length,volume,crowd,me:Math.min(below,crowd.length-1),rank:above+1,of:crowd.length,pct:Math.floor(below/crowd.length*100),
     coins:_tally(mine,([,t])=>sidesOf(t).coin),pays:_tally(mine,([,t])=>sidesOf(t).pay),hours,peak,type:part[0],month:_MONTH[Number(months[0][0])-1],monthN:months[0][1],fast:quick||null,big:bizAmt(big),
     first:mine[0][1],mate:mate&&mate[1]>=2?{id:mate[0],n:mate[1]}:null,no:clientNumbers(rows).no.get(uid)||null};
@@ -14594,7 +14714,7 @@ function recapServer(year,rows){
   const inY=_inYear(year),done=rows.map(r=>r[1]).filter(t=>bizDone(t)&&inY(t)),real=done.filter(realDone);if(!real.length)return null;
   const days=_tally(real,t=>bizDayKey(t.completedAt)),months=_tally(real,t=>String(bizParts(t.completedAt).m).padStart(2,"0")),hours=_tally(real,t=>String(bizParts(Number(t.createdAt)||t.completedAt).h).padStart(2,"0"));
   const [dy,dm,dd]=days[0][0].split("-").map(Number);
-  return {year,count:done.length,volume:done.reduce((s,t)=>s+bizAmt(t),0),clients:new Set(real.map(t=>t.userId).filter(Boolean)).size,exchangers:new Set(real.map(t=>t.completedBy).filter(Boolean)).size,
+  return {year,count:done.length,volume:done.reduce((s,t)=>s+bizAmt(t),0),clients:new Set(real.map(t=>t.userId).filter(Boolean)).size,exchangers:new Set(exLedger().list.filter(x=>inY(x.t)).map(x=>x.who)).size,
     coin:_tally(real,t=>sidesOf(t).coin)[0]||null,pay:_tally(real,t=>sidesOf(t).pay)[0]||null,month:[_MONTH[Number(months[0][0])-1],months[0][1]],day:[`${_MON[dm-1]} ${dd}`,days[0][1],dy],hour:hourWord(Number(hours[0][0]))};
 }
 const KONVERT_SEAL="konvert-server-93";                  // Konvert's own seal (violet and cyan)
@@ -14661,6 +14781,18 @@ async function kxCommand(interaction,cmd){
     await interaction.deferReply({flags:64});
     return interaction.editReply(await verifyPayload(guild,user));
   }
+  if(cmd==="exchangerboard"){await interaction.deferReply();return interaction.editReply(await exBoardPayload(guild,"a"));}
+  if(cmd==="exchangerstats"){
+    const user=interaction.options.getUser("user")||interaction.user,self=user.id===interaction.user.id,bad=exBad(guild.members.cache.get(user.id),user.id);
+    if(!exchangerRecord(user.id).n){await interaction.deferReply({flags:64});return interaction.editReply({content:exNobody(user,self,await xcName(guild,user.id,"This person")),allowedMentions:{parse:[]}});}
+    await interaction.deferReply(bad?{flags:64}:{});
+    if(bad&&!self)return interaction.editReply(await verifyPayload(guild,user));      // banned, a marked scammer or under review: the warning, never a card with their numbers on it
+    const f=await exFacts(guild,user),p=await exStatsPayload(guild,user,f);
+    if(bad)return interaction.editReply({...p,content:exFees(f,true)});
+    await interaction.editReply(p);
+    if(self||isOwner(interaction.user.id,interaction.member))await interaction.followUp({content:exFees(f,self),flags:64}).catch(()=>{});      // (what somebody earns is between them and the owners)
+    return;
+  }
   if(cmd==="recap"){
     await interaction.deferReply({flags:64});
     const y=recapYear(),f=recapFacts(interaction.user.id,y);
@@ -14675,6 +14807,13 @@ async function kxInteraction(i){
     const user=await client.users.fetch(a).catch(()=>null);if(!user)return true;
     const p=await cardPayload(guild,user,b==="b");if(!p.files)return true;                // the other side could not be drawn: the card stays as it is
     await i.editReply({...p,attachments:[]});return true;
+  }
+  if(head==="kx_eb"){await i.deferUpdate();await i.editReply({...await exBoardPayload(guild,a),attachments:[]});return true;}      // another period, in the same message
+  if(head==="kx_ebn"){await i.deferReply({flags:64});await i.editReply(await exBoardPayload(guild,a));return true;}
+  if(head==="kx_ex"){
+    await i.deferReply({flags:64});
+    const f=await exFacts(guild,i.user);
+    await i.editReply(f?{...await exStatsPayload(guild,i.user,f),content:exFees(f,true)}:{content:exNobody(i.user,true)});return true;
   }
   if(head==="kx_recap"){
     await i.deferUpdate();
@@ -14808,8 +14947,8 @@ const bizDayLabel=ms=>new Date(ms).toLocaleDateString("en-CA",{timeZone:BIZ_TZ,m
 function bizStats(from,to,rows){
   rows=rows||bizRows();
   const s={from,to,exchanges:0,volume:0,fees:0,methods:{},exchangers:{},clients:0,newClients:0,opened:0,traded:0,noTrade:0,stillOpen:0,completion:null,claimed:0,claimMedian:null,claimAvg:null,avgDeal:0};
-  const who=new Set(),first=new Map();
-  for(const [,t] of rows){
+  const who=new Set(),first=new Map(),led=exLedger(rows).whoOf;      // (v65: exchangers are counted by the one rule in exLedgerOf)
+  for(const [k,t] of rows){
     if(!bizDone(t))continue;
     const at=Number(t.completedAt)||0;
     if(t.userId&&at){const f=first.get(t.userId);if(f==null||at<f)first.set(t.userId,at);}
@@ -14817,7 +14956,7 @@ function bizStats(from,to,rows){
     const a=bizAmt(t),fee=ticketFee(t)||0;
     s.exchanges++;s.volume+=a;s.fees+=fee;
     const m=bizMethod(t.method);(s.methods[m]=s.methods[m]||{count:0,volume:0,fees:0}).count++;s.methods[m].volume+=a;s.methods[m].fees+=fee;
-    if(t.completedBy){const e=(s.exchangers[t.completedBy]=s.exchangers[t.completedBy]||{count:0,volume:0});e.count++;e.volume+=a;}
+    const ex=led.get(k);if(ex){const e=(s.exchangers[ex]=s.exchangers[ex]||{count:0,volume:0});e.count++;e.volume+=a;}
     if(t.userId)who.add(t.userId);
   }
   s.clients=who.size;
@@ -15132,6 +15271,7 @@ const OP_HELP=[
   "`$rates here` / `$rates off` · the live rates channel · `$mm secure` · who can run outside apps in tickets",
   "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
   "`$tierroles` · put the Exchange and Swap tier roles in fair order by dollar amount (the bot also checks it at start-up and every 6 hours)",
+  "`$same @other @main` · counts two accounts of one person as one exchanger in the stats and on the leaderboard · `$same` · the list",
   "`$board here` / `$board off` · the airport board of the latest exchanges · `$recap` · posts the server's year on one receipt, with a button for everyone's own",
 ].join("\n");
 async function opPanel(uid){
@@ -15190,8 +15330,33 @@ async function opInteraction(i){
     await i.editReply({content:msg}).catch(()=>i.reply({content:msg,flags:64}).catch(()=>{}));
   }finally{_opBusy.delete(key);}
 }
+// $same @other @main (v65, owners): two accounts of one person count as one exchanger · $same off @other: apart again · $same: the list
+async function exSameCommand(message,off,ids){
+  const inServer=!!(message.guild||message.guildId),tell=async txt=>{
+    try{await message.author.send({content:txt,allowedMentions:{parse:[]}});}catch{if(inServer){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}}
+  };
+  if(inServer)message.delete().catch(()=>{});
+  const keep=async()=>{_exL=null;await dbSet(EX_SAME_KEY,_exSame).catch(e=>console.error("[exchangers] save:",e.message));};
+  if(!ids.length&&!off){
+    const by={};for(const [a,b] of Object.entries(_exSame))(by[b]=by[b]||[]).push(a);
+    await tell(Object.keys(by).length?`${Object.entries(by).map(([b,a])=>`<@${b}> also counts for ${a.map(x=>`<@${x}>`).join(", ")}.`).join("\n")}\n\`$same off @other\` takes one apart again. \`$same @other @main\` adds one.`:"Every account counts on its own. `$same @other @main` counts two accounts of one person as one exchanger.");return true;
+  }
+  if(off){
+    const gone=ids.filter(x=>_exSame[x]);for(const x of gone)delete _exSame[x];if(gone.length)await keep();
+    await tell(gone.length?`${gone.map(x=>`<@${x}>`).join(", ")} ${gone.length===1?"counts on its own":"count on their own"} again.`:"That account isn't joined to another one. `$same` shows the list.");return true;
+  }
+  if(ids.length<2||ids[0]===ids[1]){await tell("Name the other account first, then the main one: `$same @other @main`.");return true;}
+  const main=exMain(ids[ids.length-1]),others=ids.slice(0,-1).filter(x=>x!==main);
+  delete _exSame[ids[ids.length-1]];const to=ids[ids.length-1];      // the one named last is the main one from now on, even if it was joined to another before
+  for(const x of [...others,...(main!==to?[main]:[])]){_exSame[x]=to;for(const [a,b] of Object.entries(_exSame))if(b===x)_exSame[a]=to;}
+  delete _exSame[to];await keep();
+  const r=exchangerRecord(to);await tell(`${others.map(x=>`<@${x}>`).join(", ")} now ${others.length===1?"counts":"count"} as <@${to}>: ${_exN(r.n)}, ${fmtUSD(r.vol)} together. \`$same off @other\` undoes it.`);return true;
+}
 async function bizCommand(message){
-  const raw=String(message.content||"").trim(),m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)(?:\s+(\S+))?\s*$/i.exec(raw);
+  const raw=String(message.content||"").trim();
+  const same=/^\$same(?:\s+(off))?((?:\s+(?:<@!?\d{15,25}>|\d{15,25})){0,6})\s*$/i.exec(raw);
+  if(same)return isOwner(message.author.id,message.member)?exSameCommand(message,!!same[1],(same[2].match(/\d{15,25}/g)||[])):false;
+  const m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)(?:\s+(\S+))?\s*$/i.exec(raw);
   if(!m)return false;
   const cmd=m[1].toLowerCase(),arg=(m[2]||"").toLowerCase();
   if(!isOwner(message.author.id,message.member))return false;
@@ -16345,7 +16510,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board|same)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -16548,7 +16713,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       }
       const cmd=interaction.commandName;
 
-      if(cmd==="card"||cmd==="verify"||cmd==="recap")return void await kxCommand(interaction,cmd);      // v64
+      if(cmd==="card"||cmd==="verify"||cmd==="recap"||cmd==="exchangerstats"||cmd==="exchangerboard")return void await kxCommand(interaction,cmd);      // v64, v65
       if(cmd==="help"||cmd==="postguide"){return handleGuide(interaction,{post:cmd==="postguide"});}
 
       if(cmd==="postexchange"){await interaction.channel.send({embeds:[mainEmbed()],components:mainButtons()});return interaction.reply({content:"Exchange embed posted.",flags:64});}
@@ -16691,6 +16856,8 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(cmd==="vouch"){
         const clientUser=interaction.options.getUser("client"),exchUser=interaction.options.getUser("exchanger");
         const message=interaction.options.getString("message"),method=interaction.options.getString("method"),amount=interaction.options.getNumber("amount"),rating=interaction.options.getInteger("rating")||5;
+        const twin=vouchTwin(clientUser.id,exchUser.id,amount);
+        if(twin)return interaction.reply({content:twin,flags:64,allowedMentions:{parse:[]}});      // v65
         const vt=load("tickets");
         vt["manual_"+Date.now()]={userId:clientUser.id,userTag:clientUser.tag,method,direction:null,coin:null,amountUSD:amount,feeUSD:calcFee(amount,"send"),walletInfo:"manual",notes:"Manual vouch via /vouch",status:"vouched",completedBy:exchUser.id,completedAt:Date.now(),createdAt:Date.now()};
         _mem.tickets=vt;save("tickets",vt);
@@ -16745,9 +16912,8 @@ Deleting in 10 seconds.`)
 
       if(cmd==="snapshot"){
         await interaction.deferReply({flags:64});
-        const guild=interaction.guild,all=Object.values(load("tickets")),done=all.filter(t=>["vouched","completed"].includes(t.status)&&t.amountUSD&&t.method!=="adjustment"),open=all.filter(t=>t.status==="open"&&t.method!=="adjustment");const _snapNow=new Date(),_snapESTMid=new Date(_snapNow);_snapESTMid.setUTCHours(5,0,0,0);if(_snapESTMid>_snapNow)_snapESTMid.setUTCDate(_snapESTMid.getUTCDate()-1);const today=done.filter(t=>t.completedAt&&t.completedAt>=_snapESTMid.getTime()),week=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<7*86400000),totalVol=done.reduce((s,t)=>s+(t.amountUSD||0),0);
-        const byEx={};done.forEach(t=>{if(t.completedBy)byEx[t.completedBy]=(byEx[t.completedBy]||0)+1;});
-        const topMethod=topOf(done,"method"),topEx=Object.entries(byEx).sort((a,b)=>b[1]-a[1])[0];
+        const guild=interaction.guild,all=Object.values(load("tickets")),done=all.filter(t=>["vouched","completed"].includes(t.status)&&t.amountUSD&&t.method!=="adjustment"),open=all.filter(t=>t.status==="open"&&t.method!=="adjustment");const today=done.filter(t=>t.completedAt&&t.completedAt>=bizDayStart(Date.now())),week=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<7*86400000),totalVol=done.reduce((s,t)=>s+(t.amountUSD||0),0);
+        const topMethod=topOf(done,"method"),topEx=[...exTable()].map(([id,e])=>[id,e.n]).sort((a,b)=>b[1]-a[1])[0];
         await guild.members.fetch();
         const avgDeal=done.length?fmtUSD(totalVol/done.length):"—";
         const estNow=new Date(Date.now()-5*3600000);
@@ -16765,7 +16931,6 @@ Deleting in 10 seconds.`)
         ).setFooter({text:"Konvert Exchange  ·  Owner Snapshot"}).setTimestamp()]});
       }
 
-      if(cmd==="exchangerboard"){const done=Object.values(load("tickets")).filter(t=>t.status==="vouched"&&t.completedBy&&t.method!=="adjustment"),byEx={};done.forEach(t=>{if(!byEx[t.completedBy])byEx[t.completedBy]={trades:0,volume:0};byEx[t.completedBy].trades+=1;byEx[t.completedBy].volume+=(t.amountUSD||0);});const ranked=Object.entries(byEx).sort((a,b)=>b[1].trades-a[1].trades).slice(0,10);if(!ranked.length)return interaction.reply({content:"No completed exchanges yet.",flags:64});const lines=ranked.map(([uid,d],i)=>`**${i+1}.**  <@${uid}>  ·  **${d.trades}** exchange${d.trades!==1?"s":""}  \u00b7  ${fmtUSD(d.volume)}`).join("\n");return interaction.reply({embeds:[base("Exchanger Leaderboard").setThumbnail(IMG.LOGO).setDescription("Top Konvert exchangers ranked by completed exchanges.\n\u200b").addFields({name:"Rankings",value:lines,inline:false}).setFooter({text:"Konvert Exchange  ·  Exchanger Leaderboard"}).setTimestamp()],flags:64});}
 
       if(cmd==="thankclient"){
         const target=interaction.options.getUser("client"),amount=interaction.options.getNumber("amount")||null;
@@ -17581,50 +17746,6 @@ This is active immediately and persists until revoked or the bot restarts.
             :`${kHero("Nothing waiting")}\nEvery ticket you can see has an exchanger.`)
           .setFooter(kFoot("Open a ticket and press Claim Ticket"))],flags:64});
       }
-      if(cmd==="exchangerstats"){
-        await interaction.deferReply({flags:64});
-        const target=interaction.options.getUser("user")||interaction.user;
-        const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
-        const handled=allT.filter(t=>t.completedBy===target.id&&["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0);
-        if(!handled.length){
-          return interaction.editReply({content:`No completed exchanges found for **${target.username}** as exchanger.`});
-        }
-        const totalVol=handled.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0);
-        const totalFees=handled.reduce((s,t)=>s+ticketFee(t),0);
-        const avg=totalVol/handled.length;
-        const topM=topOf(handled,"method"),topC=topOf(handled,"coin");
-        const last=handled.length>0?[...handled].sort((a,b)=>(b.completedAt||0)-(a.completedAt||0))[0]:null;
-        const _esNow=new Date(),_esMid=new Date(_esNow);_esMid.setUTCHours(5,0,0,0);if(_esMid>_esNow)_esMid.setUTCDate(_esMid.getUTCDate()-1);
-        const today=handled.filter(t=>t.completedAt&&t.completedAt>=_esMid.getTime());
-        const week=handled.filter(t=>t.completedAt&&Date.now()-t.completedAt<7*86400000);
-        // Rank among all exchangers
-        const byEx={};
-        allT.filter(t=>t.completedBy&&["vouched","completed"].includes(t.status)&&t.method!=="adjustment").forEach(t=>{
-          if(!byEx[t.completedBy])byEx[t.completedBy]=0;
-          byEx[t.completedBy]+=(parseFloat(t.amountUSD)||0);
-        });
-        const exRanked=Object.entries(byEx).sort((a,b)=>b[1]-a[1]);
-        const exPos=exRanked.findIndex(([uid])=>uid===target.id)+1;
-        return interaction.editReply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Exchanger Stats",iconURL:IMG.LOGO})
-          .setTitle(`${target.username}'s Exchanger Performance`)
-          .setThumbnail(target.displayAvatarURL({size:256}))
-          .setDescription(`Exchanger rank: **#${exPos}** of ${exRanked.length}\n\u200b`)
-          .addFields(
-            {name:"Total Handled",value:`**${handled.length}** exchange${handled.length===1?"":"s"}`,inline:true},
-            {name:"Total Volume",value:`**${fmtUSD(totalVol)}**`,inline:true},
-            {name:"Avg Deal",value:`**${fmtUSD(avg)}**`,inline:true},
-            {name:"Today",value:`**${today.length}** exchange${today.length===1?"":"s"}  \u00b7  ${fmtUSD(today.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0))}`,inline:true},
-            {name:"This Week",value:`**${week.length}** exchange${week.length===1?"":"s"}  \u00b7  ${fmtUSD(week.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0))}`,inline:true},
-            {name:"Fees Collected",value:`**${fmtUSD(totalFees)}**`,inline:true},
-            {name:"Top Method",value:topM?`**${topM.name}** (${topM.n}x)`:noTop(handled),inline:true},
-            {name:"Top Coin",value:topC?`**${topC.name}** (${topC.n}x)`:noTop(handled),inline:true},
-            {name:"Last Exchange",value:last?.completedAt?`<t:${Math.floor(last.completedAt/1000)}:R>`:"\u2014",inline:true},
-          )
-          .setImage(IMG.BANNER)
-          .setFooter({text:"Konvert Exchange  ·  Exchanger Performance"})
-          .setTimestamp()]});
-      }
 
 
       }
@@ -18161,11 +18282,7 @@ async function postDailyDigest(guild){
   try{
     const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
     const now=new Date();
-    // EST midnight (UTC-5)
-    const estMidnight=new Date(now);
-    estMidnight.setUTCHours(5,0,0,0); // 5am UTC = midnight EST
-    if(estMidnight>now)estMidnight.setUTCDate(estMidnight.getUTCDate()-1);
-    const todayStart=estMidnight.getTime();
+    const todayStart=bizDayStart(now.getTime());      // v65: Toronto's midnight, summer time included
     // Real trades + positive adjustments both count toward volume
     const done=allT.filter(t=>["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0);
     const today=done.filter(t=>t.completedAt&&t.completedAt>=todayStart);
@@ -18189,9 +18306,7 @@ async function postDailyDigest(guild){
     const topClient=Object.entries(byClient).sort((a,b)=>b[1]-a[1])[0];
 
     // Top exchanger today
-    const byEx={};
-    today.forEach(t=>{if(t.completedBy){byEx[t.completedBy]=(byEx[t.completedBy]||0)+(parseFloat(t.amountUSD)||0);}});
-    const topEx=Object.entries(byEx).sort((a,b)=>b[1]-a[1])[0];
+    const topEx=[...exTable(todayStart)].map(([id,e])=>[id,e.vol]).sort((a,b)=>b[1]-a[1])[0];
 
     // New referrals today
     const ref={referred:{},points:{}};
@@ -18215,7 +18330,7 @@ async function postDailyDigest(guild){
         {name:"Today — Exchanges",value:`${today.length}`,inline:true},
         {name:"Today — Volume",value:fmtUSD(todayVol),inline:true},
         {name:"Today — Fees",value:fmtUSD(todayFees),inline:true},
-        {name:"This Week",value:`${nExchanges(week.length)} · ${fmtUSD(weekVol)}`,inline:true},
+        {name:"Last 7 Days",value:`${nExchanges(week.length)} · ${fmtUSD(weekVol)}`,inline:true},
         {name:"All-Time",value:`${nExchanges(allDone.length)} · ${fmtUSD(allVol)}`,inline:true},
         {name:"All-Time Fees",value:fmtUSD(allFees),inline:true},
         {name:"Avg Deal",value:avgDeal>0?fmtUSD(avgDeal):"—",inline:true},
@@ -18456,7 +18571,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
     setTimeout(()=>boardTick(guild).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
-    setTimeout(()=>exLook(guild).catch(e=>console.log("[ex]",e.message)),22*1000);      // v65a: look only
+    setTimeout(async()=>{try{const sm=await dbGet(EX_SAME_KEY).catch(()=>null);if(sm&&typeof sm==="object"){_exSame=sm;_exL=null;}const l=exLog();if(!(await dbGet("konvert_exaudit").catch(()=>null))){for(const [n,a] of Object.entries(l.left))for(const [k,t] of a.slice(0,40))console.log(`[exchangers] left out (${n}): ${k} ${bizDayKey(Number(t.completedAt)||0)} $${bizAmt(t)} ${t.method} by ${t.completedBy} client ${t.userId}`);await dbSet("konvert_exaudit",{at:Date.now()});}}catch(e){console.log("[exchangers]",e.message);}},36*1000);      // v65
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);

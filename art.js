@@ -374,7 +374,52 @@ module.exports=function studio(lib,dir){
     for(const j of jobs)x.drawImage(flap(j.c,j.col),j.x,j.y);
     return {gif,still:await png(cv),frames:jobs.length};
   }
-  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,tinted,png,font}};
+
+  // ── Exchanger stats and the exchanger leaderboard ────────────────────────────────────────────────────────────────────────────
+  // d: {id,name,avatar,kind,since,total,rank,of,cells:[[label,value] x8],months:[[letter,amount] x12]}
+  async function exStats(d){
+    const W=1200,H=840,cv=lib.createCanvas(W,H),x=cv.getContext("2d"),K=KIND[d.kind]||{c:"#aab4ca",l:"PAST EXCHANGER"},k=await load("brand/k.png");
+    const s=night(x,W,H,d.id,1040,150,{glow:0.46,lines:0.07}),g=x.createLinearGradient(64,0,W-64,0);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);
+    await face(x,d.avatar,d.name,142,142,76,angled(x,142,142,s.ink[1],s.ink[2]));if(KIND[d.kind]&&d.kind!=="none")tick(x,200,200,23,K.c,"ok");
+    const L=258,max=1040-116-L-30;text(x,K.l,27,"KxInter700",4,L,104,K.c);const N=fit(x,d.name,60,32,"KxInter700",-1,max);text(x,N.t,N.px,"KxInter700",-1,L-2,168,"#ffffff");if(d.since)text(x,KIND[d.kind]?`Exchanging here since ${d.since}`:`First exchange in ${d.since}`,28,"KxInter600",0,L,212,"#c4cbdd");
+    medal(x,d.id,1040,146,106,k);
+    // the total, and the place it takes
+    text(x,"EXCHANGED",28,"KxInter700",5,66,318,"#c4cbdd");if(d.rank)text(x,"RANK",28,"KxInter700",5,W-64,318,"#c4cbdd","right");
+    const R=d.rank?`#${d.rank}`:"",rw=R?width(x,R,104,"KxWide",-4):0,T=fit(x,d.total,112,54,"KxWide",-4,W-128-rw-70);
+    x.save();x.shadowColor=rgba(s.ink[1],0.42);x.shadowBlur=34;text(x,T.t,T.px,"KxWide",-4,60,426,g);x.restore();if(R)text(x,R,104,"KxWide",-4,W-62,426,"#ffffff","right");if(R)text(x,`of ${d.of}`,28,"KxInter600",0,W-64,466,"#aab4ca","right");
+    d.cells.slice(0,8).forEach(([l,v],i)=>{const X=64+(i%4)*276,Y=528+Math.floor(i/4)*102;text(x,l,25,"KxInter700",2.5,X,Y,"#aab4ca");const V=fit(x,v,42,24,"KxInter700",-0.5,258);text(x,V.t,V.px,"KxInter700",-0.5,X-1,Y+46,"#ffffff");});
+    // one bar a month
+    const mx=Math.max(1,...d.months.map(m=>m[1])),bx=64,bw=(W-128)/d.months.length,by=H-44;d.months.forEach(([l,v],i)=>{const h=v>0?Math.max(6,64*Math.sqrt(v/mx)):3,X=bx+i*bw;x.fillStyle=v>0?(i===d.months.length-1?"#ffffff":g):"rgba(255,255,255,0.14)";rr(x,X,by-h,bw-14,h,Math.min(5,h/2));x.fill();text(x,l,21,"KxInter700",1,X+(bw-14)/2,by+27,i===d.months.length-1?"#ffffff":"#8f98ad","center");});
+    return png(cv);
+  }
+  const MEDAL=["#ffd15c","#cfd8e6","#e09a62"];
+  // d: {period, note, rows:[{id,name,avatar,total,count,owner}] (up to 10), more:"+4 more"}
+  async function exBoard(d){
+    const W=1200,R=d.rows,slots=R.length>3?R.length-2:0,per=Math.ceil(slots/2),H=slots?488+per*78:484,cv=lib.createCanvas(W,H),x=cv.getContext("2d");x.fillStyle="#0a0815";x.fillRect(0,0,W,H);
+    for(const [cx,cy,r,c,a] of [[W*0.5,250,620,"#7c4dff",0.40],[W,0,560,"#28d7ff",0.20],[0,H,520,"#ff4fd8",0.12]]){const g=x.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,rgba(c,a));g.addColorStop(1,rgba(c,0));x.fillStyle=g;x.fillRect(0,0,W,H);}
+    drawSeal(x,"konvert-server-93",W/2,262,880,{ink:"#ffffff",disc:null,line:1.1,alpha:0.06});
+    text(x,"TOP EXCHANGERS",46,"KxWide",-1.5,44,82,"#ffffff");const pw=width(x,d.period,26,"KxInter700",3)+44;x.fillStyle="#7c4dff";rr(x,W-44-pw,42,pw,52,26);x.fill();text(x,d.period,26,"KxInter700",3,W-44-pw/2+1,78,"#ffffff","center");
+    if(!R.length){text(x,"Nobody yet. The first one takes the gold.",40,"KxInter700",0,W/2,H/2,"#ffffff","center");return png(cv);}
+    const tag=(X,Y,al)=>{const w=94;x.fillStyle="rgba(255,200,87,0.18)";rr(x,al==="center"?X-w/2:X,Y-22,w,30,15);x.fill();text(x,"OWNER",17,"KxInter700",2,(al==="center"?X:X+w/2)+1,Y-1,"#ffc857","center");};
+    for(const [i,X,w,Y,h] of [[1,44,344,162,262],[2,W-44-344,344,162,262],[0,W/2-196,392,128,296]]){
+      const r=R[i];if(!r)continue;const c=MEDAL[i],cx=X+w/2,big=i===0;
+      x.save();x.shadowColor="rgba(0,0,0,0.5)";x.shadowBlur=30;x.fillStyle="#141026";rr(x,X,Y,w,h,26);x.fill();x.restore();const g=x.createLinearGradient(0,Y,0,Y+h);g.addColorStop(0,rgba(c,0.30));g.addColorStop(0.6,rgba(c,0.03));x.fillStyle=g;rr(x,X,Y,w,h,26);x.fill();x.strokeStyle=rgba(c,0.85);x.lineWidth=3;rr(x,X+1.5,Y+1.5,w-3,h-3,25);x.stroke();
+      const ar=big?56:46,ay=Y+22+ar+8;await face(x,r.avatar,r.name,cx,ay,ar,c);
+      x.fillStyle=c;x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,big?23:20,0,TAU);x.fill();text(x,String(i+1),big?27:23,"KxInter700",0,cx+ar*0.86,ay+ar*0.70+(big?9.5:8),"#0b0817","center");
+      const N=fit(x,r.name,big?34:30,19,"KxInter700",-0.3,w-36);text(x,N.t,N.px,"KxInter700",-0.3,cx,Y+(big?186:156),"#ffffff","center");
+      const A=fit(x,r.total,big?48:39,22,"KxWide",-1.5,w-40);text(x,A.t,A.px,"KxWide",-1.5,cx,Y+(big?240:202),c,"center");text(x,r.count,24,"KxInter600",0,cx,Y+(big?275:238),"#b9c1d4","center");if(r.owner)tag(X+14,Y+38);
+    }
+    for(let i=3;i<Math.min(10,R.length);i++){
+      const r=R[i],q=i-3,X=q<per?44:612,Y=452+(q%per)*78,w=544;x.fillStyle="rgba(255,255,255,0.065)";rr(x,X,Y,w,66,18);x.fill();
+      text(x,String(i+1),27,"KxInter700",0,X+34,Y+42,"#aab4ca","center");await face(x,r.avatar,r.name,X+88,Y+33,22,"rgba(255,255,255,0.35)");
+      const aw=width(x,r.total,29,"KxInter700",-0.3);text(x,r.total,29,"KxInter700",-0.3,X+w-20,Y+33,"#ffffff","right");text(x,r.count,20,"KxInter600",0,X+w-20,Y+56,"#aab4ca","right");
+      const room=w-128-Math.max(aw,120)-34-(r.owner?104:0),N=fit(x,r.name,28,18,"KxInter600",0,room),nw=text(x,N.t,N.px,"KxInter600",0,X+128,Y+42,"#ffffff");if(r.owner)tag(X+128+nw+10,Y+40);
+    }
+    if(slots){const q=slots-1,X=q<per?44:612,Y=452+(q%per)*78,w=544;const g=x.createLinearGradient(X,0,X+w,0);g.addColorStop(0,"rgba(124,77,255,0.55)");g.addColorStop(1,"rgba(40,215,255,0.30)");x.fillStyle=g;rr(x,X,Y,w,66,18);x.fill();const V=fit(x,d.more,31,20,"KxWide",-1,250);text(x,V.t,V.px,"KxWide",-1,X+24,Y+44,"#ffffff");text(x,"Your place: My Stats",22,"KxInter600",0,X+w-20,Y+41,"#e3defc","right");}
+    text(x,d.note,20,"KxInter600",0,W/2,H-16,"#8f98ad","center");
+    return png(cv);
+  }
+  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,tinted,png,font}};
 };
 module.exports.sealSpec=sealSpec;
 
@@ -385,7 +430,7 @@ module.exports.sealSpec=sealSpec;
   const wt=require("worker_threads");
   if(!wt.isMainThread&&wt.workerData&&wt.workerData.kxArt){
     let st=null,line=Promise.resolve();
-    const JOBS=new Set(["cardFront","cardBack","badge","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
+    const JOBS=new Set(["cardFront","cardBack","badge","exStats","exBoard","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
     wt.parentPort.on("message",m=>{line=line.then(async()=>{
       try{
         if(!JOBS.has(m.fn))throw new Error("no such picture");
