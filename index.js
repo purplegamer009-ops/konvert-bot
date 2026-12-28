@@ -14402,6 +14402,27 @@ function clientNumbers(rows){
   return {first,no:new Map(order.map(([u],i)=>[u,i+1])),total:order.length};
 }
 
+// v65a: look only. How exchanges are credited to exchangers, and which channel announcements go to. It changes nothing.
+async function exLook(guild){
+  await guild.members.fetch().catch(()=>{});
+  const rows=bizRows(),done=rows.filter(([,t])=>bizDone(t)),real=done.filter(([,t])=>realDone(t)),man=k=>!/^\d{15,22}$/.test(String(k)),day=t=>{const a=Number(t.completedAt)||0;return a?bizDayKey(a):"?";};
+  const by=new Map();for(const [k,t] of real){const u=t.completedBy||"none",e=by.get(u)||{n:0,v:0,man:0,self:0,max:0,f:Infinity,l:0,str:0};e.n++;e.v+=bizAmt(t);if(man(k))e.man++;if(t.userId===u)e.self++;e.max=Math.max(e.max,bizAmt(t));const a=Number(t.completedAt)||0;if(a){e.f=Math.min(e.f,a);e.l=Math.max(e.l,a);}if(typeof t.amountUSD==="string")e.str++;by.set(u,e);}
+  console.log(`[ex] real ${real.length} by ${by.size} people | vouched ${real.filter(([,t])=>t.status==="vouched").length} completed ${real.filter(([,t])=>t.status==="completed").length} | amounts stored as text ${real.filter(([,t])=>typeof t.amountUSD==="string").length} | by hand ${real.filter(([k])=>man(k)).length}`);
+  for(const [u,e] of [...by.entries()].sort((a,b)=>b[1].n-a[1].n)){const m=guild.members.cache.get(u),us=m?m.user:await client.users.fetch(u).catch(()=>null);console.log(`[ex] ${u} "${(m&&m.displayName)||(us&&(us.globalName||us.username))||"?"}" ${m?"here":"left"} ${staffKind(m)||"-"} n${e.n} $${e.v.toFixed(2)} hand${e.man} self${e.self} max$${e.max.toFixed(0)} ${e.f<Infinity?bizDayKey(e.f):"?"}..${e.l?bizDayKey(e.l):"?"}`);}
+  const adj=new Map();for(const [,t] of done)if(t.method==="adjustment_deal"){const e=adj.get(t.completedBy)||{n:0,v:0};e.n++;e.v+=bizAmt(t);adj.set(t.completedBy,e);}
+  console.log(`[ex] staff corrections that were counted as exchanges: ${[...adj.entries()].map(([u,e])=>`${u} x${e.n} $${e.v.toFixed(2)}`).join(" | ")||"none"}`);
+  for(const [k,t] of real.filter(([,t])=>t.userId===t.completedBy))console.log(`[ex] self ${k} ${day(t)} $${bizAmt(t)} ${t.method} ${t.coin||"-"} claimedBy ${t.claimedBy||"-"} user ${t.userId} notes ${String(t.notes||"").slice(0,60)}`);
+  const mis=real.filter(([,t])=>t.claimedBy&&t.completedBy&&t.claimedBy!==t.completedBy);console.log(`[ex] claimed by one, credited to another: ${mis.length} of ${real.filter(([,t])=>t.claimedBy).length}`);for(const [k,t] of mis.slice(0,30))console.log(`[ex] mis ${k} ${day(t)} $${bizAmt(t)} ${t.method} claimed ${t.claimedBy} credited ${t.completedBy} client ${t.userId}`);
+  const tick=real.filter(([k])=>!man(k));let dbl=0;for(const [k,t] of real.filter(([k])=>man(k))){const twin=tick.find(([,x])=>x.userId===t.userId&&Math.abs(bizAmt(x)-bizAmt(t))<0.011*Math.max(1,bizAmt(t))&&Math.abs((x.completedAt||0)-(t.completedAt||0))<36*3600e3);if(twin){dbl++;if(dbl<=40)console.log(`[ex] twin ${k} ${day(t)} $${bizAmt(t)} "${t.method}" by ${t.completedBy} ~ ticket ${twin[0]} ${day(twin[1])} $${bizAmt(twin[1])} ${twin[1].method} by ${twin[1].completedBy} apart ${Math.round(Math.abs(twin[1].completedAt-t.completedAt)/60000)}min`);}}
+  const hand=real.filter(([k])=>man(k));let hd=0;for(let i=0;i<hand.length;i++)for(let j=i+1;j<hand.length;j++){const a=hand[i][1],b=hand[j][1];if(a.userId===b.userId&&a.completedBy===b.completedBy&&bizAmt(a)===bizAmt(b)&&Math.abs(a.completedAt-b.completedAt)<10*60e3){hd++;if(hd<=20)console.log(`[ex] same twice by hand ${hand[i][0]} ${hand[j][0]} $${bizAmt(a)} ${day(a)} apart ${Math.round(Math.abs(a.completedAt-b.completedAt)/1000)}s`);}}
+  console.log(`[ex] by hand that match a ticket: ${dbl} | entered by hand twice: ${hd}`);
+  for(const [k,t] of real.filter(([,t])=>bizAmt(t)>=50000)){const {walletInfo,...r}=t;console.log(`[ex] huge ${k} ${JSON.stringify(r).slice(0,900)}`);}
+  const near=rows.filter(([,t])=>t&&t.method==="adjustment").map(([,t])=>parseFloat(t.amountUSD)||0).sort((a,b)=>a-b);console.log(`[ex] negative corrections: ${near.length}, biggest ${near.slice(0,6).join(", ")}`);
+  const src={};for(const [k,t] of hand){const n=String(t.notes||"none").replace(/\d+/g,"#").slice(0,40);src[n]=(src[n]||0)+1;}console.log(`[ex] where hand entries came from: ${JSON.stringify(src)}`);
+  for(const c of [...guild.channels.cache.values()].filter(c=>c.type!==4&&!(_mem.tickets||{})[c.id]&&!(CONFIG.TICKET_CATEGORY&&c.parentId===CONFIG.TICKET_CATEGORY)).sort((a,b)=>(a.rawPosition||0)-(b.rawPosition||0))){const ev=c.permissionsFor?c.permissionsFor(guild.roles.everyone):null;console.log(`[chan] ${c.id} type${c.type} "${c.name}" in "${c.parent?c.parent.name:"-"}" everyone:${ev?`${ev.has(PermissionFlagsBits.ViewChannel)?"see":"-"}/${ev.has(PermissionFlagsBits.SendMessages)?"write":"-"}`:"?"}`);}
+  for(const c of [...guild.channels.cache.values()].filter(c=>(c.type===5||/announ|news|update/i.test(c.name||""))&&c.messages)){const ms=await c.messages.fetch({limit:12}).catch(()=>null);if(!ms){console.log(`[chan] #${c.name}: could not read`);continue;}for(const m of ms.values())console.log(`[chan] #${c.name} ${new Date(m.createdTimestamp).toISOString().slice(0,16)} by ${m.author&&m.author.username}${m.author&&m.author.bot?" (bot)":""} everyone:${m.mentions&&m.mentions.everyone} roles:${m.mentions&&m.mentions.roles?m.mentions.roles.size:0} | ${String(m.content||"").replace(/\s+/g," ").slice(0,140)} | ${(m.embeds||[]).map(e=>e.title||(e.description||"").slice(0,60)).join(" / ")}`);}
+}
+
 // ── The member card ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 async function cardFacts(guild,user){
   const rows=bizRows(),mine=rows.map(r=>r[1]).filter(t=>t.userId===user.id&&realDone(t)),nums=clientNumbers(rows),vol=getUserVolume(user.id),tier=getTier(vol),next=getNextTier(vol);
@@ -18435,6 +18456,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
     setTimeout(()=>boardTick(guild).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
+    setTimeout(()=>exLook(guild).catch(e=>console.log("[ex]",e.message)),22*1000);      // v65a: look only
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
