@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v64";
+const BOT_VERSION="v64b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14454,13 +14454,20 @@ async function tierUpPost(guild,uid,up){
 
 // ── The badge, and /verify ───────────────────────────────────────────────────────────────────────────────────────────────────────
 const SWAP_BOT_ID="1528418047776395305",SCAMMER_ROLE_ID="1478412175822295090";
+// Every staff role on the server (from its role list, Dec 28 2026), beside the ones in the bot's settings: /verify must never call a real one fake.
+// These only decide what a badge says. What somebody may DO still goes by isOwner and isExchanger alone.
+const SHOW_OWNER_ROLES=["1477151921990008832"],SHOW_STAFF_ROLES={"1477152064785219625":"Moderator","1477152146381078662":"Helper","1526951667726024784":"Trial moderator"};
+const SHOW_EXCHANGER_ROLES=["1477150580836143125","1477150671793946725","1477150747324977216","1478401995583918101","1478401945373900951","1477150822881038508","1477150894104645713","1477411240518226002","1477411310441467924",
+  "1486041364423639163","1487512993842331740","1481648519420051496","1495124133208395846","1495124188464156863","1495124243258806414","1495124288137723924","1495246350449643580"];
+const _hasRole=(member,id)=>!!(id&&member&&member.roles&&member.roles.cache&&member.roles.cache.has(id));
 function staffKind(member){
   if(!member)return null;
-  if(isOwner(member.id,member))return "owner";
-  const has=id=>!!(id&&member.roles&&member.roles.cache&&member.roles.cache.has(id));
-  if(has(CONFIG.EXCHANGER_ROLE)||Object.values(CONFIG.ROLES||{}).some(has))return "exchanger";
-  return has(CONFIG.STAFF_ROLE)?"staff":null;
+  const has=id=>_hasRole(member,id);
+  if(isOwner(member.id,member)||SHOW_OWNER_ROLES.some(has)||(member.guild&&member.guild.ownerId===member.id))return "owner";
+  if(has(CONFIG.EXCHANGER_ROLE)||Object.values(CONFIG.ROLES||{}).some(has)||SHOW_EXCHANGER_ROLES.some(has))return "exchanger";
+  return has(CONFIG.STAFF_ROLE)||Object.keys(SHOW_STAFF_ROLES).some(has)?"staff":null;
 }
+const staffTitle=member=>{const id=Object.keys(SHOW_STAFF_ROLES).find(x=>_hasRole(member,x));return id?SHOW_STAFF_ROLES[id]:"Part of the Konvert team";};
 function exchangerRecord(uid){
   let n=0,vol=0,first=0;
   for(const [,t] of bizRows()){if(t&&t.completedBy===uid&&realDone(t)){n++;vol+=bizAmt(t);const at=Number(t.completedAt)||0;if(at&&(!first||at<first))first=at;}}
@@ -14470,7 +14477,7 @@ const _bfacts=r=>r.n?[[r.n.toLocaleString("en-US"),r.n===1?"exchange completed":
 const _bline=r=>r.n?`Exchanging here since ${monYear(r.first)}`:"New here: no completed exchanges yet";
 async function badgeOf(member,kind){
   const r=exchangerRecord(member.id);
-  return art("badge",{id:member.id,name:await xcName(member.guild,member.id,"Exchanger"),avatar:await faceBuf(member),kind,facts:kind==="staff"&&!r.n?[]:_bfacts(r),line:kind==="staff"&&!r.n?"Part of the Konvert team":_bline(r),foot:"Same account, same seal, even if the name changes."},{ms:3500});
+  return art("badge",{id:member.id,name:await xcName(member.guild,member.id,"Exchanger"),avatar:await faceBuf(member),kind,facts:kind==="staff"&&!r.n?[]:_bfacts(r),line:kind==="staff"&&!r.n?staffTitle(member):_bline(r),foot:"Same account, same seal, even if the name changes."},{ms:3500});
 }
 let BADGE_MS=3000;
 // The claim card with the claimer's badge on it. It never holds a claim up for more than a few seconds, and the card goes out without it if it can't be made.
@@ -14506,7 +14513,7 @@ async function whoIs(guild,user){
 }
 async function verifyPayload(guild,user){
   const w=await whoIs(guild,user),r=w.ok&&w.member?exchangerRecord(user.id):null,name=await xcName(guild,user.id,"This account");
-  const b=await art("badge",{id:user.id,name,avatar:await faceBuf(w.member||user),kind:w.kind,title:w.title,line:w.line||(r?(w.kind==="staff"&&!r.n?"Part of the Konvert team":_bline(r)):""),facts:r?_bfacts(r):[],foot:"Checked just now by the bot."},{ms:6000});
+  const b=await art("badge",{id:user.id,name,avatar:await faceBuf(w.member||user),kind:w.kind,title:w.title,line:w.line||(r?(w.kind==="staff"&&!r.n?staffTitle(w.member):_bline(r)):""),facts:r?_bfacts(r):[],foot:"Checked just now by the bot."},{ms:6000});
   const e=kEmbed("Verify",w.ok?"ok":w.kind==="alert"?"bad":"mute").setTitle(w.ok?"This Is Really Konvert":w.kind==="alert"?"Do Not Trade With Them":user.bot?"Not A Konvert Bot":"Not Konvert Staff").setDescription(`${w.say}\n${w.foot}`).setFooter(kFoot(`Account ID ${user.id}  ·  a screenshot of this proves nothing, check it yourself`));
   if(b)e.setImage("attachment://verify.png");
   return {embeds:[e],...(b?{files:[{attachment:b,name:"verify.png",description:`${w.title||w.kind}: ${name}`.slice(0,900)}]}:{}),allowedMentions:{parse:[]}};
