@@ -218,6 +218,81 @@ const TIERS = [
 ];
 function getTier(v){return TIERS.find(t=>v>=t.min)||TIERS[TIERS.length-1];}
 function getNextTier(v){const i=TIERS.findIndex(t=>v>=t.min);return i>0?TIERS[i-1]:null;}
+// ── v63: one fair ladder for the tier roles ──────────────────────────────────────────
+// Konvert Exchange's client tiers (TIERS) and Konvert Swap's volume tiers are both earned by dollar volume, so on the server they share one ladder:
+// the role for more volume sits higher, whichever service gave it. A member's name colour and place in the member list then show their biggest tier.
+// At equal amounts the order they already have stays. Only tier roles move, and only among the places they already hold: every other role stays put.
+const SWAP_TIERS=[
+  {min:10,id:"1531108139016126646",name:"Client"},
+  {min:500,id:"1534158753929105521",name:"Spark"},
+  {min:2500,id:"1534158993755209818",name:"Surge"},
+  {min:10000,id:"1534159175234355240",name:"Velocity"},
+  {min:35000,id:"1534159315450069142",name:"Apex"},
+  {min:50000,id:"1534159825850597448",name:"Orbit"},
+  {min:100000,id:"1534159496438480917",name:"Zenith"},
+  // Konvert Swap makes these four itself and keeps their ids in its own database: here they are found by the name it gives them
+  {min:250000,id:null,name:"Eclipse"},{min:500000,id:null,name:"Nova"},{min:750000,id:null,name:"Void"},{min:1000000,id:null,name:"Infinity"},
+];
+let TIER_ORDER_APPLY=false;                               // v63a: look and log only
+// The name Konvert Swap gives a tier role it makes: written like its Zenith role ("C2C Zenith {$100,000}" gives "C2C Eclipse {$250,000}"), the same rule as its tierRoleName
+function swapTierName(t,zen){
+  const name=String((zen&&zen.name)||"");
+  if(!name.includes("Zenith"))return t.name;
+  const named=name.split("Zenith").join(t.name);
+  if(named.includes("100,000"))return named.split("100,000").join(t.min.toLocaleString("en-US")).slice(0,100);
+  return /\d/.test(name.replace(/\bC2C\b/g,""))?t.name:named.slice(0,100);
+}
+function tierLadder(guild){
+  const seen=new Set(),out=[],skipped=[];
+  const add=(role,min,label)=>{if(!role||seen.has(role.id)||role.managed)return;seen.add(role.id);out.push({role,min,label});};
+  for(const t of TIERS)if(t.role)add(guild.roles.cache.get(t.role),t.min,`${t.label} (Exchange)`);
+  const zen=guild.roles.cache.get(SWAP_TIERS.find(t=>t.name==="Zenith").id);
+  for(const t of SWAP_TIERS){
+    if(t.id){add(guild.roles.cache.get(t.id),t.min,`${t.name} (Swap)`);continue;}
+    const names=new Set([t.name,swapTierName(t,zen)]);
+    const hits=[...guild.roles.cache.values()].filter(r=>names.has(r.name)&&!r.managed&&!seen.has(r.id));
+    if(hits.length===1)add(hits[0],t.min,`${t.name} (Swap)`);
+    else if(hits.length>1)skipped.push(`${t.name}: ${hits.length} roles have that name`);
+  }
+  return {ladder:out,skipped};
+}
+// What the fair order would change: the tier roles as they stand now (highest first), as they should stand, and the moves between the two
+function tierOrderPlan(guild){
+  const {ladder,skipped}=tierLadder(guild);
+  const now=[...ladder].sort((a,b)=>b.role.comparePositionTo(a.role));
+  const want=[...now].sort((a,b)=>b.min-a.min);           // a stable sort: equal amounts keep the order they have now
+  const slots=now.map(x=>x.role.rawPosition);
+  const shared=new Set(slots).size!==slots.length;         // two tier roles on one number: Discord then orders them by id, and a swap of numbers could do nothing
+  const moves=shared?[]:want.map((x,i)=>({x,position:slots[i]})).filter(m=>m.x.role.rawPosition!==m.position);
+  const me=guild.members.me,top=me&&me.roles?me.roles.highest:null;
+  const above=top?ladder.filter(x=>x.role.comparePositionTo(top)>=0):ladder;
+  return {now,want,slots,moves,shared,above,skipped,canManage:!!(me&&me.permissions&&me.permissions.has(PermissionFlagsBits.ManageRoles))};
+}
+async function tierOrderRun(guild,{dump=false,apply=TIER_ORDER_APPLY,why="start"}={}){
+  await guild.roles.fetch().catch(()=>{});
+  if(dump){
+    const me=guild.members.me,tier=new Map(tierLadder(guild).ladder.map(x=>[x.role.id,x]));
+    console.log(`[roles] ${guild.roles.cache.size} roles, top first. Bot's highest: ${me&&me.roles?`${me.roles.highest.name} (p${me.roles.highest.rawPosition})`:"?"}`);
+    for(const r of [...guild.roles.cache.values()].sort((a,b)=>b.comparePositionTo(a))){
+      const t=tier.get(r.id);
+      console.log(`[roles] p${r.rawPosition} ${r.id} "${r.name}" ${r.hoist?"hoist ":""}#${(r.color||0).toString(16).padStart(6,"0")} ${r.managed?`managed${r.tags&&r.tags.botId?":bot "+r.tags.botId:""} `:""}${r.icon||r.unicodeEmoji?"icon ":""}n${r.members.size}${t?` <= ${t.label} $${t.min}`:""}`);
+    }
+  }
+  const p=tierOrderPlan(guild);
+  const line=a=>a.map(x=>`${x.label} $${x.min}`).join(" > ");
+  console.log(`[roles] tier ladder now: ${line(p.now)}`);
+  if(p.skipped.length)console.log(`[roles] not on the ladder: ${p.skipped.join("; ")}`);
+  if(!p.moves.length){console.log(p.shared?"[roles] two tier roles share one place, nothing moved":"[roles] tier ladder is already in fair order");return {ok:true,moved:0,plan:p};}
+  console.log(`[roles] fair order: ${line(p.want)} (${p.moves.length} to move${apply?"":", look only"})`);
+  if(!apply)return {ok:true,moved:0,plan:p,dry:true};
+  if(!p.canManage)return {ok:false,why:"the bot has no Manage Roles permission",plan:p};
+  if(p.above.length)return {ok:false,why:`the bot's own role is not above ${p.above.map(x=>x.label).join(", ")}`,plan:p};
+  await guild.roles.setPositions(p.moves.map(m=>({role:m.x.role.id,position:m.position})));
+  await guild.roles.fetch().catch(()=>{});
+  const after=tierOrderPlan(guild);
+  console.log(`[roles] moved ${p.moves.length} tier roles (${why}). Now: ${line(after.now)}${after.moves.length?` | still ${after.moves.length} out of order`:""}`);
+  return {ok:!after.moves.length,moved:p.moves.length,plan:after};
+}
 function progressBar(cur,min,max,len=12){
   if(max<=min)return "\u2593".repeat(len)+" MAX";
   const pct=Math.min((cur-min)/(max-min),1),fill=Math.round(pct*len);
@@ -17831,6 +17906,9 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
+    // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
+    setTimeout(()=>tierOrderRun(guild,{dump:true}).catch(e=>console.log("[roles]",e.message)),30*1000);
+    setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
     // v46: the Ticket Closer role: found (or made, once) and given its place in every ticket that is open now
     setTimeout(()=>closerEnsure(guild).catch(e=>console.log("[closer]",e&&e.message)),26*1000);
     // Says in the logs whether the price card can be drawn as a picture (if not, $COIN and /price answer with the embed, and priceLib has logged why)
