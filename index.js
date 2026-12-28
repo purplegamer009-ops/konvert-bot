@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v66";
+const BOT_VERSION="v67";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14429,7 +14429,7 @@ async function cardPayload(guild,user,back){
 }
 let _sealCode;const sealCode=id=>{if(_sealCode===undefined){try{_sealCode=require("./art.js").sealSpec;}catch{_sealCode=null;}}try{return _sealCode?_sealCode(id).code:"";}catch{return "";}};
 
-// A client who just moved up a tier: the new card, shown once (never for a tier they already had)
+// A client who just moved up a tier gets the new card by DM, once (never for a tier they already had). The channel only gets the exchange itself (v67)
 function tierMove(uid,amount){
   const now=getUserVolume(uid),before=Math.max(0,now-(parseFloat(amount)||0)),a=getTier(before),b=getTier(now);
   return b.min>a.min?{from:a,to:b,vol:now}:null;
@@ -14441,16 +14441,6 @@ async function tierUpDM(guild,uid,up){
     await user.send({embeds:[kEmbed("New Tier","ok").setTitle(`You're ${tierWord(up.to)==="Client"?"a Konvert client":tierWord(up.to)} now`).setDescription(`This is your member card${isVipVolume(up.vol)&&!isVipVolume(up.from.min)?", and **0.75% off fees** comes with it":""}.\nType \`/card\` in the server to show it.`).setImage("attachment://konvert-card.png")],files:[{attachment:b,name:"konvert-card.png"}]});
     return true;
   }catch{return false;}
-}
-const TIERUP_MIN=100;                      // in public only from Ghost ($100) up: the first $10 tier is every new client, and their exchange is posted already
-async function tierUpPost(guild,uid,up){
-  try{
-    if(!up||up.to.min<TIERUP_MIN||!CONFIG.VOUCH_CHANNEL)return false;
-    const ch=guild.channels.cache.get(CONFIG.VOUCH_CHANNEL),user=await client.users.fetch(uid).catch(()=>null);if(!ch||!user)return false;
-    const p=await cardPayload(guild,user,false);if(!p.files)return false;
-    await ch.send({...p,content:`<@${uid}> just unlocked **${tierWord(up.to)}**.`});      // (the exchange post above it has pinged them already)
-    return true;
-  }catch(e){console.log("[tier-up]",e.message);return false;}
 }
 
 // ── Who did an exchange: one rule behind every exchanger number (v65) ────────────────────────────────────────────────────────────
@@ -14903,7 +14893,6 @@ async function completeTrade(interaction,ticket,tickets){
     if(_vouchPosted)return;
     _vouchPosted=true;
     await postVouch(interaction.guild,{clientId:ticket.userId,exchangerId:ticket.completedBy,method:methodLabel(ticket.method),methodValue:ticket.method,feeUSD:ticket.feeUSD,amountUSD:ticket.amountUSD,direction:ticket.direction,coin:ticket.coin,recvCoin:ticket.recvCoin||null,message:null,rating:5,referredBy:null,at:ticket.completedAt||Date.now()});
-    if(_up)await tierUpPost(interaction.guild,ticket.userId,_up);      // v64: their new card, right under the exchange
     boardTick(interaction.guild).catch(()=>{});                          // v64: the board flips to the new exchange
     updateStatChannel(interaction.guild).catch(()=>{});
     if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,"Exchange completed")===false)return;
