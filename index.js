@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v65c";
+const BOT_VERSION="v65d";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -15283,7 +15283,7 @@ const OP_HELP=[
   "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
   "`$tierroles` · put the Exchange and Swap tier roles in fair order by dollar amount (the bot also checks it at start-up and every 6 hours)",
   "`$same @other @main` · counts two accounts of one person as one exchanger in the stats and on the leaderboard · `$same` · the list",
-  "`$exaudit` · every exchanger's total, and each exchange that doesn't count with the reason (a file, by DM)",
+  "`$exaudit` · every exchanger's total, and each exchange that doesn't count with the reason (a file, by DM) · `$credit RECORD @exchanger` · corrects who did one",
   "`$board here` / `$board off` · the airport board of the latest exchanges · `$recap` · posts the server's year on one receipt, with a button for everyone's own",
 ].join("\n");
 async function opPanel(uid){
@@ -15371,6 +15371,23 @@ async function bizCommand(message){
     const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());if(message.guild)message.delete().catch(()=>{});
     const l=exLedger(),n=Object.values(l.left).reduce((s,a)=>s+a.length,0),body={content:`**${l.list.length}** of **${l.total}** finished exchanges count for exchangers. The file says which ${n} don't, and why.`,files:[{attachment:Buffer.from((await exAuditLines(g)).join("\n"),"utf8"),name:"exchanger-audit.txt"}]};
     try{await message.author.send(body);}catch{if(message.guild){const w=await message.channel.send({content:`<@${message.author.id}> I can't DM you. Turn on direct messages for this server and type \`$exaudit\` again.`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(w)setTimeout(()=>w.delete().catch(()=>{}),15000);}}
+    return true;
+  }
+  const cred=/^\$credit\s+(\d{15,22}|manual_\d{10,16})\s+(?:<@!?(\d{15,25})>|(\d{15,25}))$/i.exec(raw);
+  if(cred||/^\$credit\b/i.test(raw)){                                      // v65: who did a finished exchange, corrected (the record numbers are in the $exaudit file)
+    if(!isOwner(message.author.id,message.member))return false;
+    if(message.guild)message.delete().catch(()=>{});
+    const all=_mem.tickets||{},k=cred&&cred[1].toLowerCase(),to=cred&&(cred[2]||cred[3]),t=k&&all[k];let txt;
+    if(!cred)txt="Type it like this: `$credit 1518409388111429752 @exchanger`. The record numbers are in the `$exaudit` file.";
+    else if(!t||!realDone(t))txt=`There is no finished exchange with the number ${k}. The numbers are in the \`$exaudit\` file.`;
+    else if(exMain(to)===exMain(String(t.userId)))txt=`<@${to}> is the client of that exchange, so they can't be its exchanger.`;
+    else{
+      const was=t.completedBy;t.completedBy=to;save("tickets",all);_exL=null;
+      const x=_exAcc(was)?`<@${was}>`:was?`"${was}"`:"nobody",r=exchangerRecord(to);
+      if(message.guild)log(message.guild,`CREDIT: ${message.author.tag||message.author.username} credited exchange ${k} (${fmtUSD(bizAmt(t))}) to ${to}, before: ${was||"nobody"}`);
+      txt=`The **${fmtUSD(bizAmt(t))}** exchange of ${bizDayKey(Number(t.completedAt)||0)} is now credited to <@${to}> (before: ${x}). They are at ${_exN(r.n)}, ${fmtUSD(r.vol)}.`;
+    }
+    try{await message.author.send({content:txt,allowedMentions:{parse:[]}});}catch{if(message.guild){const n=await message.channel.send({content:`<@${message.author.id}> ${txt}`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),15000);}}
     return true;
   }
   const same=/^\$same(?:\s+(off))?((?:\s+(?:<@!?\d{15,25}>|\d{15,25})){0,6})\s*$/i.exec(raw);
@@ -16529,7 +16546,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board|same|exaudit)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board|same|exaudit|credit)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
