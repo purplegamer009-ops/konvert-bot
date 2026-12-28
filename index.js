@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v65";
+const BOT_VERSION="v65b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14458,10 +14458,10 @@ async function tierUpPost(guild,uid,up){
 // counts for the exchanger it is credited to, except:
 //   · a staff correction (/adjuststats): it moves a client's total, nobody exchanged anything
 //   · one credited to the client themselves: nobody is their own exchanger (old tickets could be closed that way)
-//   · the same exchange twice, by ticket and by hand (/vouch): same client and amount within 15 minutes, with the same method or exchanger. It counts once,
-//     for the person named by hand (the name was typed for that exchange on purpose)
+//   · the same exchange twice, by ticket and by hand (/vouch): same client and amount within 15 minutes, with the same method (or the same exchanger, when one of
+//     the two names no method). It counts once, for the person named by hand (the name was typed for that exchange on purpose)
 //   · one that staff took back: a correction of minus exactly that amount for the same client. (The same amount given to somebody else is a move between two
-//     accounts, not a take-back: then it still counts.)
+//     accounts, not a take-back: then it still counts. And when one of two records of the same exchange is already left out, that is the one staff corrected.)
 // Some old records hold a typed name in place of an account ("jswaps"): it counts for the account with exactly that username, or for nobody.
 // Nothing is rewritten: the records stay as they are.
 // One person with more than one account is one exchanger: _exSame says which account counts as which. It starts with J's own accounts (Konvert has one owner, J:
@@ -14490,7 +14490,7 @@ function exLedgerOf(rows){
   const hand=real.filter(([k])=>String(k).startsWith("manual_")&&!skip.has(k)),byClient=new Map();
   for(const r of real){if(String(r[0]).startsWith("manual_"))continue;const a=byClient.get(r[1].userId)||[];a.push(r);byClient.set(r[1].userId,a);}
   for(const [k,t] of hand){
-    const p=sidesOf(t).pay,twin=(byClient.get(t.userId)||[]).filter(([q,x])=>!left.twice.some(z=>z[0]===q)&&Math.abs(bizAmt(x)-bizAmt(t))<0.005&&Math.abs((Number(x.completedAt)||0)-(Number(t.completedAt)||0))<=EX_TWICE_MS&&((p&&sidesOf(x).pay===p)||who.get(q)===who.get(k)))
+    const p=sidesOf(t).pay,twin=(byClient.get(t.userId)||[]).filter(([q,x])=>!left.twice.some(z=>z[0]===q)&&Math.abs(bizAmt(x)-bizAmt(t))<0.005&&Math.abs((Number(x.completedAt)||0)-(Number(t.completedAt)||0))<=EX_TWICE_MS&&(p&&sidesOf(x).pay?sidesOf(x).pay===p:who.get(q)===who.get(k)))
       .sort((a,b)=>Math.abs(a[1].completedAt-t.completedAt)-Math.abs(b[1].completedAt-t.completedAt))[0];
     if(twin){left.twice.push(twin);skip.add(twin[0]);}
   }
@@ -14500,9 +14500,9 @@ function exLedgerOf(rows){
   for(const [,n] of fix){
     const amt=-parseFloat(n.amountUSD),at=Number(n.completedAt)||Infinity;
     if(done.some(([,t])=>t.method==="adjustment_deal"&&t.userId!==n.userId&&Math.abs(bizAmt(t)-amt)<0.005&&Math.abs((Number(t.completedAt)||0)-at)<7*86400000))continue;      // moved to another account
-    const hit=done.filter(([k,t])=>t.userId===n.userId&&!used.has(k)&&Math.abs(bizAmt(t)-amt)<0.005&&(Number(t.completedAt)||0)<=at+60000).sort((a,b)=>(b[1].completedAt||0)-(a[1].completedAt||0))[0];
+    const hit=done.filter(([k,t])=>t.userId===n.userId&&!used.has(k)&&Math.abs(bizAmt(t)-amt)<0.005&&(Number(t.completedAt)||0)<=at+60000).sort((a,b)=>(skip.has(b[0])?1:0)-(skip.has(a[0])?1:0)||(b[1].completedAt||0)-(a[1].completedAt||0))[0];
     if(!hit)continue;
-    used.add(hit[0]);if(realDone(hit[1])&&!skip.has(hit[0])){left.back.push(hit);skip.add(hit[0]);}
+    used.add(hit[0]);if(realDone(hit[1])&&!skip.has(hit[0])){left.back.push([...hit,n]);skip.add(hit[0]);}
   }
   const list=[],whoOf=new Map();
   for(const [k,t] of real){if(skip.has(k))continue;const w=who.get(k);whoOf.set(k,w);list.push({k,t,who:w,amt:bizAmt(t),at:Number(t.completedAt)||0});}
@@ -14587,11 +14587,22 @@ function vouchTwin(clientId,exchId,amount){
   if(!same){t.completedBy=exchId;save("tickets",all);_exL=null;}
   return `This exchange is already on record from its ticket (**${fmtUSD(bizAmt(t))}**, <t:${Math.floor(t.completedAt/1000)}:R>), so it was not added twice. ${same?"Nothing was changed.":`It was credited to <@${was}>; it is now credited to <@${exchId}>.`}${again}`;
 }
-// Once per start: how the records add up, so a wrong number can be traced
+// How the records add up (one line per start) · $exaudit (owners): every exchange that does not count for an exchanger, and why, as a file by DM
+const EX_WHY={self:"client and exchanger are the same person",twice:"recorded twice, by its ticket and by /vouch",back:"staff took it back with /adjuststats",name:"no account for the exchanger's name"};
 function exLog(){
   const l=exLedger(),s=a=>`${a.length} ($${a.reduce((x,[,t])=>x+bizAmt(t),0).toFixed(2)})`;
   console.log(`[exchangers] ${l.total} finished exchanges: ${l.list.length} count for ${new Set(l.list.map(x=>x.who)).size} exchangers ($${l.list.reduce((x,y)=>x+y.amt,0).toFixed(2)}) | left out: own exchange ${s(l.left.self)}, entered twice ${s(l.left.twice)}, taken back by staff ${s(l.left.back)}, no account for the name ${s(l.left.name)}`);
   return l;
+}
+async function exAuditLines(guild){
+  const l=exLedger(),day=t=>bizDayKey(Number(t.completedAt)||0),sum=a=>fmtUSD(a.reduce((x,[,t])=>x+bizAmt(t),0)),rank=await exRanking(guild),all=[...exTable()].sort((a,b)=>b[1].vol-a[1].vol),on=new Map(rank.map((r,i)=>[r.id,i+1]));
+  const names=new Map(await Promise.all(all.map(async([id])=>[id,await xcName(guild,id,"left the server")]))),lines=[`${l.total} finished exchanges, ${l.list.length} count for ${all.length} exchangers (${fmtUSD(l.list.reduce((s,x)=>s+x.amt,0))})`,"","EXCHANGERS (a number in front: the place on the leaderboard)"];
+  for(const [id,e] of all)lines.push(`${on.has(id)?String(on.get(id)).padStart(3)+".":"   -"} ${names.get(id)} (${id})  ${fmtUSD(e.vol)}  ${_exN(e.n)}`);
+  for(const [k,a] of Object.entries(l.left)){
+    lines.push("",`LEFT OUT: ${EX_WHY[k]} · ${a.length} · ${sum(a)}`);
+    for(const [key,t,n] of a.sort((x,y)=>(x[1].completedAt||0)-(y[1].completedAt||0)))lines.push(`${day(t)}  ${fmtUSD(bizAmt(t))}  ${t.method}  exchanger ${t.completedBy||"?"}  client ${t.userId}  record ${key}${n?`  · taken back ${day(n)}: ${String(n.notes||"").slice(0,80)}`:""}`);
+  }
+  return lines;
 }
 
 // ── The badge, and /verify ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -15272,6 +15283,7 @@ const OP_HELP=[
   "`$refreshposts` · redraw the exchange, support, middleman, backup, info, links, terms, rules, guide and leaderboard posts in the newest style · `$refreshposts all` also swaps copies another Konvert bot account made",
   "`$tierroles` · put the Exchange and Swap tier roles in fair order by dollar amount (the bot also checks it at start-up and every 6 hours)",
   "`$same @other @main` · counts two accounts of one person as one exchanger in the stats and on the leaderboard · `$same` · the list",
+  "`$exaudit` · every exchanger's total, and each exchange that doesn't count with the reason (a file, by DM)",
   "`$board here` / `$board off` · the airport board of the latest exchanges · `$recap` · posts the server's year on one receipt, with a button for everyone's own",
 ].join("\n");
 async function opPanel(uid){
@@ -15354,6 +15366,13 @@ async function exSameCommand(message,off,ids){
 }
 async function bizCommand(message){
   const raw=String(message.content||"").trim();
+  if(/^\$exaudit$/i.test(raw)){
+    if(!isOwner(message.author.id,message.member))return false;
+    const g=message.guild||(client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first());if(message.guild)message.delete().catch(()=>{});
+    const l=exLedger(),n=Object.values(l.left).reduce((s,a)=>s+a.length,0),body={content:`**${l.list.length}** of **${l.total}** finished exchanges count for exchangers. The file says which ${n} don't, and why.`,files:[{attachment:Buffer.from((await exAuditLines(g)).join("\n"),"utf8"),name:"exchanger-audit.txt"}]};
+    try{await message.author.send(body);}catch{if(message.guild){const w=await message.channel.send({content:`<@${message.author.id}> I can't DM you. Turn on direct messages for this server and type \`$exaudit\` again.`,allowedMentions:{users:[message.author.id]}}).catch(()=>null);if(w)setTimeout(()=>w.delete().catch(()=>{}),15000);}}
+    return true;
+  }
   const same=/^\$same(?:\s+(off))?((?:\s+(?:<@!?\d{15,25}>|\d{15,25})){0,6})\s*$/i.exec(raw);
   if(same)return isOwner(message.author.id,message.member)?exSameCommand(message,!!same[1],(same[2].match(/\d{15,25}/g)||[])):false;
   const m=/^\$(weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board)(?:\s+(\S+))?\s*$/i.exec(raw);
@@ -16510,7 +16529,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
 
-  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board|same)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
+  if(/^\s*\$(?:weekly|dash|backup|rates|panel|audit|coins|refreshposts|tierroles|recap|board|same|exaudit)\b/i.test(message.content||"")&&await bizCommand(message).catch(err=>{console.error("[cmd]",err&&err.message);return false;}))return;      // v55 (owners)
   const fxCmd=message.content.trim().match(/^\$fx(?:\s+([A-Za-z]{3})\s+([A-Za-z]{3}))?$/i);          // v35 (owners): what Google, Yahoo and the daily table say, and which one the bot uses
   if(fxCmd){
     if(!isOwner(message.author.id,message.member))return;
@@ -17055,18 +17074,17 @@ Deleting in 10 seconds.`)
         ).setFooter({text:"Konvert Exchange  ·  Stats transferred"}).setTimestamp()]});
       }
 
-      if(cmd==="resetstats"){
+      if(cmd==="resetstats"){                                             // v65: it does what it says. It used to delete every exchange of the client (and with them the exchangers' credit); that is /wipestats
+        await interaction.deferReply({flags:64});
         const target=interaction.options.getUser("user");
         const tickets=Object.keys(_mem.tickets||{}).length>0?{..._mem.tickets}:load("tickets");
-        let removed=0;
-        for(const [key,t] of Object.entries(tickets)){if(t.userId===target.id){delete tickets[key];removed++;}}
-        _mem.tickets=tickets;save("tickets",tickets);
-        dbSet("konvert_tickets",tickets).catch(()=>{});
-        updateStatChannel(interaction.guild).catch(()=>{});
+        let removed=0,net=0;
+        for(const [key,t] of Object.entries(tickets)){if(t.userId===target.id&&INTERNAL_METHODS.includes(t.method)){delete tickets[key];removed++;net+=parseFloat(t.amountUSD)||0;}}
         delete state.volumeAdj[target.id];
-        try{const member=await interaction.guild.members.fetch(target.id).catch(()=>null);if(member){for(const t of TIERS){if(t.role&&member.roles.cache.has(t.role))await member.roles.remove(t.role).catch(()=>{});}}}catch{}
-        await applyTierRole(interaction.guild,target.id,0);
-        return interaction.reply({content:`All stats wiped for **${target.tag||target.username}**. Removed **${removed}** entries, cleared adjustments, reset tier to New Client.`,flags:64});
+        if(removed){_mem.tickets=tickets;save("tickets",tickets);_exL=null;updateStatChannel(interaction.guild).catch(()=>{});}
+        const vol=getUserVolume(target.id);if(removed)await applyTierRole(interaction.guild,target.id,vol);
+        if(removed)log(interaction.guild,`RESETSTATS: ${interaction.user.tag} removed ${removed} staff correction(s) of ${target.tag||target.username} (${net<0?"-":"+"}${fmtUSD(Math.abs(net))}) | New total: ${fmtUSD(vol)}`);
+        return interaction.editReply({content:`${removed?`Removed **${removed}** staff correction${removed===1?"":"s"} (${net<0?"-":"+"}${fmtUSD(Math.abs(net))} together) from <@${target.id}>.`:`<@${target.id}> has no staff corrections.`} Their exchanges are untouched: **${fmtUSD(vol)}** in **${_exN(getUserDealCount(target.id))}**. \`/wipestats\` is the one that deletes everything.`,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="clearleaderboard"){
@@ -18571,7 +18589,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
     setTimeout(()=>boardTick(guild).catch(()=>{}),50*1000);setInterval(()=>boardTick(guild).catch(()=>{}),10*60*1000);      // v64: the board, when an owner put one up
-    setTimeout(async()=>{try{const sm=await dbGet(EX_SAME_KEY).catch(()=>null);if(sm&&typeof sm==="object"){_exSame=sm;_exL=null;}const l=exLog();if(!(await dbGet("konvert_exaudit").catch(()=>null))){for(const [n,a] of Object.entries(l.left))for(const [k,t] of a.slice(0,40))console.log(`[exchangers] left out (${n}): ${k} ${bizDayKey(Number(t.completedAt)||0)} $${bizAmt(t)} ${t.method} by ${t.completedBy} client ${t.userId}`);await dbSet("konvert_exaudit",{at:Date.now()});}}catch(e){console.log("[exchangers]",e.message);}},36*1000);      // v65
+    setTimeout(async()=>{try{const sm=await dbGet(EX_SAME_KEY).catch(()=>null);if(sm&&typeof sm==="object"){_exSame=sm;_exL=null;}exLog();if(!(await dbGet("konvert_exaudit2").catch(()=>null))){for(const x of await exAuditLines(guild))if(x)console.log("[exaudit] "+x);await dbSet("konvert_exaudit2",{at:Date.now()});}}catch(e){console.log("[exchangers]",e.message);}},36*1000);      // v65
     // v63: the tier roles of Konvert Exchange and Konvert Swap on one fair ladder by dollar amount (checked again every 6 hours: Swap can make a role later)
     setTimeout(()=>tierOrderRun(guild,{}).catch(e=>console.log("[roles]",e.message)),30*1000);
     setInterval(()=>tierOrderRun(guild,{why:"6-hour check"}).catch(e=>console.log("[roles]",e.message)),6*60*60*1000);
