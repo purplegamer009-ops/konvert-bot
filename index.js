@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v67";
+const BOT_VERSION="v68";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -2003,7 +2003,7 @@ async function mmSendSolToken(job,onSigned){
 async function mmSentStatus(e){
   const o=e.out||{},ck=e.chain;
   if(!o.txid)return "gone";
-  if(MM_CHAINS[ck].family==="utxo")return mmUtxoTxState(ck,o.txid,o.ins);      // (v56/v57)
+  if(MM_CHAINS[ck].family==="utxo")return mmUtxoTxState(ck,o.txid,o.ins,e.address);      // (v56/v57)
   if(MM_CHAINS[ck].family==="evm"){
     const rc=await mmRpc(ck,"eth_getTransactionReceipt",[o.txid],{nullNext:true});
     if(rc)return rc.status==="0x1"?"landed":"failed";
@@ -2017,11 +2017,17 @@ async function mmSentStatus(e){
   }
   return "pending";
 }
+const _mmPushAt=new Map(),_mmPushSaid=new Map();
 async function mmRebroadcast(e){
   const o=e.out||{};if(!o.raw)return;
   const fam=MM_CHAINS[e.chain].family;
   if(fam==="evm")await mmRpc(e.chain,"eth_sendRawTransaction",[o.raw]).catch(()=>{});
-  else if(fam==="utxo")await mmApiPost(e.chain,"/tx",o.raw).catch(()=>{});
+  else if(fam==="utxo"){
+    if(!o.txid||Date.now()-(_mmPushAt.get(o.txid)||0)<2*60*1000)return;
+    _mmPushAt.set(o.txid,Date.now());
+    const p=await mmPushTx(e.chain,o.raw,o.txid).catch(()=>null);
+    if(p&&_mmPushSaid.get(o.txid)!==(p.ok.length>0)){_mmPushSaid.set(o.txid,p.ok.length>0);console.log(`[mm] ${e.id||"payout"} sent again: ${o.txid} ${mmPushLine(p)}`);}
+  }
   else await mmRpc("sol","sendTransaction",[o.raw,{encoding:"base64",skipPreflight:true,maxRetries:3}]).catch(()=>{});
 }
 // ── v56/v57: Litecoin and Bitcoin the bot holds itself ─────────────────────────────────────────────────────────
@@ -2169,6 +2175,81 @@ async function mmApiPost(ck,pathPart,body,opts){
   if(refused)throw refused;
   throw new MmError("rpc",`no ${ck} node answered (${last?String(last.message).slice(0,80):"no nodes"})`);
 }
+// ── v68: many independent ways onto the Litecoin / Bitcoin network ──────────────────────────────────────────
+// A payout used to reach the network through one website (litecoinspace.org for Litecoin). On December 30, 2026 that site answered every question but accepted no
+// payment, so a signed $1,200 refund never left. Now the same signed transaction goes to every route at once: the websites below and public Electrum servers (the
+// Litecoin list is the one Electrum-LTC ships with). Handing one signed transaction to many servers is always safe: it is ONE transaction, and it can land only once.
+const _mmJson=o=>JSON.stringify(o);
+const MM_PUSH_WEB={
+  ltc:[{name:"BlockCypher",url:"https://api.blockcypher.com/v1/ltc/main/txs/push",type:"application/json",body:h=>_mmJson({tx:h})},
+       {name:"BitPay",url:"https://api.bitcore.io/api/LTC/mainnet/tx/send",type:"application/json",body:h=>_mmJson({rawTx:h})},
+       {name:"Blockchair",url:"https://api.blockchair.com/litecoin/push/transaction",type:"application/x-www-form-urlencoded",body:h=>"data="+h},
+       {name:"Trezor",url:"https://ltc1.trezor.io/api/v2/sendtx/",type:"text/plain",body:h=>h}],
+  btc:[{name:"BlockCypher",url:"https://api.blockcypher.com/v1/btc/main/txs/push",type:"application/json",body:h=>_mmJson({tx:h})},
+       {name:"BitPay",url:"https://api.bitcore.io/api/BTC/mainnet/tx/send",type:"application/json",body:h=>_mmJson({rawTx:h})},
+       {name:"Blockchair",url:"https://api.blockchair.com/bitcoin/push/transaction",type:"application/x-www-form-urlencoded",body:h=>"data="+h}],
+};
+const MM_ELECTRUM={
+  ltc:[["electrum-ltc.bysh.me",50002],["electrum.ltc.xurious.com",50002],["backup.electrum-ltc.org",443],["electrum1.cipig.net",20063],["ltc.rentonisk.com",50002],["electrum.privateservers.network",50005],["46.101.3.154",50002]],
+  btc:[["electrum.blockstream.info",50002],["electrum.emzy.de",50002],["bitcoin.lu.ke",50002],["electrum1.cipig.net",20000]],
+};
+const MM_EXPLORER2={ltc:"https://live.blockcypher.com/ltc/tx/",btc:"https://live.blockcypher.com/btc/tx/"};
+const MM_PUSH_KNOWN=/already in (the )?(block ?chain|mempool|utxo)|already known|txn-already|already-in-mempool|already exists|already have transaction/i;
+const MM_PUSH_NO=/bad-txns|missing ?inputs|missingorspent|mempool-conflict|insufficient fee|min relay|mempool min fee|fee not met|script-verify|scriptsig|non-canonical|non-final|\bdust\b|double ?spen|decode failed/i;
+let _mmTls=null;                                                       // (tests put their own here)
+// Asks one Electrum server: calls = [[method, params], ...] -> its answers in that order. Nothing secret is ever sent, so its certificate (they sign their own) does not matter.
+function mmElectrum(host,port,calls,ms){
+  return new Promise((res,rej)=>{
+    let buf="",done=false,s=null;const got=new Map();
+    const end=(e,v)=>{if(done)return;done=true;clearTimeout(t);try{if(s)s.destroy();}catch{}if(e)rej(e);else res(v);};
+    const t=setTimeout(()=>end(new Error("no answer in time")),ms);
+    try{s=(_mmTls||require("tls")).connect({host,port,rejectUnauthorized:false,...(/^[\d.]+$/.test(host)?{}:{servername:host})});}catch(e){return end(e);}
+    s.setEncoding("utf8");
+    s.on("secureConnect",()=>{try{s.write([["server.version",["KonvertBot","1.4"]],...calls].map(([method,params],id)=>JSON.stringify({jsonrpc:"2.0",id,method,params})+"\n").join(""));}catch(e){end(e);}});
+    s.on("data",d=>{
+      buf+=d;if(buf.length>4e6)return end(new Error("too long an answer"));
+      let i;while((i=buf.indexOf("\n"))>=0){const l=buf.slice(0,i);buf=buf.slice(i+1);try{const j=JSON.parse(l);if(j&&j.id!=null)got.set(Number(j.id),j);}catch{}}
+      if(calls.every((_,k)=>got.has(k+1)))end(null,calls.map((_,k)=>got.get(k+1)));
+    });
+    s.on("error",e=>end(e));s.on("close",()=>end(new Error("closed the line")));
+  });
+}
+// Hands a signed transaction to every route. -> {ok:[names], no:[{name,msg}] (refused, with the reason), dead:[{name,msg}] (did not answer, or not usefully)}
+// opts.full: wait for every answer ($resend shows them all); otherwise it returns shortly after the first server took it.
+async function mmPushTx(ck,hex,txid,opts){
+  opts=opts||{};
+  const ms=opts.ms||12000,id=String(txid).toLowerCase(),out={ok:[],no:[],dead:[]};
+  const judge=(name,text,good)=>{
+    const x=String(text==null?"":text).trim();
+    if(MM_PUSH_KNOWN.test(x)||(good&&x.toLowerCase().includes(id)))out.ok.push(name);
+    else if(MM_PUSH_NO.test(x))out.no.push({name,msg:x.replace(/\s+/g," ").slice(0,160)});
+    else out.dead.push({name,msg:x.replace(/\s+/g," ").slice(0,80)||"no answer"});
+  };
+  const web=async(name,url,type,body)=>{
+    try{const r=await fetch(url,{method:"POST",headers:{"content-type":type,accept:"application/json, text/plain","user-agent":"Mozilla/5.0 (compatible; KonvertBot)"},body,signal:AbortSignal.timeout(ms)});const x=await r.text();judge(name,x||(r.ok?"":"HTTP "+r.status),r.ok);}
+    catch(e){out.dead.push({name,msg:String((e&&e.message)||e).slice(0,80)});}
+  };
+  const host=u=>{try{return new URL(u).hostname;}catch{return u;}};
+  const jobs=[...mmRpcUrls(ck).map(u=>web(host(u),u+"/tx","text/plain",hex)),...(MM_PUSH_WEB[ck]||[]).map(w=>web(w.name,w.url,w.type,w.body(hex))),
+    ...(MM_ELECTRUM[ck]||[]).map(([h,p])=>mmElectrum(h,p,[["blockchain.transaction.broadcast",[hex]]],ms).then(([r])=>judge(h,r.error?(typeof r.error==="string"?r.error:r.error.message||JSON.stringify(r.error)):r.result,!r.error),e=>{out.dead.push({name:h,msg:String((e&&e.message)||e).slice(0,80)});}))];
+  const all=Promise.all(jobs);
+  if(opts.full)await all;
+  else{let left=jobs.length;await Promise.race([all,(async()=>{while(left&&!out.ok.length)await _mmSleep(150);await _mmSleep(700);})()]);left=0;}
+  return {ok:out.ok.slice(),no:out.no.slice(),dead:out.dead.slice()};
+}
+const mmPushLine=p=>`took it: ${p.ok.join(", ")||"nobody"}${p.no.length?` | refused: ${p.no.map(x=>`${x.name} (${x.msg})`).join("; ")}`:""}${p.dead.length?` | no answer: ${p.dead.map(x=>`${x.name} (${x.msg})`).join("; ")}`:""}`;
+// Is this payout in a block, when our own node doesn't know it? Two independent servers have to say so (they are asked for the history of the wallet it left).
+const _mmElseAt=new Map();
+async function mmUtxoLandedElsewhere(ck,txid,address){
+  if(!address||Date.now()-(_mmElseAt.get(txid)||0)<60*1000)return false;
+  _mmElseAt.set(txid,Date.now());
+  const script=mmUtxoScript(ck,address);if(!script)return false;
+  const sh=Buffer.from(_mmSha256(script)).reverse().toString("hex"),id=String(txid).toLowerCase();
+  const votes=await Promise.all([
+    ...(MM_ELECTRUM[ck]||[]).map(([h,p])=>mmElectrum(h,p,[["blockchain.scripthash.get_history",[sh]]],8000).then(([r])=>Array.isArray(r.result)&&r.result.some(x=>x&&String(x.tx_hash).toLowerCase()===id&&Number(x.height)>0),()=>false)),
+    (async()=>{try{const r=await fetch(`https://api.blockcypher.com/v1/${ck}/main/txs/${id}?limit=1`,{signal:AbortSignal.timeout(8000)});if(!r.ok)return false;const j=await r.json();return String(j.hash).toLowerCase()===id&&Number(j.confirmations)>0&&Number(j.block_height)>0;}catch{return false;}})()]);
+  return votes.filter(v=>v===true).length>=2;
+}
 // A Litecoin or Bitcoin payout: job.amountRaw leaves the signer's own address and the network fee comes out of it. job.pin = the coins (and the change) of an earlier try
 // of this same payout: then exactly those are spent again, with at least job.minRate per vbyte, so the two can never both land.
 async function mmSendUtxo(job,onSigned){
@@ -2200,20 +2281,22 @@ async function mmSendUtxo(job,onSigned){
     const tx=mmUtxoSignTx(wallet,ins,outs);
     if(tx.vsize>most||sum-outs.reduce((t,x)=>t+x.value,0n)!==fee)throw new MmError("error","the transaction did not come out as planned, so nothing was sent");
     await onSigned({hash:tx.txid,raw:tx.hex,sentRaw:String(send),feeRaw:String(fee),ins:ins.map(i=>({txid:i.txid,vout:i.vout,value:String(i.value)})),chg:String(change),rate});
-    try{await mmApiPost(ck,"/tx",tx.hex);}
-    catch(e){
-      if(e instanceof MmError&&e.code==="rpc")throw new MmError("unknown","the network did not acknowledge the transaction",{hash:tx.txid});
-      const m=String((e&&e.message)||e);
-      if(/already in (the )?block ?chain|already known|txn-already|already-in-mempool|transaction already exists/i.test(m))return {hash:tx.txid,confirmed:false};
-      throw new MmError("rejected",m.slice(0,200),{hash:tx.txid});
+    const p=await mmPushTx(ck,tx.hex,tx.txid);
+    console.log(`[mm] ${job.dealId||"payout"}: ${tx.txid} ${mmPushLine(p)}`);
+    if(!p.ok.length){
+      if(p.no.length)throw new MmError("rejected",p.no[0].msg.slice(0,200),{hash:tx.txid});
+      throw new MmError("unknown","the network did not acknowledge the transaction",{hash:tx.txid});
     }
     return {hash:tx.txid,confirmed:false};                              // (the sweep follows it until it lands in a block)
   });
 }
 // Where a Litecoin / Bitcoin payout stands: "landed" (in a block) · "failed" (one of its coins was spent by another transaction that is in a block: it can never land) · "pending"
-async function mmUtxoTxState(ck,txid,ins){
-  const st=await mmApi(ck,"/tx/"+txid+"/status");
+async function mmUtxoTxState(ck,txid,ins,address){
+  let st=null,down=null;
+  try{st=await mmApi(ck,"/tx/"+txid+"/status");}catch(e){down=e;}
   if(st&&st.confirmed===true)return "landed";
+  if(await mmUtxoLandedElsewhere(ck,txid,address).catch(()=>false))return "landed";      // v68: our own node may be behind, or gone
+  if(down)throw down;
   for(const i of Array.isArray(ins)?ins:[]){
     const os=await mmApi(ck,`/tx/${i.txid}/outspend/${i.vout}`);
     if(os&&os.spent===true&&os.txid&&String(os.txid).toLowerCase()!==String(txid).toLowerCase()&&os.status&&os.status.confirmed===true)return "failed";
@@ -6000,7 +6083,7 @@ async function mmOneStatus(e,t){
     const rc=await mmRpc(e.chain,"eth_getTransactionReceipt",[t.txid],{nullNext:true});
     return rc?(rc.status==="0x1"?"landed":"failed"):"pending";
   }
-  return mmSentStatus({chain:e.chain,out:{txid:t.txid,lastValid:t.lastValid,ins:t.ins}});
+  return mmSentStatus({chain:e.chain,address:e.address,out:{txid:t.txid,lastValid:t.lastValid,ins:t.ins}});
 }
 // Carries a payout forward from wherever it is: nothing sent yet, sent and waiting, landed, failed. Safe to call any number of times, from a button or the
 // background sweep, on any copy of the bot: one caller at a time per deal, and the deal is read fresh from storage each time.
@@ -6028,7 +6111,7 @@ async function mmDrive(id,opts){
           again=true;pin={ins:pending.ins,chg:pending.chg||"0"};minRate=Math.ceil(Math.max(...sent.map(t=>Number(t.rate)||MM_UTXO[e.chain].feeMin))*1.5)+1;
         }
         else{
-          await mmRebroadcast({chain:e.chain,out:{raw:last.raw}});
+          await mmRebroadcast({id,chain:e.chain,out:{raw:last.raw,txid:last.txid}});
           if(e.state==="sending"&&Date.now()-last.at>(MM_UTXO[e.chain]?MM_UTXO[e.chain].stuckMs:MM_REBROADCAST_MS)){e=await mmUpdate(id,x=>{if(x.state==="sending"){x.state="stuck";x.out.problem="The transaction has been waiting on the network for a long time.";}});await mmAnnounceStuck(e);}
           return e;
         }
@@ -6105,6 +6188,50 @@ async function mmDrive(id,opts){
     }
   });
 }
+// v68: $resend MM-0050 (owners), and by itself every five minutes while a Litecoin / Bitcoin payout is stuck. The payout that was already signed goes to every route again: the
+// same coins, the same receiver, the same amount, so nobody can be paid twice. Nothing new is signed here.
+async function mmResend(id,by){
+  if(!id)throw new MmError("no","Say which deal: `$resend MM-0050` (or type `$resend` in its ticket). Nothing changed.");
+  const first=await mmFresh(id);
+  if(!first)throw new MmError("no",`There is no deal ${id}. Nothing changed.`);
+  if(MM_CHAINS[first.chain]&&MM_CHAINS[first.chain].family!=="utxo"&&!MM_TERMINAL.has(first.state)){      // the other networks sign the same payout again with a better fee (as Retry Send does)
+    if(!["sending","stuck"].includes(first.state))throw new MmError("state",`${id} has no payout waiting for the network. Nothing changed and the funds are safe.`);
+    const x=await mmDrive(id,{retry:true}),t=((x.out&&x.out.txids)||[]).slice(-1)[0];
+    return {ok:x.state!=="stuck",title:`${id} Sent Again`,text:`${mmAmt(x,(x.out||{}).amountRaw||x.gotRaw)} to \`${(x.out||{}).to||"?"}\`: ${x.state}.${t?`\n${mmTxLink(x,t.txid)}`:""}`};
+  }
+  return MMDB.lock("drive:"+id,async()=>{
+    let e=await mmFresh(id);const o=e.out||{},sent=(o.txids||[]).filter(t=>t&&t.raw&&t.txid),what=o.kind==="refund"?"refund":"release";
+    const links=t=>`${mmTxLink(e,t)}${MM_EXPLORER2[e.chain]?`  ·  [second explorer](${MM_EXPLORER2[e.chain]}${t}/)`:""}`;
+    if(MM_TERMINAL.has(e.state))return {ok:true,title:`${id} Is Finished`,text:`It was ${e.state}.${o.txid?` ${links(o.txid)}`:""}`};
+    if(!["sending","stuck"].includes(e.state)||!sent.length)throw new MmError("state",`${id} has no payout waiting for the network (it is "${e.state}"). Nothing changed and the funds are safe. \`$mm release\` or \`$mm refund\` in its ticket starts one.`);
+    for(const t of sent)if((await mmOneStatus(e,t).catch(()=>null))==="landed"){e=await mmFinish(id,t.txid);await mmAnnounceDone(e);return {ok:true,title:`${id} Is Paid`,text:`The ${what} is already in a block. ${links(t.txid)}`};}
+    let hit=null;const tried=[];
+    for(const t of [...sent].reverse()){                                   // the one with the highest fee first; an older one when a server already holds that
+      const p=await mmPushTx(e.chain,t.raw,t.txid,{full:true});tried.push([t,p]);_mmPushAt.set(t.txid,Date.now());
+      console.log(`[mm] ${id} $resend: ${t.txid} ${mmPushLine(p)}`);
+      if(p.ok.length){hit=[t,p];break;}
+    }
+    const amt=mmAmt(e,o.sentRaw||o.amountRaw||e.gotRaw);
+    if(!hit){
+      let held=null;try{held=(await mmUtxoCoins(e.chain,e.address)).reduce((s,u)=>s+u.value,0n);}catch{}
+      const p=tried[0][1];
+      return {ok:false,title:`${id} Is Not Sent Yet`,text:`No server took the ${what} just now. Nothing is lost${held==null?"":`: ${mmAmt(e,held.toString())} is still in the deal's wallet`}. The bot tries again by itself.\n\n${[...p.no.map(x=>`**${x.name}** refused: ${x.msg}`),...p.dead.map(x=>`**${x.name}**: ${x.msg}`)].join("\n").slice(0,2500)}`};
+    }
+    const [t,p]=hit,news=e.state==="stuck"||!o.ackAt;
+    e=await mmUpdate(id,x=>{
+      if(!x.out||!["sending","stuck"].includes(x.state))return;
+      x.state="sending";delete x.out.problem;delete x.out.lastError;x.out.ackAt=Date.now();for(const y of x.out.txids||[])if(y.txid===t.txid)y.at=Date.now();
+      mmNote(x,`sent again: ${t.txid} (${p.ok.length} servers took it)`,by);
+    });
+    const ch=await mmChannelOf(e).catch(()=>null);
+    if(ch){
+      await mmRefreshCard(ch,e).catch(()=>{});
+      if(news)await ch.send({content:`<@${o.kind==="refund"?e.depositorId:e.recipientId}>`,embeds:[mmEmb(e,"ok",o.kind==="refund"?"Refund Sent":"Payout Sent").setDescription(`The ${MM_CHAINS[e.chain].name} network has your ${o.kind==="refund"?"refund":"payment"} now: **${amt}** to \`${o.to}\`.\n\nIt usually lands within 10 minutes. ${links(t.txid)}`).setFooter(kFoot(e.id))],allowedMentions:{users:[o.kind==="refund"?e.depositorId:e.recipientId].filter(Boolean)}}).catch(()=>{});
+    }
+    return {ok:true,title:`${id} Sent`,text:`**${amt}** is on its way to \`${o.to}\`.\n${links(t.txid)}\n\n${p.ok.length} server${p.ok.length===1?"":"s"} took it: ${p.ok.join(", ")}.${p.no.length||p.dead.length?`\nDidn't: ${[...p.no,...p.dead].map(x=>x.name).join(", ")}.`:""}`};
+  });
+}
+const _mmStuckAt=new Map();
 // v49: every payout transaction this deal ever signed, newest first; the first one that landed (successfully) on the network, or null
 async function mmFindLanded(e){
   if(!e||!e.chain)return null;
@@ -6168,7 +6295,7 @@ async function mmAnnounceStuck(e){
     await mmRefreshCard(ch,e);
     await ch.send({content:bossPing(),embeds:[mmEmb(e,"bad","J Is Needed").setDescription(`The payout for this deal did not finish by itself. ${o.problem||""}\n\nThe funds are accounted for and safe, and J will complete it here. Nobody needs to send anything.`).setFooter(kFoot(e.id))],allowedMentions:{users:[BOSS_ID]}}).catch(()=>{});
   }
-  mmAlertOwners({embeds:[mmKE("bad").setTitle("Middleman Payout Needs You").setDescription(`**${e.id}** · ${o.kind||"release"} of ${mmAmt(e,o.amountRaw||e.gotRaw)} to \`${o.to}\`\n${o.problem||""}${last?`\nLast transaction: \`${last.txid}\``:""}\n\nPress **Retry Payout** (it sends again safely), or pay it by hand and type \`$mm sent <transaction id>\` in the ticket. \`$mm panel\` shows everything.`).setTimestamp()],components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
+  mmAlertOwners({embeds:[mmKE("bad").setTitle("Middleman Payout Needs You").setDescription(`**${e.id}** · ${o.kind||"release"} of ${mmAmt(e,o.amountRaw||e.gotRaw)} to \`${o.to}\`\n${o.problem||""}${last?`\nLast transaction: \`${last.txid}\``:""}\n\nType \`$resend ${e.id}\` or press **Retry Payout** (both send it again safely), or pay it by hand and type \`$mm sent <transaction id>\` in the ticket. \`$mm panel\` shows everything.`).setTimestamp()],components:mmLinkRow(e,[kBtn(`mm_x__kick__${e.id}`,"Retry Payout",ButtonStyle.Success)])});
 }
 async function mmAnnouncePayout(e){
   const ch=await mmChannelOf(e),o=e.out||{};
@@ -7184,6 +7311,9 @@ async function mmSweepOne(e){
     if(out.settled){await mmAfterJudge(x,{status:x.state},null);return;}
     if(out.changed){const ch=await mmChannelOf(x);if(ch)await mmRefreshCard(ch,x);}          // (n of N) moved
     return;
+  }
+  if(e.state==="stuck"&&!mmFrozenFor(e)&&MM_CHAINS[e.chain]&&MM_CHAINS[e.chain].family==="utxo"&&((e.out||{}).txids||[]).some(t=>t&&t.raw)&&now-(_mmStuckAt.get(id)||0)>5*60*1000){      // v68
+    _mmStuckAt.set(id,now);await mmResend(id,null).catch(err=>console.log(`[mm] ${id} sent again: ${err.message}`));return;
   }
   if(e.state==="sending"){
     if(!((e.out&&e.out.txids)||[]).length&&now<(e.out.nextAt||0))return;      // a failed attempt is tried again after MM_PAY_GAP_MS (20 seconds)
@@ -9196,7 +9326,7 @@ async function mmRoute(interaction,cid){
 // "$mm" asks (or brings the card back) · "$mm help" pings the owners · "we need mm" asks too · the receiving person pastes their address here · owners run the
 // whole deal with "$mm release", "$mm refund", "$mm funded 0.1", "$mm sent <tx>", "$mm approve", "$mm panel" ... and, anywhere, "$mm wallet", "$mm deals", ...
 const MM_HELP_PARTY="`$mm` shows the card  ·  `$mm help` alerts J  ·  `$mm status`  ·  `$mm release`  ·  `$mm refund`  ·  `$mm continue` (accept a shortfall)  ·  `$mm cancel`  ·  `$mm dispute <what went wrong>`  ·  `$mm address <your address>`\nYou can also just say **we need mm** to start it, and paste your address in the chat when the funds are released.";
-const MM_HELP_OWNER="**Owner, money:**  `$wallets` (every wallet and what it holds)  ·  `$move <MM-id|all> sender|root|<address>`  ·  `$rescan [MM-id|all]`  ·  `$keys [MM-id|all]` (DMs only)  ·  `$keys rotate` (new wallet keys)  ·  `$keys move` (old wallets into the new one)  ·  `$withdraw`  ·  `$gas` (one address that pays the gas of every chain; `$gas status`, `$gas fund`)\n**Owner, this deal:**  `$mm panel`  ·  `$mm release`  ·  `$mm send <deal> <address>`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm funded <amount> [tx]`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm close <deal>`\n**Owner, other:**  `$mm status`  ·  `$mm deals`  ·  `$mm wallet`  ·  `$mm sweep <chain> <address>`  ·  `$mm history <deal>`  ·  `$mm log [find <address>]`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$mm help`";
+const MM_HELP_OWNER="**Owner, money:**  `$wallets` (every wallet and what it holds)  ·  `$move <MM-id|all> sender|root|<address>`  ·  `$rescan [MM-id|all]`  ·  `$resend [MM-id]` (a payout the network never got)  ·  `$keys [MM-id|all]` (DMs only)  ·  `$keys rotate` (new wallet keys)  ·  `$keys move` (old wallets into the new one)  ·  `$withdraw`  ·  `$gas` (one address that pays the gas of every chain; `$gas status`, `$gas fund`)\n**Owner, this deal:**  `$mm panel`  ·  `$mm release`  ·  `$mm send <deal> <address>`  ·  `$mm refund`  ·  `$mm accept`  ·  `$mm approve`  ·  `$mm reject`  ·  `$mm funded <amount> [tx]`  ·  `$mm sent [tx]`  ·  `$mm retry`  ·  `$mm payout <address>`  ·  `$mm refundto <address>`  ·  `$mm cancel`  ·  `$mm undispute`  ·  `$mm close <deal>`\n**Owner, other:**  `$mm status`  ·  `$mm deals`  ·  `$mm wallet`  ·  `$mm sweep <chain> <address>`  ·  `$mm history <deal>`  ·  `$mm log [find <address>]`  ·  `$mm secure`  ·  `$mm doctor`  ·  `$freeze`  ·  `$unfreeze`  ·  `$mm help`";
 const _mmIntentAt=new Map();
 async function mmMessage(message,ticket){
   if(!ticket||ticket.status!=="open")return false;
@@ -9352,7 +9482,7 @@ async function mmCommand(ticket,arg,x){
 
 // ── Owner tools that work anywhere ("$mm wallet", "$mm deals", "$mm send ...") ──────────────────────────────────
 // The answer goes to the owner's DMs (a ticket has clients in it, and the wallet is nobody else's business).
-const MM_GLOBAL_SUBS=new Set(["alert","wallet","deals","send","sweep","close","history","log","secure","doctor","freeze","unfreeze","gas","ltc","btc","withdraw","wallets","keys","move","rescan"]);
+const MM_GLOBAL_SUBS=new Set(["alert","wallet","deals","send","sweep","close","history","log","secure","doctor","freeze","unfreeze","gas","ltc","btc","withdraw","wallets","keys","move","rescan","resend"]);
 const mmAge=ms=>{const s=Math.max(0,Math.round(ms/1000)),d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return d?`${d}d ${h}h`:h?`${h}h ${m}m`:m?`${m}m`:`${s}s`;};
 async function mmWalletReport(){
   const w=mmWallets(),rows=await mmWalletRows(),out=[];
@@ -9532,7 +9662,7 @@ async function mmGlobalCommand(message,ticket){
   const text=String(message.content||"").trim();
   if(!text||text.length>400||text[0]!=="$")return false;
   let m=text.match(/^\$(?:mm|middleman)\s+(\w+)(?:\s+([\s\S]*))?$/i);
-  if(!m)m=text.match(/^\$(freeze|unfreeze|gas|withdraw|wallets|keys|move|rescan)(?:\s+([\s\S]*))?$/i);          // v20: $freeze, $unfreeze and $gas work without "mm" (v31: so does $withdraw; v39: and $wallets, $keys, $move, $rescan)
+  if(!m)m=text.match(/^\$(freeze|unfreeze|gas|withdraw|wallets|keys|move|rescan|resend)(?:\s+([\s\S]*))?$/i);          // v20: $freeze, $unfreeze and $gas work without "mm" (v31: so does $withdraw; v39: and $wallets, $keys, $move, $rescan)
   if(!m)return false;
   const sub=m[1].toLowerCase(),rest=String(m[2]||"").trim(),sp=rest.split(/\s+/).filter(Boolean);
   if(!MM_GLOBAL_SUBS.has(sub)||(sub==="wallet"&&rest))return false;                // ("$mm wallet <address>" is the receiver's payout address)
@@ -9551,6 +9681,11 @@ async function mmGlobalCommand(message,ticket){
       const whole=!r.id,offNow=mmOffState();                                // (v30: the answer says what is still off, and who is waiting, so "it is on again" is never said while a pause is still on)
       const back=r.id?`${r.id} works again.`:(offNow?`The freeze is off, **but the middleman is still off**, so every new exchange still goes to an owner:\n${mmOffLines(offNow).join("\n")}`:"Everything works again. New exchanges go to the bot's middleman again.");
       return await dm({embeds:[mmKE(r.on?"warn":offNow&&whole?"warn":"ok").setTitle(`${r.id||"Middleman"} ${r.on?"Frozen":"Unfrozen"}`).setDescription((r.on?`Releases, refunds, cancels and new deals are stopped${r.id?` for ${r.id}`:""}. Deposits are still seen. A payout that was already sent can't be recalled.${whole?" New exchanges go to an owner while it is frozen, and the people in them are told it is switched off. `/mmadmin resume` does not lift a freeze: `$unfreeze` does.":""}\n\nOpen deals (${r.count}):\n${r.text}\n\nTo release or refund one deal while frozen, type \`$mm release\` or \`$mm refund\` in its ticket. \`$unfreeze\` turns everything back on.`:`${back}${whole?`\n\n${mmWaitingText(mmWaiting())}`:""}`).slice(0,4000)).setTimestamp()],components:(!r.on&&whole)?mmOffRows(offNow):[]}),true;
+    }
+    if(sub==="resend"){                                                                         // v68: a payout the network never got goes out again, through every route
+      const r=await mmResend(dealArg(),uid);
+      await dm({embeds:[mmKE(r.ok?"ok":"warn").setTitle(r.title).setDescription(r.text.slice(0,4000)).setTimestamp()]});
+      return true;
     }
     if(sub==="withdraw")return await mmWithdrawCommand(message,ticket,uid,sp,dm),true;        // v31: see what is withdrawable, give an address, confirm
     if(sub==="wallets"){                                                                        // v39: every wallet, what it holds, what it needs
@@ -15257,6 +15392,7 @@ const OP_HELP=[
   "**Middleman**",
   "`$mm deals` · every open deal · `$mm history MM-0050` · what happened in one",
   "`$freeze` / `$unfreeze` · stop or start all money moving (add `MM-0050` for one deal)",
+  "`$resend MM-0050` · send a stuck payout again, through every server",
   "`$rescan MM-0050` · look for a payment again · `$mm close MM-0050 confirm` · close a deal",
   "`$mm doctor` (in a ticket) · what the middleman knows about it",
   "`$mm btc <address>` / `$mm ltc <address>` · use your own address instead (you release by hand)",
