@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v70b";
+const BOT_VERSION="v70c";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -1537,6 +1537,9 @@ function mmOrder(urls,opts){
 // A server's own "I don't do that" (method switched off, needs a token, not on the free tier) says nothing about the payment: the next server is asked
 const MM_NODE_NO_RE=/\bmethod\b.{0,60}\b(not found|not supported|unsupported|not available|unavailable|disabled|not allowed|restricted|blocked|does not exist)|(not supported|unsupported|disabled|not available|unavailable) (on|in|for|by) (this|the|your|free)|free ?tier|free plan|paid plans?|upgrade (your|to)|subscription|personal token|(needs?|requires?) (a|an|your) .{0,24}(token|key|plan|account)|whitelist/i;
 const mmHost=u=>{try{return new URL(u).hostname;}catch{return String(u);}};
+// v70c: BNB Chain runs its servers under several names: together they are ONE opinion, never two
+const MM_SAME_OWNER={"bsc-dataseed.binance.org":"bnbchain.org","bsc-dataseed1.defibit.io":"bnbchain.org"};
+const mmSrvOwner=u=>{const h=mmHost(u);return MM_SAME_OWNER[h]||h;};
 // v69c: servers that take payments but don't answer balance questions without a paid plan: payments are handed to them, and nothing is ever read from them
 const MM_PUSH_ONLY={sol:["https://solana-mainnet.gateway.tatum.io"]};
 // opts.start = which node to ask first · opts.one = ask only that node · opts.nullNext = an empty answer is not an answer, ask the next node too
@@ -4976,6 +4979,7 @@ function mmCardV21(e,note,qr){
     emb=mmEmb(e,"brand","Payment Detected");
     B.push(kHero(mmMoney(e,v.got)),`Seen on the network, confirming **${Math.min(tx.conf||0,N)}/${N}**.${e.chain==='btc'?" Bitcoin takes about 10 minutes per confirmation.":e.chain==='ltc'?" Litecoin takes about 2–3 minutes per confirmation.":""}${tx.txid?`  ·  ${mmTxLink(e,tx.txid)}`:""}`);      // (v58: the slow networks say how long)
     const dl=mmDiffLine(e);if(dl)B.push(dl);
+    if(mmAloneLine(e))B.push(mmAloneLine(e));
     B.push(kNote(`${e.sender?`From ${mmShort(e.sender)}. `:""}${e.ref?"The deal was called off. The refund goes ahead as soon as the deposit is final.":"Don't pay anything until this says **Funds Secured**."}`));
   }else if(e.state==="short"){
     const v=mmVerdict(e);
@@ -5898,7 +5902,7 @@ function mmFlowCardEmbed(e,note,qr){
     const v=mmVerdict(e);
     emb=mmEmb(e,e.dispute?"bad":"brand","Payment Detected");
     L.push(kHero(`${mmAmt(e,v.got)} detected`),"Payment is not confirmed yet. **Do not pay anything until the Payment Confirmed message.**");
-    L.push(mmConfLine(e)||"Deposit seen, confirming.");
+    L.push(mmConfLine(e)||"Deposit seen, confirming.",mmAloneLine(e));
     if(v.got!==v.asked)L.push(mmRecvLine(e));
   }else if(e.state==="short"){
     const v=mmVerdict(e);
@@ -6207,6 +6211,7 @@ function mmSettle(x,now){
   if(x.state!=="confirming")return false;
   if(!(x.txs||[]).length||!x.txs.every(t=>t.final))return false;
   const v=mmVerdict(x);x.verdict=v.kind;x.askedRaw=v.asked.toString();x.gotRaw=v.got.toString();
+  delete x.aloneAt;delete x.aloneShown;delete x.aloneTold;
   if(x.ref||v.kind!=="short"){
     x.state="funded";x.fundedAt=now||Date.now();
     mmNote(x,v.kind==="over"?`funds secured (overpaid by ${mmAmt(x,v.diff)})`:v.got!==v.asked?`funds secured (${mmAmt(x,v.got)}, asked ${mmAmt(x,v.asked)})`:"funds secured");
@@ -6252,7 +6257,7 @@ async function mmJudge(id,txid,v,by){
   }
   if(v.blockTime!=null&&v.blockTime*1000<(e0.shownAt||e0.createdAt)-MM_EARLY_MS){await MMDB.del(key).catch(()=>{});return drop("early");}      // sent before this deal showed its address: it is not this deal's
   let final=v.final;
-  if(final&&!(await mmSecondOpinion(e0,txid,amt)))final=false;
+  if(final&&(await mmSecondOpinion(e0,txid,amt))!==true)final=false;
   const e=await mmUpdate(id,x=>{
     if(x.state!=="await"&&x.state!=="short"&&x.state!=="confirming")throw new MmError("state","The deposit for this deal is already in.");
     if((x.txs||[]).some(t=>t.txid===txid)){x.watch=[];return;}                  // counted already
@@ -6268,13 +6273,18 @@ async function mmJudge(id,txid,v,by){
 }
 
 // Before a deposit counts, two different servers have to say the same about it (v69: any two that answer; it used to be the second one on the list, and when that one was dead the first one's word was enough,
-// and Litecoin had no second one at all). true = they agree, or the others can't be asked · false = one of them doesn't (yet) agree · null = nobody can be asked right now: looked at again in a moment.
+// and Litecoin had no second one at all).
+// v70c: one server alone is NEVER enough any more, also not when the others can't be asked just then (it used to be). The deposit waits, everybody is asked again every few seconds, the card says so after
+// half a minute, and after three minutes the owners get a button for it (mmAloneTell).
+// true = two separate ones agree · false = one of them doesn't (yet) agree · "one" = one says yes and nobody else can be asked · null = nobody can be asked right now: looked at again in a moment.
 const _mmLag=new Map();
 async function mmSecondOpinion(e,txid,amt){
-  const ck=e.chain,asset=mmAssetOf(e),n=mmRpcUrls(ck).length;let yes=0,no=0;
-  const count=v=>{if(v&&v.found&&v.ok===true&&v.toUs&&v.final&&v.amountRaw.toString()===amt)yes++;else no++;};
-  for(let i=1;i<=n&&yes<2;i++){try{count(await mmVerifyTx(ck,asset,e.address,txid,{start:i%n,one:true,timeoutMs:6000}));}catch{}}
-  if(yes<2&&MM_ELECTRUM[ck]){                                          // Litecoin / Bitcoin: the backup servers (two owners have to agree there before anything counts)
+  const ck=e.chain,asset=mmAssetOf(e),urls=mmRpcUrls(ck),n=urls.length,ayes=new Set();let no=0;
+  for(let i=1;i<=n&&ayes.size<2;i++){
+    let v;try{v=await mmVerifyTx(ck,asset,e.address,txid,{start:i%n,one:true,timeoutMs:6000});}catch{continue;}
+    if(v&&v.found&&v.ok===true&&v.toUs&&v.final&&v.amountRaw.toString()===amt)ayes.add(mmSrvOwner(urls[i%n]));else no++;
+  }
+  if(ayes.size<2&&MM_ELECTRUM[ck]){                                    // Litecoin / Bitcoin: the backup servers (two owners have to agree there before anything counts)
     try{
       const t=await mmElApi(ck,"/tx/"+txid),h=t&&t.status&&t.status.confirmed?t.status.block_height:0,tip=h?Number(await mmElApi(ck,"/blocks/tip/height")):0;
       const sum=((t&&t.vout)||[]).filter(o=>o.scriptpubkey_address===e.address).reduce((x,o)=>x+BigInt(o.value),0n),same=sum.toString()===amt,k=ck+":"+txid;
@@ -6286,7 +6296,19 @@ async function mmSecondOpinion(e,txid,amt){
       no++;
     }catch{}
   }
-  return yes>=2?true:no?false:yes?true:null;
+  if(ayes.size>=2)return true;
+  if(no)return false;
+  if(!ayes.size)return null;
+  return n<2&&!MM_ELECTRUM[ck]?true:"one";                              // (one node and nothing else is set up for this network, MM_RPC_ONLY=1: there is nobody else to ask)
+}
+// v70c: only one server answers, and it sees the money: what the card and the owners hear
+const MM_ALONE_SAY_MS=30*1000,MM_ALONE_TELL_MS=3*60*1000;
+const mmAloneLine=e=>e.state==="confirming"&&e.aloneShown?"**One server sees the money so far.** It counts as soon as a second one says the same. Nobody has to do anything.":null;
+function mmAloneTell(e){
+  const net=MM_CHAINS[e.chain].name;
+  console.log(`[mm] ${e.id}: only one ${net} server answers, so the deposit of ${mmAmt(e,e.gotRaw)} waits for a second one`);
+  mmAlertOwners({embeds:[mmKE("warn").setTitle("Deposit Waits For A Second Server").setDescription(`**${e.id}** · <@${e.depositorId}> → <@${e.recipientId}>\nOne ${net} server shows the **${mmAmt(e,e.gotRaw)}**. The others don't answer right now, and one alone is never enough.\n\nIt counts by itself as soon as a second one answers, so you don't have to do anything.\n\nIn a hurry? [Look at the wallet](${mmWalletUrl(e.chain,e.address,e.contract)}). If the money is there, press **Approve Deposit**.`).setTimestamp()],
+    components:mmLinkRow(e,[kBtn(`mm_x__approve__${e.id}`,"Approve Deposit",ButtonStyle.Success)])});
 }
 function mmWhyText(e,why,r){
   const net=mmNetOf(e);
@@ -6832,7 +6854,7 @@ function mmCardEmbedV18(e,note){
     L.push(kNote("I spot your payment by myself, so there is nothing to paste. Sending from an exchange? It may take its fee out, so send a little extra."));
     if((e.watch||[]).length)L.push(`Looking for ${e.watch.map(w=>`\`${mmShort(w.txid)}\``).join("  ")}. The network can't see it yet, so I keep checking for 30 minutes.`);
   }else if(e.state==="confirming"){
-    L.push(mmConfLine(e)||"Deposit seen, confirming.");
+    L.push(mmConfLine(e)||"Deposit seen, confirming.",mmAloneLine(e));
     L.push(mmRecvLine(e));
     L.push(e.ref?"The exchange was called off. The refund goes ahead as soon as the deposit is final.":`${R}, wait for **Funds Secured** before you pay.`);
   }else if(e.state==="review"){
@@ -7280,7 +7302,7 @@ async function mmRouteLook(ck){
     if(r.late&&r.url&&fam==="utxo"&&r.late*(MM_BLOCK_MIN[ck]||0)>=60)try{const b=await mmApiMain(ck,"/blocks",{start:urls.indexOf(r.url),one:true}),t0=Number(b&&b[0]&&b[0].timestamp);if(t0>1.5e9)r.since=t0;}catch{}      // v70: when it stopped
     if(r.url){if(r.late)_mmBehind.add(r.url);else if(r.ok)_mmBehind.delete(r.url);}      // (a server that is behind is asked last until it has caught up)
   }
-  const mine=reads.filter(r=>r.url&&r.ok).length,owners=new Set(reads.filter(r=>r.owner&&r.ok).map(r=>r.owner)).size,nS=sends.filter(x=>x.ok).length,nR=mine+(owners>=2?owners:0);
+  const mine=new Set(reads.filter(r=>r.url&&r.ok).map(r=>mmSrvOwner(r.url))).size,owners=new Set(reads.filter(r=>r.owner&&r.ok).map(r=>r.owner)).size,nS=sends.filter(x=>x.ok).length,nR=mine+(owners>=2?owners:0);
   const level=!nS||!nR?"none":nS===1||nR===1?"thin":"ok",was=_mmRoute.get(ck)||{};
   const bad=[...sends.filter(x=>!x.ok).map(x=>`${x.name} takes no payments (${x.msg})`),...reads.filter(x=>!x.ok).map(x=>`${x.name} can't be read (${x.msg||"no answer"})`)].sort();
   const r={ck,at:Date.now(),sends,reads,nS,nR,level,fails:level==="none"?(was.fails||0)+1:0,thin:level==="thin"?(was.thin||0)+1:0,told:was.told||null,sig:`${level}|${bad.map(x=>x.replace(/ \(.*/,"")).join(";")}`};
@@ -7312,7 +7334,7 @@ async function mmRouteTell(ck){
   for(const x of r.reads)if(x.late&&x.late*(MM_BLOCK_MIN[ck]||0)>=60&&(x.url||/^(litecoin|bitcoin|blockbook)\./.test(x.name))&&await MMDB.add(`route:stuck:${ck}:${x.name}:${new Date().toISOString().slice(0,10)}`,{at:Date.now()}).catch(()=>false))      // v70 (once a day per site)
     mmAlertOwners({embeds:[mmKE("warn").setTitle(`${mmSiteName(x.name)} Is Stuck`).setDescription(`${x.since?`It stopped updating <t:${x.since}:R>`:`It is **${mmAgo(ck,x.late)}** behind the ${ch.name} network`}. It shows 0 for new wallets and "not found" for new payments, even when the money is there. The bot doesn't rely on it.\n\nTo look at a deal's wallet, type \`$proof\` in its ticket, or use [${mmSites(ck)[0].name}](https://${mmHost(mmSites(ck)[0].tx)}).`).setTimestamp()]});
   if(r.level==="thin"&&r.thin>=2&&await MMDB.add(`route:thin:${ck}:${Math.floor(Date.now()/(7*24*60*60*1000))}`,{at:Date.now()}).catch(()=>false)){      // (at most once a week per network)
-    mmAlertOwners({embeds:[mmKE("warn").setTitle(`${ch.name} Has One Server Left`).setDescription(`Only one ${ch.name} server ${r.nS===1?"takes payments":"can be read"} right now. Deals on it still work. If that one stops too, the bot stops offering ${ch.name} by itself.\n\n\`$routes ${ck}\` shows every server.`).setTimestamp()]});
+    mmAlertOwners({embeds:[mmKE("warn").setTitle(`${ch.name} Has One Server Left`).setDescription(`Only one ${ch.name} server ${r.nS===1?"takes payments":"can be read"} right now. ${r.nR===1?"New deposits on it wait until a second one answers, or until you press **Approve Deposit**.":"Deals on it still work."} If that one stops too, the bot stops offering ${ch.name} by itself.\n\n\`$routes ${ck}\` shows every server.`).setTimestamp()]});
   }
 }
 let _mmRouteTicking=false;
@@ -7761,7 +7783,7 @@ async function mmSweepOne(e){
         if(v.mined&&!t.mined){t.mined=true;out.changed=true;}
         if((v.conf||0)!==(t.conf||0)){t.conf=v.conf||0;out.changed=true;}
         if(!v.final)continue;
-        if(r.second===null)continue;                                 // (v69: no server could be asked: that says nothing about the payment)
+        if(r.second===null||r.second==="one")continue;               // (v69: no server could be asked: that says nothing about the payment · v70c: one alone is not enough)
         if(r.second===false){
           y.doubts=(y.doubts||0)+1;
           if(y.doubts>=9&&!t.approved){y.state="review";y.review={txid:t.txid,reason:"nodes",at:Date.now()};out.review=true;break;}
@@ -7769,8 +7791,17 @@ async function mmSweepOne(e){
         }
         t.final=true;t.mined=true;out.changed=true;
       }
-      if(y.state==="confirming")out.settled=mmSettle(y,Date.now());
+      if(y.state==="confirming"){                                    // v70c: how long has it been only one?
+        const t1=Date.now();
+        if(res.some(r=>r.second==="one")){
+          if(!y.aloneAt)y.aloneAt=t1;
+          if(!y.aloneShown&&t1-y.aloneAt>=MM_ALONE_SAY_MS)y.aloneShown=out.changed=true;
+          if(!y.aloneTold&&t1-y.aloneAt>=MM_ALONE_TELL_MS){y.aloneTold=t1;out.alone=true;mmNote(y,"only one server answers: the deposit waits for a second one");}
+        }else if(y.aloneAt&&res.some(r=>typeof r.second==="boolean")){delete y.aloneAt;if(y.aloneShown){delete y.aloneShown;out.changed=true;}}
+        out.settled=mmSettle(y,t1);
+      }
     });
+    if(out.alone&&x.state==="confirming")mmAloneTell(x);
     if(out.failed.length){
       const ch=await mmChannelOf(x);
       if(ch){await mmRefreshCard(ch,x);await mmSayTemp(ch,{tmp:MM_TMP_LONG_MS,content:`<@${x.depositorId}>`,embeds:[mmEmb(x,"warn","Deposit Failed").setDescription("That transaction failed on the network, so nothing arrived and nothing was lost. Send it again; I spot the new transaction by myself.").setFooter(kFoot(x.id))],allowedMentions:{users:[x.depositorId]}}).catch(()=>{});}
@@ -7897,7 +7928,7 @@ async function mmReconcile(opts){
 // links to a site that is up to date, and names the ones that are stuck.
 const MM_BLOCK_MIN={ltc:2.5,btc:10};                                       // minutes per block: how long "340 blocks behind" is
 const mmAgo=(ck,blocks)=>{const m=blocks*(MM_BLOCK_MIN[ck]||0);return m>=90?`about ${Math.round(m/60)} hours`:m>=1?`about ${Math.round(m)} minutes`:`${blocks} blocks`;};
-const mmSiteName=h=>mmElOwner(h);
+const mmSiteName=h=>MM_SAME_OWNER[h]||mmElOwner(h);
 // -> {at, need, list:[{name,raw (what it says is there, or null),h (its newest block),late}], yes:[names], no:[names], old:[{name,blocks}], dead:[names], raw: what two or more of them agree on}
 async function mmProof(e){
   const ck=e.chain,ch=MM_CHAINS[ck],fam=ch.family,a=e.address,list=[],jobs=[],need=/^\d+$/.test(String(e.gotRaw||""))?BigInt(e.gotRaw):0n;
@@ -8203,6 +8234,7 @@ function mmOwnerPanel(e){
   if(e.state==="net")add(b("cancel","Cancel Middleman"));
   if(e.state==="await")add(b("hand","Confirm Deposit By Hand",ButtonStyle.Success),b("cancel","Cancel Middleman"));
   if(e.state==="review")add(b("approve","Approve Deposit",ButtonStyle.Success),b("reject","Reject Deposit",ButtonStyle.Danger));
+  if(e.state==="confirming"&&e.aloneTold)add(b("approve","Approve Deposit",ButtonStyle.Success));      // v70c
   if(e.state==="short")add(b("accept","Accept Shortfall",ButtonStyle.Success),b("hand","Add Deposit By Hand"));
   if(e.state==="short")add(b("tosender","Send To Sender",ButtonStyle.Danger),b("sendto","Send To Address"));
   if(e.state==="confirming"||e.state==="funded")add(b("release","Release To Receiver",ButtonStyle.Success),b("tosender","Send To Sender",ButtonStyle.Danger),b("sendto","Send To Address"));
@@ -9345,7 +9377,10 @@ async function mmOwnerRun(e,act,arg,uid){
   const id=e.id,need=(ok,text)=>{if(!ok)throw new MmError("no",text);};
   if(act==="approve"){
     let did=false;
-    await mmUpdate(id,y=>{need(y.state==="review","This deposit is not waiting for a check any more.");const t=(y.txs||[]).find(z=>z.txid===(y.review||{}).txid)||(y.txs||[])[0];if(t)t.approved=true;y.state="confirming";y.doubts=0;y.missing=0;delete y.review;mmNote(y,"deposit approved",uid);did=true;});
+    await mmUpdate(id,y=>{
+      need(y.state==="review"||(y.state==="confirming"&&!!y.aloneTold),"This deposit is not waiting for a check any more.");
+      if(y.state==="confirming"){for(const z of y.txs||[])if(!z.final)z.approved=true;delete y.aloneAt;delete y.aloneShown;delete y.aloneTold;mmNote(y,"deposit approved while only one server answered",uid);did=true;return;}      // v70c
+      const t=(y.txs||[]).find(z=>z.txid===(y.review||{}).txid)||(y.txs||[])[0];if(t)t.approved=true;y.state="confirming";y.doubts=0;y.missing=0;delete y.review;mmNote(y,"deposit approved",uid);did=true;});
     if(did){await mmSweepOne(await mmFresh(id)).catch(()=>{});const x=await mmGet(id),c=await mmChannelOf(x);if(c&&x.state==="confirming"){mmStage(x);await mmRefreshCard(c,x);}}
     return `Approved. ${(await mmGet(id)).state==="funded"?"The funds are secured.":"It counts as soon as the network has confirmed it."}`;
   }
@@ -9757,7 +9792,7 @@ async function mmRoute(interaction,cid){
     await mmSweepOne(e);
     const x=await mmGet(id);
     if(ch)await mmRefreshCard(ch,x);
-    return mmReply(interaction,`Checked. ${mmTitleOf(x)}.`);
+    return mmReply(interaction,x.state==="confirming"&&x.aloneAt?"Checked. One server sees the money. I'm waiting for a second one to say the same.":`Checked. ${mmTitleOf(x)}.`);
   }
   // Continue: the receiver accepts what arrived
   if(head==="mm_cont"){
