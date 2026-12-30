@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v70";
+const BOT_VERSION="v70b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -6435,7 +6435,18 @@ async function mmDrive(id,opts){
           return e;
         }
         again=true;
-      }else again=true;                                           // every earlier attempt is gone for good (Solana: its time window passed)
+      }else{                                                       // every earlier attempt is gone for good (Solana: its time window passed)
+        if(fam==="sol"&&e.own){                                    // v70b: "gone" is one server's word: the money itself has to be seen in the deal's wallet before anything new is signed
+          const p=await mmWithin(14000,mmProof(e),null);
+          if(!p||!p.yes.length||p.no.length){
+            const sig=p&&p.no.length?await mmFindLanded(e).catch(()=>null):null;
+            if(sig){e=await mmFinish(id,sig,"an earlier transfer that had landed");console.log(`[mm] ${id}: an earlier transfer ${sig} had landed, so nothing new is signed`);await mmAnnounceDone(e);return e;}
+            console.log(`[mm] ${id}: the earlier transfer is not known any more, but the money can't be seen in the deal's wallet either (${p?`${p.yes.length} show it, ${p.no.length} don't`:"nobody could be asked"}): nothing new is signed, looked at again in a moment`);
+            return mmLate(e);
+          }
+        }
+        again=true;
+      }
     }
     if(!again)return e;
     if(sent.length&&nonce==null&&!pin)e=await mmUpdate(id,x=>{x.out.dead=(x.out.dead||[]).concat((x.out.txids||[]).map(t=>t.txid)).slice(-12);x.out.txids=[];});      // every earlier attempt is finished for good (failed, expired, or its nonce was used by something else)
@@ -7891,18 +7902,17 @@ const mmSiteName=h=>mmElOwner(h);
 async function mmProof(e){
   const ck=e.chain,ch=MM_CHAINS[ck],fam=ch.family,a=e.address,list=[],jobs=[],need=/^\d+$/.test(String(e.gotRaw||""))?BigInt(e.gotRaw):0n;
   const add=(name,raw,h,site)=>{const x=list.find(y=>y.name===name),n={name,raw:raw==null?null:BigInt(raw),h:Number(h)||0,site:!!site||!!(x&&x.site)};if(!x)list.push(n);else if(x.raw==null||(n.raw!=null&&n.h>x.h))Object.assign(x,n);else x.site=n.site;};
-  const run=(name,p,site)=>jobs.push(p.then(([raw,h])=>add(name,raw,h,site),()=>add(name,null,0,site)));
+  const run=(name,f,site)=>{const t0=Date.now();jobs.push(f().catch(err=>{if(Date.now()-t0>3000)throw err;return _mmSleep(1200).then(f);}).then(([raw,h])=>add(name,raw,h,site),()=>add(name,null,0,site)));};      // (one that was only busy is asked once more)
   if(fam==="utxo"){
-    const script=mmUtxoScript(ck,a),sh=script?Buffer.from(_mmSha256(script)).reverse().toString("hex"):null,name=ck==="ltc"?"litecoin":"bitcoin";
-    if(sh)for(const [h,p] of MM_ELECTRUM[ck]||[])run(mmElOwner(h),mmElectrum(h,p,[["blockchain.scripthash.listunspent",[sh]],["blockchain.headers.subscribe",[]]],9000).then(([u,t])=>[u.result.filter(x=>Number(x.height)>0).reduce((z,x)=>z+BigInt(x.value),0n),t.result.height]));
-    for(const b of MM_BLOCKBOOK[ck]||[])run(mmSiteName(mmHost(b)),Promise.all([mmWebJson(`${b}/api/v2/address/${a}?details=basic`),mmWebJson(b+"/api/v2")]).then(([x,t])=>[/^\d+$/.test(String(x.balance))&&String(x.address)===a?x.balance:null,t.blockbook.bestHeight]),true);
-    run("blockcypher.com",Promise.all([mmWebJson(`https://api.blockcypher.com/v1/${ck}/main/addrs/${a}/balance`),mmWebJson(`https://api.blockcypher.com/v1/${ck}/main`)]).then(([x,t])=>[/^\d+$/.test(String(x.balance))?x.balance:null,t.height]),true);
-    run("blockchair.com",mmWebJson(`https://api.blockchair.com/${name}/dashboards/address/${a}?limit=1,0`).then(j=>{const x=j.data&&j.data[a]&&j.data[a].address;return [x&&/^\d+$/.test(String(x.balance))?x.balance:null,j.context&&j.context.state];}),true);
-    mmRpcUrls(ck).forEach((u,i)=>run(mmSiteName(mmHost(u)),Promise.all([mmApiMain(ck,"/address/"+a,{start:i,one:true}),mmApiMain(ck,"/blocks/tip/height",{start:i,one:true,text:true})]).then(([x,t])=>[x&&x.chain_stats?BigInt(x.chain_stats.funded_txo_sum||0)-BigInt(x.chain_stats.spent_txo_sum||0):null,t]),true));
+    const script=mmUtxoScript(ck,a),sh=script?Buffer.from(_mmSha256(script)).reverse().toString("hex"):null;
+    if(sh)for(const [h,p] of MM_ELECTRUM[ck]||[])run(mmElOwner(h),()=>mmElectrum(h,p,[["blockchain.scripthash.listunspent",[sh]],["blockchain.headers.subscribe",[]]],9000).then(([u,t])=>[u.result.filter(x=>Number(x.height)>0).reduce((z,x)=>z+BigInt(x.value),0n),t.result.height]));
+    for(const b of MM_BLOCKBOOK[ck]||[])run(mmSiteName(mmHost(b)),()=>Promise.all([mmWebJson(`${b}/api/v2/address/${a}?details=basic`),mmWebJson(b+"/api/v2")]).then(([x,t])=>[/^\d+$/.test(String(x.balance))&&String(x.address)===a?x.balance:null,t.blockbook.bestHeight]),true);
+    run("blockcypher.com",()=>Promise.all([mmWebJson(`https://api.blockcypher.com/v1/${ck}/main/addrs/${a}/balance`),mmWebJson(`https://api.blockcypher.com/v1/${ck}/main`)]).then(([x,t])=>[/^\d+$/.test(String(x.balance))?x.balance:null,t.height]),true);
+    mmRpcUrls(ck).forEach((u,i)=>run(mmSiteName(mmHost(u)),()=>Promise.all([mmApiMain(ck,"/address/"+a,{start:i,one:true}),mmApiMain(ck,"/blocks/tip/height",{start:i,one:true,text:true})]).then(([x,t])=>[x&&x.chain_stats?BigInt(x.chain_stats.funded_txo_sum||0)-BigInt(x.chain_stats.spent_txo_sum||0):null,t]),true));
   }else for(const u of mmRpcUrls(ck)){
     const ask=(m,p)=>mmRpcAsk(u,m,p,9000).then(r=>{if(!r.ok)throw new Error(r.err);return r.result;});
-    if(fam==="evm")run(mmSiteName(mmHost(u)),Promise.all([e.contract?ask("eth_call",[{to:e.contract,data:"0x70a08231"+"0".repeat(24)+String(a).slice(2).toLowerCase()},"latest"]):ask("eth_getBalance",[a,"latest"]),ask("eth_blockNumber",[])]).then(([b,h])=>[b&&b!=="0x"?BigInt(b):0n,Number(BigInt(h))]));
-    else run(mmSiteName(mmHost(u)),(e.contract?ask("getTokenAccountBalance",[mmSolAta(a,e.contract),{commitment:"confirmed"}]).then(r=>[r.value.amount,r.context.slot]):ask("getBalance",[a,{commitment:"confirmed"}]).then(r=>[r.value,r.context.slot])));
+    if(fam==="evm")run(mmSiteName(mmHost(u)),()=>Promise.all([e.contract?ask("eth_call",[{to:e.contract,data:"0x70a08231"+"0".repeat(24)+String(a).slice(2).toLowerCase()},"latest"]):ask("eth_getBalance",[a,"latest"]),ask("eth_blockNumber",[])]).then(([b,h])=>[b&&b!=="0x"?BigInt(b):0n,Number(BigInt(h))]));
+    else run(mmSiteName(mmHost(u)),()=>(e.contract?ask("getTokenAccountBalance",[mmSolAta(a,e.contract),{commitment:"confirmed"}]).then(r=>[r.value.amount,r.context.slot]):ask("getBalance",[a,{commitment:"confirmed"}]).then(r=>[r.value,r.context.slot])));
   }
   await Promise.all(jobs);
   const hs=list.map(x=>x.h).filter(h=>h>0).sort((x,y)=>y-x),top=hs.length>2?hs[1]:hs[0]||0,slack=fam==="evm"?Math.max(5,Math.ceil(90/(ch.blockSec||2))):fam==="sol"?250:ck==="ltc"?3:2;
@@ -7933,11 +7943,11 @@ function mmProofPayload(e,p){
   const links=[0,1].map(n=>{const u=mmWalletUrl(ck,e.address,e.contract,n);return u&&sites[n]?`[${sites[n].name}](${u})`:null;}).filter(Boolean).join("  ·  ");
   let title,tone;
   if(p.need>0n){
-    title=ok?"Proof Of Funds":p.no.length?"The Servers Don't Agree":"Can't Be Checked Right Now";tone=ok?"ok":"warn";
+    title=ok?"Proof Of Funds":p.no.length?"The Servers Don't Agree":p.yes.length?"Only One Server Answered":"Can't Be Checked Right Now";tone=ok?"ok":"warn";
     B.push(kHero(ok?`${mmAmt(e,e.gotRaw)} is in the wallet`:`${mmAmt(e,e.gotRaw)} expected`));
     if(p.yes.length)B.push(`**${p.yes.length} separate server${p.yes.length===1?"":"s"} show${p.yes.length===1?"s":""} it right now**\n${names(p.yes)}`);
     if(p.no.length)B.push(`**${p.no.length} do${p.no.length===1?"es":""}n't show it**\n${names(p.no)}`);
-    if(!ok)B.push("Wait before anybody pays, and press **Help**, then **Alert J**, if it stays like this.");
+    if(!ok)B.push(p.no.length?"Wait before anybody pays, and press **Help**, then **Alert J**, if it stays like this.":"At least two have to say the same before I call it proof. Type `$proof` again in a minute.");
   }else{
     const got=p.raw!=null&&p.raw>0n;
     title=got?"A Payment Is There":"Nothing Has Arrived Yet";tone=got?"brand":"mute";
@@ -7980,7 +7990,12 @@ const _mmGhostLog=new Map();
 async function mmTxSeen(chainKey,txid){
   const fam=MM_CHAINS[chainKey].family;
   if(fam==="evm"){const r=await mmRpc(chainKey,"eth_getTransactionReceipt",[txid],{nullNext:true});return !!(r&&r.status==="0x1");}
-  if(fam==="sol"){const t=await mmRpc("sol","getTransaction",[txid,{encoding:"json",maxSupportedTransactionVersion:0,commitment:"confirmed"}],{nullNext:true});return !!(t&&t.meta&&t.meta.err==null);}
+  if(fam==="sol"){                                                     // v70b: only the first server keeps the whole history: when it can't be asked, "not found" from the others says nothing
+    let none=false;
+    for(let i=0,n=mmRpcUrls("sol").length;i<n;i++){try{const t=await mmRpc("sol","getTransaction",[txid,{encoding:"json",maxSupportedTransactionVersion:0,commitment:"confirmed"}],{start:i,one:true});if(t)return !!(t.meta&&t.meta.err==null);if(!i)none=true;}catch{}}
+    if(none)return false;
+    throw new MmError("rpc","no server that keeps the history could be asked");
+  }
   return !!(await mmApi(chainKey,"/tx/"+txid));
 }
 // Solana: what left a wallet (SOL, or one token) since a time: [{sig,t,raw,to}], newest first
@@ -8044,7 +8059,7 @@ async function mmGhostCheck(){
       try{f=await mmGhostFacts(e,open);}catch(err){const l=`the chain could not be read (${String((err&&err.message)||err).slice(0,80)})`;if(_mmGhostLog.get(e.id)!==l){_mmGhostLog.set(e.id,l);console.warn(`[mm] check ${e.id}: ${l}`);}continue;}
       if(f.held==null)continue;
       if(f.held<f.need){                                               // v70: one server's word that money is missing is never enough: every separate one is asked first
-        const p=await mmWithin(15000,mmProof(e),null);
+        const p=await mmWithin(14000,mmProof(e),null);
         if(mmProven(p)){f.held=f.need;f.wrong=true;}
       }
       const line=mmGhostLine(e,f)+(f.wrong?" · one server shows less, the others all show it":"");
