@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v70c";
+const BOT_VERSION="v71";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -4211,7 +4211,7 @@ function mmFlowPayload(t,step,frozen){
       "- **Do not go first.** Send nothing until this ticket says **Funds Secured**. Crypto goes only to the address on the middleman card.",
       "- Stay in this ticket. Never move to DMs.",
       "- Receiver: pay only after **Payment Confirmed**.",
-      "- Sender: release only when the money is in your own account. A screenshot is not proof.",
+      "- Sender: release only when the money is in your own account. A screenshot alone is not proof.",
       "- Staff never ask you to press **Release** or **Cancel**.","",
       ...sides.map(u=>mmTickLine(f.wok,u,"Read it"))].join("\n"));
     return {embeds:[emb],components:[row(kBtn("mm_fw__ok","I read it, confirm",OK))]};
@@ -5011,12 +5011,15 @@ function mmCardV21(e,note,qr){
       B.push(kHero(`${held} held`),`<@${e.parked.from}> stepped away from this ticket. The middleman keeps holding the crypto until a new exchanger claims the ticket. Then they pay ${D} as agreed.`,
         kNote(`${D}, there is nothing to do for now. Changed your mind? Press **Help**, then **Cancel Deal**, and it goes back to you.`));
     }else if(e.fiatSent){
-      emb=mmEmb(e,"brand","Check Your Payment");
-      B.push(`${Rx} sent ${mmPayLine(e)}.`,`${Dx}, check your ${mmCheckWhere(e)}. Got it? Press **Release Funds**.`,kNote(`${held} is held.`));
+      const p=mmPaySafe(e);
+      emb=mmEmb(e,p?"warn":"brand","Check Your Payment");
+      B.push(`${Rx} sent ${mmPayLine(e)}.`,...(p?[`${Dx}, open your **${p.name}**. Is the money there? Then check these before you press **Release Funds**:\n${paySafeSteps(p,R,payShotUrl(e))}`,PAY_SAFE_WARN]
+        :[`${Dx}, check your ${mmCheckWhere(e)}. Got it? Press **Release Funds**.`]),kNote(`${held} is held.`));      // v71: PayPal and Venmo can be taken back
     }else{
+      const p=mmPaySafe(e);
       emb=mmEmb(e,"ok","Funds Secured");
       if(!e.dispute&&!mmFrozenFor(e))emb.setImage(MM_VAULT("secured"));
-      B.push(kHero(`${held} held`),`${Rx}, send ${mmPayLine(e)} to ${Dx}, then press **I Sent The Payment**.`);
+      B.push(kHero(`${held} held`),`${Rx}, send ${mmPayLine(e)} to ${Dx}, then press **I Sent The Payment**.`,p?`${p.how}, from your **${p.name} balance**. Then post a **screenshot** here that shows both.`:null);
     }
     if(e.accepted)B.push(kNote(`<@${e.accepted.by}> accepted the shortfall.`));
     const dl=mmDiffLine(e);if(dl)B.push(dl);
@@ -5068,7 +5071,7 @@ function mmCardRowsV21(e){
     }
     if(mmParked(e))return [row(help)];                                // v60: waiting for a new exchanger
     if(!e.fiatSent)return [row(kBtn("mm_sent","I Sent The Payment",ButtonStyle.Success),kBtn("mm_release","Release Funds",G),help)];      // v48: three buttons at most; Cancel Deal is in Help
-    return [row(kBtn("mm_release","Release Funds",ButtonStyle.Success),help)];
+    return [row(kBtn("mm_release","Release Funds",ButtonStyle.Success),...(mmPaySafe(e)?[kBtn("mm_shot",e.payShot?"Ask Again":"Ask For Screenshot",G)]:[]),help)];
   }
   return [row(help)];
 }
@@ -5149,7 +5152,7 @@ async function mmRemind(e,now){
   let key=null,text=null,who=null;
   const since=Math.max(e.fundedAt||0,e.handedAt||0);
   if(!e.fiatSent&&!e.remR&&since&&now-since>=MM_REMIND_MS){key="remR";who=e.recipientId;text=`<@${e.recipientId}>, reminder: send ${mmPayLine(e)} to <@${e.depositorId}>, then press **I Sent The Payment**.`;}
-  else if(e.fiatSent&&!e.remD&&now-(e.fiatSent.at||now)>=MM_REMIND_MS){key="remD";who=e.depositorId;text=`<@${e.depositorId}>, reminder: check your ${mmCheckWhere(e)}. Got ${mmPayLine(e)}? Press **Release Funds**.`;}
+  else if(e.fiatSent&&!e.remD&&now-(e.fiatSent.at||now)>=MM_REMIND_MS){key="remD";who=e.depositorId;text=`<@${e.depositorId}>, reminder: check your ${mmCheckWhere(e)}. Got ${mmPayLine(e)}${mmPaySafe(e)?", and are the three points on the card right":""}? Press **Release Funds**.`;}
   if(!key)return;
   let did=false;
   await mmUpdate(e.id,y=>{if(y.state==="funded"&&!y[key]){y[key]=now;did=true;}});
@@ -5972,6 +5975,7 @@ async function mmPostCard(channel,e,opts){
   else if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
   const ping=(opts.ping||[]).filter(Boolean);                                       // (v60: a deal that waits for a new exchanger has no receiver to ping)
   if(ping.length){payload.content=ping.map(u=>`<@${u}>`).join(" ");payload.allowedMentions={users:ping};}
+  if(e.state==="funded"&&mmPaySafe(e))payCardDrop(channel).catch(()=>{});      // v71
   const found=e.cardId?await mmCardOf(channel,e.cardId):null,old=found||null;       // (v31: null = the card is gone · undefined = Discord could not be asked just now)
   if(found===undefined&&!opts.fresh)return null;                                    // v31: no second card is posted next to one that may be there. The next update tries again.
   if(opts.edit&&!old)return null;                                                   // v31: an update that must never become a new message (the amount worked out again)
@@ -6077,7 +6081,9 @@ async function mmCancelSweep(e){
 function mmReleaseAskPayload(e,left,n){
   const tag=e.payout?mmAddrTag(e.payout):"-",v4=e.flow>=4;
   if(e.flow>=5){
-    const emb=mmEmb(e,"warn","Confirm Release").setDescription([kHero(mmMoney(e,e.gotRaw)),`Going to ${mmP(e,e.recipientId)}. Release only if ${mmPayLine(e)} is in your own account. This can't be undone.`,kNote(e.contract?"Take a moment and check it.":"The network fee comes out of the amount.")].join("\n\n"));
+    const p=mmPaySafe(e),shot=payShotUrl(e);
+    const emb=mmEmb(e,"warn","Confirm Release").setDescription([kHero(mmMoney(e,e.gotRaw)),`Going to ${mmP(e,e.recipientId)}. Release only if ${mmPayLine(e)} is in your own account. This can't be undone.`,
+      ...(p?[`**Confirm Release** also says that the ${p.name} payment is safe:\n1. Sent as **Friends and Family**, not as ${p.not}\n2. Paid from their **${p.name} balance**, not from a card or a bank\n3. ${shot?`[The picture](${shot}) from <@${e.recipientId}> shows both`:`**No screenshot was posted here yet.** Ask for it first`}`,PAY_SAFE_WARN]:[]),kNote(e.contract?"Take a moment and check it.":"The network fee comes out of the amount.")].join("\n\n"));
     return {embeds:[emb],components:[new ActionRowBuilder().addComponents(left>0?kBtn("mm_wait",`Confirm Release (${left})`,ButtonStyle.Success).setDisabled(true):kBtn(`mm_go__release__${e.id}__${tag}__${n||"x"}`,"Confirm Release",ButtonStyle.Success),kBtn("mm_back","Cancel",ButtonStyle.Secondary))]};
   }
   const lines=v4?["**Check and make sure you got the payment.**",`Once you did, you're safe to release **${mmAmt(e,e.gotRaw)}  (${fmtUSD(e.usd)})** to <@${e.recipientId}>. This cannot be undone.`,...(e.contract?[]:[kNote("The network fee comes out of the amount.")])]
@@ -9723,6 +9729,13 @@ async function mmRoute(interaction,cid){
     await interaction.update({content:"Working on it…",embeds:[],components:[]}).catch(()=>{});
     return mmReply(interaction,await mmOpenDispute(e,uid,"Paused with Get Help. J needs to look at this deal."));
   }
+  if(head==="mm_shot"){                                               // v71
+    const p=mmPaySafe(e);
+    need(!!p&&e.state==="funded"&&!e.rel&&!e.ref&&!mmParked(e),"There is no payment to ask about right now.");
+    need(isDep||owner,`Only <@${e.depositorId}> asks for it, because they are the one being paid.`);
+    await interaction.deferReply({flags:64}).catch(()=>{});
+    return mmReply(interaction,await payShotAsk(ch,e.recipientId,e.depositorId,p));
+  }
   if(head==="mm_proof"){                                              // v70
     need(!!e.address,"There is no wallet to check yet.");
     await interaction.deferReply({flags:64}).catch(()=>{});
@@ -9927,6 +9940,12 @@ async function mmRoute(interaction,cid){
       need(waited>=MM_RELEASE_WAIT_MS,"Wait for the countdown to end, then press **Confirm Release**. Nothing changed and the funds are safe.");
     }
     await interaction.update({content:"Working on it…",embeds:[],components:[]}).catch(()=>{});
+    const p=rel&&isDep?mmPaySafe(e):null;
+    if(p&&e.state==="funded"&&!e.paySafe){                           // v71: they were told what to check, and they say the payment is safe
+      let shot=false,did=false;
+      await mmUpdate(id,y=>{if(y.state==="funded"&&!y.paySafe){shot=!!y.payShot;did=true;y.paySafe={by:uid,at:Date.now(),shot:shot?y.payShot.m:null};mmNote(y,`confirmed that the ${p.name} payment is safe (${shot?"a picture was posted":"no screenshot was posted"})`,uid);}}).catch(()=>{});
+      if(did){mmSaveTicket(e.channelId,t=>{t.paySafe={by:uid,at:Date.now(),shot};});payConfirmedLog(ch,p,uid,e.recipientId,shot,"Confirm Release");}
+    }
     const r=await mmGoPayout(id,kind,uid,{owner,tag:parts[3]});
     return mmReply(interaction,mmPayoutText(r,kind));
   }
@@ -10774,8 +10793,8 @@ function mmConfirmRow(){
   return new ActionRowBuilder().addComponents(kBtn("btn_mmconfirm","Confirm Middleman",ButtonStyle.Success),remindButton());
 }
 function issueButton(label){return kBtn("btn_report",label,ButtonStyle.Danger);}
-function completionRow(){
-  return new ActionRowBuilder().addComponents(kBtn("btn_confirmdone","Confirm Completion",ButtonStyle.Success),issueButton("Report Issue"));
+function completionRow(t){
+  return new ActionRowBuilder().addComponents(kBtn("btn_confirmdone","Confirm Completion",ButtonStyle.Success),...(payAtCompletion(t)?[kBtn("btn_payshot",t.payShot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary)]:[]),issueButton("Report Issue"));
 }
 function hopButton(){return kBtn("btn_hopin","Hop In",ButtonStyle.Primary);}
 function panelRow(ticket){
@@ -10820,6 +10839,76 @@ async function clearConfirmButtons(channel,ticket){
 // The method the exchanger picked (when the ticket offered several) is said inside the first line.
 const methodNote=t=>t.methodPicked?` through **${methodLabel(t.method)}**`:"";
 const NO_FIRST="**Do not go first.** Send nothing to each other until the middleman card says **Funds Secured**.";
+// ═══ v71: a client who gets paid by PayPal or Venmo ═════════════════════════════════════════════════════════════════════════════
+// Both can be taken back when they were sent the wrong way: marked as a purchase, or paid from a card or a bank. And only the SENDER can see what a payment was paid from, so the client needs
+// a screenshot. They are told what to check before they say the payment is safe (Confirm Release with the middleman, Confirm Completion without it), one button asks the exchanger for the
+// screenshot, and what they confirmed is written down with the time. From then on it is the client's own responsibility.
+//   · middleman: on "Funds Secured" (what the exchanger has to do), "Check Your Payment" and "Confirm Release"   · no middleman: a card right after the claim, and "Confirm Completion"
+const PAY_SAFE={
+  paypal:{name:"PayPal",not:"Goods and Services",how:"Send it as **Friends and Family**"},
+  venmo:{name:"Venmo",not:"a purchase (Goods and Services)",how:"Send it as **Friends and Family** (keep **Turn on for purchases** off)"},
+};
+const paySafeOf=label=>{for(const x of String(label||"").split("/")){const p=PAY_SAFE[x.toLowerCase().replace(/[^a-z]/g,"")];if(p)return p;}return null;};
+const mmPaySafe=e=>e&&!e.c2c&&!e.kind&&e.clientId&&e.depositorId===e.clientId?paySafeOf(e.pays):null;      // (the client's crypto is in the middleman, and they are paid by PayPal or Venmo)
+const payTicketSafe=t=>{const m=t&&t.direction==="receive"?ticketMethods(t).find(x=>PAY_SAFE[x]):null;return m?PAY_SAFE[m]:null;};
+const payShotUrl=(x,g,c)=>x&&x.payShot?`https://discord.com/channels/${g||x.guildId||"@me"}/${c||x.channelId}/${x.payShot.m}`:null;
+const paySafeSteps=(p,ex,shot)=>[
+  `1. It was sent as **Friends and Family**, not as ${p.not}.`,
+  `2. It was paid from their **${p.name} balance**, not from a card or a bank.`,
+  shot?`3. ${ex} posted a picture: [open it](${shot}). It has to show both.`:`3. You saw a **screenshot** from ${ex} that shows both. None here yet? Press **Ask For Screenshot**.`].join("\n");
+const PAY_SAFE_WARN="**If you don't check this and still confirm that the payment is safe, it's your liability.** Konvert can't get that money back.";
+const _payAskAt=new Map(),PAY_ASK_MS=2*60*1000;
+// "Ask For Screenshot": the exchanger is pinged with exactly what it has to show. Returns what to tell the person who pressed it
+async function payShotAsk(ch,ex,cl,p){
+  const wait=PAY_ASK_MS-(Date.now()-(_payAskAt.get(ch.id)||0));
+  if(wait>0)return `<@${ex}> was asked a moment ago. You can ask again in ${Math.ceil(wait/1000)}s.`;
+  _payAskAt.set(ch.id,Date.now());
+  const ok=await ch.send({content:`<@${ex}>, <@${cl}> needs a **screenshot** of the ${p.name} payment. It has to show **Friends and Family** and that it was paid from your **${p.name} balance**. Post it here.`,allowedMentions:{users:[ex]}}).then(()=>true).catch(()=>false);
+  if(!ok){_payAskAt.delete(ch.id);return "I couldn't post that here. Ask them in this chat.";}
+  return `<@${ex}> was asked. Don't confirm anything until you've seen it.`;
+}
+// The card of a ticket without the middleman, right after the claim
+function payCardPayload(t,ch){
+  const p=payTicketSafe(t),X=`<@${t.claimedBy}>`,shot=payShotUrl(t,ch.guild&&ch.guild.id,ch.id);
+  return {embeds:[kEmbed("Ticket","warn").setTitle(`Before You Accept The ${p.name} Payment`).setDescription([
+      `<@${t.userId}>, you get paid by **${p.name}**. That can be taken back if it was sent the wrong way, so check these first:`,
+      paySafeSteps(p,X,shot),PAY_SAFE_WARN,
+      kNote(`${X}, ${p.how.replace(/\*\*/g,"").replace(/^S/,"s")}, from your ${p.name} balance. Then post the screenshot here.`)].join("\n\n"))],
+    components:[new ActionRowBuilder().addComponents(kBtn("btn_payshot",shot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary))],allowedMentions:{parse:[]}};
+}
+async function payCardPost(ch,t){
+  if(!payTicketSafe(t)||!t.claimedBy||t.payCardId)return null;
+  const m=await ch.send(payCardPayload(t,ch)).catch(err=>{console.error("[pay] card:",err.message);return null;});
+  if(m)mmSaveTicket(ch.id,x=>{x.payCardId=m.id;});
+  return m;
+}
+async function payCardDrop(ch){                                        // (the middleman's own card says it from here)
+  const t=mmTicketOf(ch.id);if(!t||!t.payCardId)return;
+  const id=t.payCardId;mmSaveTicket(ch.id,x=>{delete x.payCardId;});
+  const m=await ch.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});
+}
+// The exchanger posted a picture (or a screen recording): the card links to it
+async function payShotSeen(message,ticket){
+  if(message.author.id!==ticket.claimedBy||!message.attachments||!message.attachments.size)return;
+  if(![...message.attachments.values()].some(a=>/^(image|video)\//.test(String(a.contentType||""))||/\.(png|jpe?g|webp|heic|gif|mp4|mov|webm)$/i.test(String(a.name||""))))return;
+  const ch=message.channel,shot={m:message.id,at:Date.now(),by:message.author.id},e=mmActive(ch.id);
+  if(e){
+    if(!mmPaySafe(e)||e.state!=="funded"||e.rel||e.ref||e.recipientId!==message.author.id)return;
+    const x=await mmUpdate(e.id,y=>{y.payShot=shot;});
+    if(x.fiatSent)await mmRefreshCard(ch,x);
+    return;
+  }
+  if(!payTicketSafe(ticket))return;
+  const t=mmSaveTicket(ch.id,x=>{x.payShot=shot;})||ticket;
+  for(const [id,make] of [[t.payCardId,()=>payCardPayload(t,ch)],[t.completionPending?t.completionMessageId:null,()=>({embeds:[completionEmbed(t,ch)],components:[completionRow(t)]})]]){
+    const m=id?await ch.messages.fetch(id).catch(()=>null):null;if(m)await m.edit(make()).catch(()=>{});
+  }
+}
+// The client said that the payment is safe: kept on the deal (or the ticket) and written to the log channel
+function payConfirmedLog(ch,p,cl,ex,shot,how){
+  log(ch&&ch.guild,`PAYMENT CONFIRMED SAFE: #${ch?ch.name:"?"} | ${p.name} | client <@${cl}> confirmed (${how}) | exchanger <@${ex}> | screenshot: ${shot?"posted":"NOT posted"}`);
+}
+
 function buildClaimEmbed(ticket,mode){
   const ex=ticket.claimedBy,cl=ticket.userId,who=`<@${ex}> claimed this ticket${methodNote(ticket)}.`;
   const card=(tone,title,foot,...blocks)=>mmK(tone,foot).setTitle(title).setDescription(blocks.filter(Boolean).join("\n\n"));
@@ -11015,9 +11104,11 @@ async function claimTicket(interaction,opts={}){
   else payload.components=[new ActionRowBuilder().addComponents(kBtn("mm_start","Use Middleman",ButtonStyle.Secondary))];     // the client or the exchanger (an owner too) can ask for the built-in middleman any time
   const sent=await sendBadged(ch,payload,interaction.member);          // v64: with the exchanger's badge
   if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
+  if(!needsMm)await payCardPost(ch,ticket);                         // v71: PayPal or Venmo for the client: what to check
   if(needsMm&&MM_AUTO){                                             // a required middleman starts by itself: nobody confirms or chooses anything
     delete ticket.mmWanted;_mem.tickets=tickets;save("tickets",tickets);
-    await mmStartSafe(ch,ticket,interaction.user.id,"claim");         // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
+    const r0=await mmStartSafe(ch,ticket,interaction.user.id,"claim");         // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
+    if(r0&&r0.kind==="owner")await payCardPost(ch,ticket);          // v71: (an owner is the middleman: there is no deal card that would say it)
   }
   if(ticket.mmWanted){                                              // the client already said "we need mm": it starts right away (when the exchanger is limited, the client confirms it first)
     delete ticket.mmWanted;_mem.tickets=tickets;save("tickets",tickets);
@@ -11092,16 +11183,19 @@ async function forceMiddleman(ch,owner,guild){
 }
 
 // ---- Completion: the exchanger marks it, the client confirms (or flags) ----
-function completionEmbed(ticket){
-  return kEmbed("Ticket").setTitle(`Confirm Completion`)
-    .setDescription(`${kHero(dealOf(ticket).hero)}\n<@${ticket.userId}>, <@${ticket.claimedBy}> marked this exchange as complete.\n\nPress **Confirm Completion** if everything went through, or **Report Issue** if something is wrong.`)
+// v71: paid by PayPal or Venmo, and not confirmed safe already when the middleman released the crypto
+const payAtCompletion=t=>{const p=payTicketSafe(t),e=p&&t.mmId?_mmCache.get(t.mmId):null;return p&&!t.paySafe&&!(e&&e.state==="released")?p:null;};
+function completionEmbed(ticket,ch){
+  const p=payAtCompletion(ticket);
+  return kEmbed("Ticket",p?"warn":undefined).setTitle(`Confirm Completion`)
+    .setDescription(`${kHero(dealOf(ticket).hero)}\n<@${ticket.userId}>, <@${ticket.claimedBy}> marked this exchange as complete.\n\nPress **Confirm Completion** if everything went through, or **Report Issue** if something is wrong.${p?`\n\n**Confirming also says that the ${p.name} payment is safe:**\n${paySafeSteps(p,`<@${ticket.claimedBy}>`,ch?payShotUrl(ticket,ch.guild&&ch.guild.id,ch.id):null)}\n\n${PAY_SAFE_WARN}`:""}`)
     .setFooter(kFoot("Reporting an issue freezes the exchanger until J reviews it")).setTimestamp();
 }
 async function requestCompletion(channel,ticket,tickets){
   if(ticket.completionPending)return false;
   ticket.completionPending=true;ticket.completionRequestedAt=Date.now();
   tickets[channel.id]=ticket;_mem.tickets=tickets;save("tickets",tickets);
-  const sent=await channel.send({content:`<@${ticket.userId}>`,embeds:[completionEmbed(ticket)],components:[completionRow()],allowedMentions:{users:[ticket.userId]}}).catch(()=>null);
+  const sent=await channel.send({content:`<@${ticket.userId}>`,embeds:[completionEmbed(ticket,channel)],components:[completionRow(ticket)],allowedMentions:{users:[ticket.userId]}}).catch(()=>null);
   if(!sent){
     ticket.completionPending=false;delete ticket.completionRequestedAt;
     save("tickets",_mem.tickets);
@@ -11125,6 +11219,7 @@ async function confirmCompletion(interaction){
   // Settled before the first await: the client and an owner pressing together (or a double tap) must not both finish the trade
   ticket.completionPending=false;ticket.completionConfirmedAt=Date.now();delete ticket.completionMessageId;
   if(byOwner)ticket.completionConfirmedBy=interaction.user.id;else delete ticket.completionConfirmedBy;
+  {const p=payAtCompletion(ticket);if(p&&!byOwner){ticket.paySafe={by:interaction.user.id,at:Date.now(),shot:ticket.payShot?ticket.payShot.m:null};payConfirmedLog(ch,p,interaction.user.id,ticket.claimedBy,!!ticket.payShot,"Confirm Completion");}}      // v71
   await interaction.deferUpdate().catch(()=>{});
   await interaction.editReply({embeds:[kEmbed("Ticket","ok").setTitle(`Completion Confirmed`)
     .setDescription(`${kHero(dealOf(ticket).hero)}\n${byOwner?`<@${interaction.user.id}> confirmed the exchange for <@${ticket.userId}>.`:`<@${ticket.userId}> confirmed the exchange.`}`).setTimestamp()],components:[]}).catch(()=>{});
@@ -11155,6 +11250,149 @@ async function remindClient(interaction){
   await interaction.deferUpdate().catch(()=>{});
   const link=msgId&&interaction.guild?`https://discord.com/channels/${interaction.guild.id}/${ch.id}/${msgId}`:null;
   await ch.send({content:`<@${ticket.userId}>, <@${ticket.claimedBy}> is waiting for you to ${link?`[${what}](${link})`:what}.`,allowedMentions:{users:[ticket.userId]}}).catch(()=>{});
+}
+
+// ═══ v71: $remind ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Asks the client to answer. No answer in time, and the ticket closes by itself. The countdown used to live in memory, so every restart (and every update of the bot is one) forgot it and the
+// ticket never closed; and "$remind @client", or a ticket that was complete, flagged or without a record, got no answer at all. Now it lives in the database, and it always answers.
+//   $remind             the client, 12 hours                    $remind 6h · 45m · 2d    another time (10 minutes to 7 days)
+//   $remind @person     somebody else in here: nothing closes   $remind <words>          the words go on the card
+//   $remind off         stops it
+// A message or a button press by that person counts as an answer. Funds in the middleman, or a flag, keep the ticket open whatever the clock says.
+const RM_MS=12*60*60*1000,RM_MIN=10*60*1000,RM_MAX=7*24*60*60*1000,RM_DM_GAP=30*60*1000;
+const _rm=new Map(),_rmDm=new Map();                                 // channel id -> {ch,user,by,at,until,msg,closes,keep,note,todo,dm}
+function remindArgs(text){
+  const m=/^\$remind(?:er)?(?:\s+([\s\S]*))?$/i.exec(String(text||"").trim());
+  if(!m)return null;
+  let rest=String(m[1]||"").trim(),who=null,ms=RM_MS;
+  rest=rest.replace(/<@!?(\d{15,25})>/,(_x,id)=>{who=id;return " ";}).replace(/\s+/g," ").trim().replace(/^@\S+\s*/,"");
+  if(/^(off|stop|cancel)$/i.test(rest))return {off:true};
+  const t=/^(\d{1,4}(?:\.\d+)?)\s*(m|mins?|minutes?|h|hrs?|hours?|d|days?)?(?=$|\s)/i.exec(rest);
+  if(t&&(t[2]||t[0].length===rest.length)){                           // "6h", "6 hours", or just "6"
+    const u=(t[2]||"h")[0].toLowerCase();ms=Number(t[1])*(u==="m"?60*1000:u==="d"?24*60*60*1000:60*60*1000);
+    rest=rest.slice(t[0].length).trim();
+  }
+  return {who,ms:Math.min(RM_MAX,Math.max(RM_MIN,Math.round(ms))),note:rest.replace(/@(everyone|here)/gi,"$1").slice(0,300)||null};
+}
+const remindSpan=ms=>{const m=Math.round(ms/60000),n=(k,w)=>`${k} ${w}${k===1?"":"s"}`;return m%1440===0?n(m/1440,"day"):m%60===0?n(m/60,"hour"):m>90?`${n(Math.floor(m/60),"hour")} ${n(m%60,"minute")}`:n(m,"minute");};
+// What that person has to do next, with a link to it
+function remindTodo(ch,t,uid){
+  const link=(txt,id)=>id&&ch.guild?`[${txt}](https://discord.com/channels/${ch.guild.id}/${ch.id}/${id})`:txt;
+  if(t){
+    if(t.mmPending&&uid===t.userId)return `Press **Confirm Middleman** on ${link("this card",t.claimMessageId)}.`;
+    if(t.completionPending&&uid===t.userId)return `Press **Confirm Completion** on ${link("this card",t.completionMessageId)} if everything arrived.`;
+    const e=mmActive(ch.id);
+    if(e){
+      const card=link("the middleman card",e.cardId),dep=uid===e.depositorId,rec=uid===e.recipientId,free=e.state==="funded"&&!e.dispute&&!mmParked(e);
+      if(dep&&e.state==="await")return `Send the crypto to the address on ${card}.`;
+      if(free&&dep&&e.fiatSent&&!e.rel&&!e.ref)return `Check your payment on ${card}, then press **Release Funds**.`;
+      if(free&&rec&&!e.fiatSent&&!e.rel&&!e.ref)return `Send ${mmPayLine(e)}, then press **I Sent The Payment** on ${card}.`;
+      if(free&&rec&&e.rel&&!e.payout)return `Paste your **${e.coin}** address in this ticket.`;
+      if(free&&dep&&e.ref&&!e.refundTo)return `Choose where your refund goes on ${card}.`;
+    }else if(t.mmFlow&&t.mmFlow.msgId)return `Finish the setup on ${link("the middleman card",t.mmFlow.msgId)}.`;
+    else if(t.mmAsk&&t.mmAsk.msgId&&!(t.mmAsk.ok||{})[uid])return `Press **Confirm** or **No Thanks** on ${link("this card",t.mmAsk.msgId)}.`;
+  }
+  return "Please answer in this ticket.";
+}
+const remindKeep=(cid,t)=>mmHolds(cid)?"mm":t&&(t.reported||t.status==="dispute")?"flag":null;
+const remindWhen=r=>{const s=Math.floor(r.until/1000);return `<t:${s}:${r.until-r.at>20*60*60*1000?"f":"t"}> (<t:${s}:R>)`;};
+function remindCard(r){
+  const W=`<@${r.user}>`;
+  return kEmbed("Ticket","warn").setTitle("Reply Needed").setDescription([
+    `${W}, ${r.by&&r.by!==r.user?`<@${r.by}> is waiting for you.`:"this ticket is waiting for you."} ${r.todo||"Please answer in this ticket."}`,
+    r.note?`> ${r.note}`:null,
+    r.closes?`No answer by ${remindWhen(r)}, and this ticket closes by itself.`:null,
+    r.keep==="mm"?kNote("The middleman is holding funds here, so this ticket stays open and the funds stay safe."):r.keep==="flag"?kNote("J is looking at this ticket, so it stays open."):null,
+  ].filter(Boolean).join("\n\n")).setFooter(kFoot(r.dm===true?"Also sent by DM":r.dm===false?"Their DMs are closed, so only this ping reached them":""));
+}
+async function remindStart(message,ticket,sup){
+  const a=remindArgs(message.content);if(!a)return false;
+  const uid=message.author.id,ch=message.channel;
+  if(!isOwner(uid,message.member)&&(!isExchanger(message.member)||isSuspended(uid)))return false;      // (nobody else gets an answer, as before)
+  const say=async t=>{const m=await message.reply({content:t,allowedMentions:{parse:[]}}).catch(()=>null);if(m)await mmTrackMsg(ch.id,m.id,60*1000).catch(()=>{});return true;};
+  if(!ticket&&!sup&&!(CONFIG.TICKET_CATEGORY&&ch.parentId===CONFIG.TICKET_CATEGORY))return say("`$remind` works inside a ticket.");
+  if(a.off){const was=await remindEnd(ch.id,"off");return say(was?"Stopped. This ticket stays open.":"There is no reminder running in this ticket.");}
+  const client1=(ticket||sup||{}).userId||null,who=a.who||client1;
+  if(!who)return say("I can't tell who opened this ticket. Type `$remind @client`.");
+  if(who===client.user?.id||message.mentions?.users?.get(who)?.bot)return say("That's a bot. Type `$remind` to ask the client.");
+  const old=_rm.get(ch.id),keep=remindKeep(ch.id,ticket),now=Date.now();
+  const r={ch:ch.id,user:who,by:uid,at:now,until:now+a.ms,closes:!keep&&(who===client1||!client1),keep:who===client1||!client1?keep:null,note:a.note,todo:remindTodo(ch,ticket,who)};
+  const sent=await ch.send({content:`<@${who}>`,embeds:[remindCard(r)],allowedMentions:{users:[who]}}).catch(err=>{console.error(`[remind] #${ch.name}: ${err.message}`);return null;});
+  if(!sent)return say("I couldn't post the reminder here. Check that I may write in this channel.");
+  r.msg=sent.id;_rm.set(ch.id,r);
+  await MMDB.set("rm:"+ch.id,r).catch(err=>console.error("[remind] not saved:",err.message));
+  console.log(`[remind] #${ch.name}: ${who} asked by ${uid}, ${remindSpan(a.ms)}${r.closes?", then it closes":keep?`, stays open (${keep})`:""}`);
+  message.delete().catch(()=>{});
+  if(old&&old.msg){const m=await ch.messages.fetch(old.msg).catch(()=>null);if(m)await m.delete().catch(()=>{});}      // one reminder at a time
+  if(now-(_rmDm.get(ch.id+who)||0)>RM_DM_GAP){                         // a DM too: somebody who isn't looking at the server never sees a ping in a ticket
+    _rmDm.set(ch.id+who,now);
+    const url=`https://discord.com/channels/${ch.guild.id}/${ch.id}`;
+    r.dm=await mmWithin(6000,mmDm(who,{embeds:[kEmbed("Ticket","warn").setTitle("Your Ticket Is Waiting For You").setDescription([`**#${ch.name}** on Konvert needs an answer from you.`,r.note?`> ${r.note}`:null,r.closes?`No answer by ${remindWhen(r)}, and it closes by itself.`:null].filter(Boolean).join("\n\n"))],components:[new ActionRowBuilder().addComponents(kLink("Open Ticket",url))]}),null);
+    if(r.dm!=null&&_rm.get(ch.id)===r){await MMDB.set("rm:"+ch.id,r).catch(()=>{});await sent.edit({embeds:[remindCard(r)]}).catch(()=>{});}
+  }
+  return true;
+}
+// It is over: "answered" (the card says so for a few minutes, and the one who asked is pinged when it took a while) · "off", "done" (the card goes)
+async function remindEnd(cid,how){
+  const r=_rm.get(cid);if(!r)return null;
+  _rm.delete(cid);await MMDB.del("rm:"+cid).catch(()=>{});
+  const ch=client.channels.cache.get(cid),m=ch&&r.msg?await ch.messages.fetch(r.msg).catch(()=>null):null;
+  if(m&&how!=="answered")await m.delete().catch(()=>{});
+  else if(m){
+    await m.edit({content:null,embeds:[kEmbed("Ticket","ok").setTitle("Reply Received").setDescription(`<@${r.user}> answered${r.closes?", so this ticket stays open":""}.`)]}).catch(()=>{});
+    await mmTrackMsg(cid,r.msg,MM_TMP_MS).catch(()=>{});
+    if(r.by&&r.by!==r.user&&Date.now()-r.at>10*60*1000)await mmSayTemp(ch,{tmp:MM_TMP_LONG_MS,content:`<@${r.by}>, <@${r.user}> answered.`,allowedMentions:{users:[r.by]}});
+  }
+  return r;
+}
+// Called for every message and every button press
+function remindSeen(cid,uid){const r=_rm.size?_rm.get(cid):null;if(r&&r.user===uid&&!r.busy)remindEnd(cid,"answered").catch(err=>console.error("[remind]",err&&err.message));}
+// Did they write after the reminder? The channel itself is read, so an answer given while the bot was restarting counts too. true · false · null = it can't be read right now
+async function remindAnswered(ch,r){
+  try{
+    let after=r.msg;
+    for(let k=0;k<20;k++){
+      const l=[...(await ch.messages.fetch({after,limit:100})).values()];
+      if(l.some(m=>m.author&&m.author.id===r.user&&m.createdTimestamp>r.at))return true;
+      if(l.length<100)return false;
+      after=l.map(m=>m.id).sort((x,y)=>(BigInt(x)<BigInt(y)?-1:1)).pop();
+    }
+    return null;
+  }catch{return null;}
+}
+async function remindLoad(){
+  for(const [,r] of await MMDB.list("rm:"))if(r&&r.ch&&!_rm.has(r.ch))_rm.set(r.ch,r);
+  for(const r of [..._rm.values()]){const ch=client.channels.cache.get(r.ch);if(ch&&await remindAnswered(ch,r)===true)await remindEnd(r.ch,"answered");}
+  if(_rm.size)console.log(`[remind] ${_rm.size} reminder(s) running: ${[..._rm.values()].map(r=>`#${(client.channels.cache.get(r.ch)||{}).name||r.ch} until ${new Date(r.until).toISOString().slice(0,16)}`).join(", ")}`);
+}
+let _rmTicking=false;
+async function remindTick(){
+  if(_rmTicking)return;_rmTicking=true;
+  try{for(const r of [..._rm.values()])if(Date.now()>=r.until)await remindDue(r).catch(err=>console.error(`[remind] ${r.ch}:`,err&&err.message));}
+  finally{_rmTicking=false;}
+}
+async function remindDue(r){
+  return MMDB.lock("remind:"+r.ch,async()=>{
+    const cur=await MMDB.get("rm:"+r.ch);
+    if(!cur||cur.at!==r.at){if(_rm.get(r.ch)===r)_rm.delete(r.ch);return;}      // another copy of the bot did it already
+    let ch=client.channels.cache.get(r.ch);
+    if(!ch){const err=await client.channels.fetch(r.ch).then(c=>{ch=c;},x=>x);if(!ch&&!(err&&err.code===10003))return;}
+    if(!ch){_rm.delete(r.ch);await MMDB.del("rm:"+r.ch);return;}             // the ticket is gone
+    const said=await remindAnswered(ch,r);
+    if(said===null)return;                                                   // looked at again in a minute: a ticket is never closed on a guess
+    if(said){await remindEnd(r.ch,"answered");return;}
+    const t=mmTicketOf(r.ch),keep=remindKeep(r.ch,t),span=remindSpan(r.until-r.at);
+    r.busy=true;_rm.delete(r.ch);await MMDB.del("rm:"+r.ch);
+    const m=r.msg?await ch.messages.fetch(r.msg).catch(()=>null):null;if(m)await m.delete().catch(()=>{});
+    if(!r.closes||keep){
+      await ch.send({content:`<@${r.by}>`,embeds:[kEmbed("Ticket","mute").setTitle("No Answer Yet").setDescription([`<@${r.user}> has not answered in ${span}.`,keep==="mm"?"The middleman is holding funds here, so this ticket stays open and the funds stay safe. Type `$mm help` to alert J.":keep==="flag"?"J is looking at this ticket, so it stays open.":"Type `$remind` to ask again."].join("\n\n"))],allowedMentions:{users:[r.by]}}).catch(()=>{});
+      return;
+    }
+    await ch.send({content:`<@${r.user}>`,embeds:[kEmbed("Ticket","mute").setTitle("Closing This Ticket").setDescription(`No answer in ${span}, so this ticket closes now. Need us again? Open a new ticket any time.`)],allowedMentions:{users:[r.user]}}).catch(()=>{});
+    if(await doCloseTicket(ch,ch.guild,{id:"auto",tag:"AutoClose"},`No answer in ${span} ($remind)`)===false)return;
+    console.log(`[remind] #${ch.name}: no answer in ${span}, closed`);
+    setTimeout(()=>ch.delete().catch(()=>{}),5000);
+  });
 }
 
 // ---- A ticket nobody has claimed for ten minutes: the client is pinged once and asked to add other payment methods ----
@@ -11275,7 +11513,7 @@ async function mmHandoffPark(id,prev,by,force){
     y.parked={from:prev,at:now,by,...(y.fiatSent?{forced:true}:{})};
     y.handoffs=[...(y.handoffs||[]),{from:prev,at:now,by,...(y.fiatSent?{paid:y.fiatSent}:{})}].slice(-10);
     y.recipientId=null;y.exchangerId=null;y.nudgedAt=now;
-    for(const k of ["payout","payoutOk","fiatSent","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
+    for(const k of ["payout","payoutOk","fiatSent","payShot","paySafe","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
     mmNote(y,`${prev} was taken off the deal ($handoff)${y.parked.forced?" after marking the payment as sent":""}: it waits for a new exchanger`,by);
   });
 }
@@ -11287,7 +11525,7 @@ async function mmHandoffTake(id,uid){
     const now=Date.now(),from=y.parked.from,h=y.handoffs||[],last=h[h.length-1];
     if(last&&!last.to){last.to=uid;last.toAt=now;}
     y.recipientId=uid;y.exchangerId=uid;y.handedAt=now;y.nudgedAt=now;
-    for(const k of ["parked","payout","payoutOk","fiatSent","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
+    for(const k of ["parked","payout","payoutOk","fiatSent","payShot","paySafe","remR","remD","cancelReq","cancelPing","addrMsgId","relAsk","askedAt","askedAgain"])delete y[k];
     mmNote(y,`took over the deal after ${from} was taken off it ($handoff)`,uid);
   });
 }
@@ -11317,9 +11555,9 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
   try{x=await mmHandoffPark(e.id,prev,by,force);}
   catch(err){if(!(err instanceof MmError))console.error("[handoff] park:",err&&err.message);return {ok:false,text:err instanceof MmError?err.message:"That didn't work. Nothing changed and the funds are safe."};}
   // the claim goes; the deal stays linked to the ticket for the next claim (the payment method stays as it is: the deal says how the client is paid)
-  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
+  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
   for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","reported","mmRequired","mmPending","mmPendingUntil","mmConfirmedAt","mmReason","claimMessageId",
-    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged"])delete ticket[k];
+    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged","payCardId","payShot","paySafe"])delete ticket[k];
   ticket.passed={...(ticket.passed||{}),[prev]:Date.now()};          // they can't take it back (an owner can)
   ticket.mmHandoff={id:x.id,from:prev,at:Date.now(),by};
   resetSafetyFields(ticket);_safety.delete(channel.id);
@@ -11376,13 +11614,13 @@ async function releaseClaim(channel,ticket,tickets,{by=null,title=null,lead=null
   const prev=ticket.claimedBy;
   if(!prev)return false;
   {const _mw=await mmBeforeClose(channel,!by||isOwner(by)).catch(()=>null);if(_mw){await channel.send({content:_mw===MM_HOLD_TEXT&&by&&isOwner(by)?MM_HOLD_OWNER_TEXT:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return false;}}      // the built-in middleman bot may hold funds (v60: an owner is pointed to $handoff)
-  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId].filter(Boolean);
+  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId].filter(Boolean);
   const hoppers=Object.keys(ticket.hoppedIn||{});
   delete ticket.claimedBy;delete ticket.claimedAt;delete ticket.claimLimit;delete ticket.ownerClaim;delete ticket.reported;
   delete ticket.mmRequired;delete ticket.mmPending;delete ticket.mmPendingUntil;delete ticket.mmConfirmedAt;delete ticket.mmReason;delete ticket.claimMessageId;
   delete ticket.completionPending;delete ticket.completionRequestedAt;delete ticket.completionMessageId;
   delete ticket.checkinAt;delete ticket.checkinSentAt;delete ticket.checkinMessageId;delete ticket.checkinAnswered;
-  delete ticket.hoppedIn;delete ticket.nudged;mmResetTicket(ticket);
+  delete ticket.hoppedIn;delete ticket.nudged;delete ticket.payCardId;delete ticket.payShot;delete ticket.paySafe;mmResetTicket(ticket);
   const afterMsg=ticket.after&&ticket.after.msgId;delete ticket.after;          // v48: the "Deal Called Off" choice goes with the claim
   const relabel=unlockTicketMethod(ticket);                         // a several-method ticket accepts all its methods again
   resetSafetyFields(ticket);_safety.delete(channel.id);
@@ -13785,13 +14023,14 @@ function _gExchangers(){
     "## Payment steps",
     "`$paypal`  ·  `$cashapp`  ·  `$venmo`  ·  `$zelle`  ·  `$interac`  ·  `$applepay`",
     "Posts that method's step-by-step rules for the client, then removes your message.",
+    "**You pay a client by PayPal or Venmo?** Friends and Family, from your balance, and post a screenshot that shows both. The ticket tells the client to check it before they confirm.",
   ]),_gembed([
     "## Run the ticket",
     _gkey("$unclaim","release your claim. The ticket reopens with fresh buttons and pings the exchangers again"),
     _gkey("$open","open it to every exchanger: they can all see it and claim it, or hop in once it is claimed"),
     _gkey("$all","the same as $open"),
     _gkey("$complete","mark the deal done. The client confirms it"),
-    _gkey("$remind","nudge the client: they get 12 hours to reply before the ticket closes"),
+    _gkey("$remind","ask the client to answer, here and by DM. No answer in 12 hours closes the ticket. `$remind 6h` sets another time, `$remind off` stops it"),
     _gkey("$close","close the ticket"),
     _gkey("$info","ticket summary: client, method, amount and more"),
     _gkey("$vol @user","a client's total volume and tier"),
@@ -15044,6 +15283,7 @@ async function doCloseTicket(channel,guild,closedBy,reason){
   {const _mw=await mmBeforeClose(channel,true).catch(()=>null);if(_mw){await channel.send({content:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return false;}}      // the built-in middleman bot still holds funds: false = nothing was closed, so callers must not delete the channel
   _closedChannels.add(channel.id);
   setTimeout(()=>_closedChannels.delete(channel.id),30000);
+  if(_rm.delete(channel.id))MMDB.del("rm:"+channel.id).catch(()=>{});      // v71
   const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
   if(tickets[channel.id]){if(tickets[channel.id].status!=="vouched"){tickets[channel.id].status="closed";}tickets[channel.id].closedAt=Date.now();_mem.tickets=tickets;save("tickets",tickets);}
   try{
@@ -15625,6 +15865,7 @@ async function completeTrade(interaction,ticket,tickets){
   ticket.status="vouched";ticket.completedBy=ticket._overrideExchangerId||interaction.user.id;delete ticket._overrideExchangerId;ticket.completedAt=Date.now();ticket.amountUSD=parseFloat(ticket.amountUSD)||0;
   const ticketKey=interaction.channel.id;tickets[ticketKey]=ticket;
   _mem.tickets={...(_mem.tickets||{}),...tickets};save("tickets",_mem.tickets);
+  remindEnd(ticketKey,"done").catch(()=>{});      // v71
   if(interaction.guild){updateStatChannel(interaction.guild).catch(()=>{});updateLiveLeaderboard(interaction.guild).catch(()=>{});}
   console.log(`[completeTrade] userId=${ticket.userId} amount=${ticket.amountUSD} total=${Object.keys(_mem.tickets).length}`);
   if(ticket.claimSystem){refreshPanel(interaction.channel,ticket).catch(()=>{});clearConfirmButtons(interaction.channel,ticket).catch(()=>{});}
@@ -16983,6 +17224,7 @@ client.on(Events.MessageCreate,async message=>{
     }
   }
   if(message.author.bot)return;
+  remindSeen(message.channel.id,message.author.id);      // v71
   if(message.author.id===BAL_OWNER_ID&&/^\s*\$(?:bal|balance|pnl)(?:\s|$)/i.test(message.content||"")&&await balCommand(message).catch(err=>{console.error("[bal] command:",err&&err.message);return false;}))return;      // v50: Hawk's own SOL
 
   // ── PROMO CODE DETECTION ─────────────────────────────────────────────────
@@ -17003,6 +17245,7 @@ client.on(Events.MessageCreate,async message=>{
     }
     // Konvert's built-in server middleman bot: "$mm", "$mm help", or a transaction ID pasted while a deposit is awaited
     if(await mmGlobalCommand(message,ticket||null).catch(err=>{console.error("[mm] owner command:",err.message);return false;}))return;       // owner tools that work anywhere: $mm wallet, deals, send, sweep, close, history
+    if(ticket&&ticket.status==="open"&&message.attachments&&message.attachments.size)payShotSeen(message,ticket).catch(err=>console.error("[pay] picture:",err&&err.message));      // v71
     if(ticket&&ticket.status==="open"&&await mmMessage(message,ticket))return;
     // Payment method prompts
     const _pmCmds={
@@ -17192,42 +17435,8 @@ client.on(Events.MessageCreate,async message=>{
         return;
       }
     }
-    // $remind — remind client and start 12h auto-close countdown
-    if(/^\$remind$/i.test(message.content.trim())&&(ticket?ticket.status==="open":!!_sup)){
-      const _isExRoles3=Object.values(CONFIG.ROLES).filter(Boolean);
-      const _canRemind=isOwner(message.author.id,message.member)||(CONFIG.STAFF_ROLE&&message.member?.roles.cache.has(CONFIG.STAFF_ROLE))||(CONFIG.EXCHANGER_ROLE&&message.member?.roles.cache.has(CONFIG.EXCHANGER_ROLE))||_isExRoles3.some(r=>message.member?.roles.cache.has(r));
-      if(_canRemind){
-        const _clientId=(ticket||_sup).userId;
-        if(!_clientId){await message.reply("I can't tell who opened this ticket, so there is nobody to remind.").catch(()=>{});return;}
-        await message.channel.send({content:`<@${_clientId}> You have **12 hours** to respond to this ticket or it will be automatically closed.`}).catch(()=>{});
-        // Track last reply time for auto-close
-        if(!state._reminderTimers)state._reminderTimers={};
-        if(state._reminderTimers[message.channel.id])clearTimeout(state._reminderTimers[message.channel.id]);
-        const _chRef=message.channel;
-        const _gRef=message.guild;
-        // Collect any message from client within 12h
-        const _rFilter=m=>m.author.id===_clientId&&!m.author.bot;
-        const _rCollector=_chRef.createMessageCollector({filter:_rFilter,time:12*60*60*1000,max:1});
-        _rCollector.on("collect",()=>{
-          clearTimeout(state._reminderTimers[_chRef.id]);
-          delete state._reminderTimers[_chRef.id];
-          _rCollector.stop("replied");
-        });
-        _rCollector.on("end",async(_,reason)=>{
-          if(reason==="replied")return;
-          // No reply in 12h — auto close
-          try{
-            if(mmHolds(_chRef.id)){await _chRef.send({content:"No response in 12 hours, but the built-in server middleman bot is still holding funds here, so this ticket stays open until they are released or refunded.",allowedMentions:{parse:[]}}).catch(()=>{});delete state._reminderTimers[_chRef.id];return;}
-            await _chRef.send("No response received in 12 hours. Closing ticket automatically.").catch(()=>{});
-            if(await doCloseTicket(_chRef,_gRef,{id:"auto",tag:"AutoClose"},"No response in 12 hours")===false)return;
-            setTimeout(()=>_chRef.delete().catch(()=>{}),5000);
-          }catch{}
-          delete state._reminderTimers[_chRef.id];
-        });
-        state._reminderTimers[message.channel.id]=setTimeout(()=>{},1); // placeholder
-        return;
-      }
-    }
+    // $remind: asks the client to answer, and closes the ticket when nobody does (v71: see remindStart)
+    if(/^\$remind/i.test(message.content.trim())&&await remindStart(message,ticket||null,_sup).catch(err=>{console.error("[remind]",(err&&err.stack)||err);return true;}))return;
     // Track participants so name-change alerts land in the right tickets
     if(ticket&&ticket.status==="open"){
       if(!state._ticketPeople)state._ticketPeople={};
@@ -17497,6 +17706,7 @@ client.on("raw",mmLgRaw);                                          // v26: the l
 
 client.on(Events.InteractionCreate,async interaction=>{
   try{
+    if(interaction.channelId&&interaction.user)remindSeen(interaction.channelId,interaction.user.id);      // v71
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("op_")){await opInteraction(interaction).catch(err=>console.error("[panel] button:",err&&err.message));return;}      // v58: the owner panel
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("bal_")){await balInteraction(interaction).catch(err=>console.error("[bal] button:",err&&err.message));return;}      // v50: $bal's Refresh
     if(typeof interaction.customId==="string"&&interaction.customId.startsWith("kx_")&&await kxInteraction(interaction))return;      // v64: card, recap
@@ -18703,6 +18913,13 @@ This is active immediately and persists until revoked or the bot restarts.
       if(interaction.customId==="btn_mmconfirm"){await confirmMiddleman(interaction);return;}
       if(interaction.customId==="btn_confirmdone"){await confirmCompletion(interaction);return;}
       if(interaction.customId==="btn_remind"){await remindClient(interaction);return;}
+      if(interaction.customId==="btn_payshot"){                        // v71
+        const _pt=mmTicketOf(interaction.channel.id),_pp=payTicketSafe(_pt);
+        if(!_pt||_pt.status!=="open"||!_pp||!_pt.claimedBy)return interaction.reply({content:"There is no payment to ask about right now.",flags:64});
+        if(interaction.user.id!==_pt.userId&&!isOwner(interaction.user.id,interaction.member))return interaction.reply({content:`Only <@${_pt.userId}> asks for it, because they are the one being paid.`,flags:64,allowedMentions:{parse:[]}});
+        await interaction.deferReply({flags:64});
+        return interaction.editReply({content:await payShotAsk(interaction.channel,_pt.claimedBy,_pt.userId,_pp),allowedMentions:{parse:[]}});
+      }
       if(interaction.customId==="btn_hopin"){await hopIn(interaction);return;}
       if(interaction.customId==="btn_checkin_ok"){await answerCheckin(interaction);return;}
       if(interaction.customId.startsWith("btn_riskclear__")||interaction.customId.startsWith("btn_riskfreeze__")){await handleRiskButton(interaction);return;}
@@ -19338,6 +19555,8 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>sweepCheckins(guild).catch(()=>{}),25*1000);
     // A ticket nobody has claimed for ten minutes: its card quietly suggests Add Method (every minute; survives restarts)
     setInterval(()=>sweepUnclaimed(guild).catch(e=>console.error("[nudge]",e.message)),60*1000);
+    // $remind's countdowns (every minute; survive restarts)
+    setTimeout(()=>remindLoad().catch(e=>console.error("[remind] load:",e.message)).finally(()=>setInterval(()=>remindTick().catch(e=>console.error("[remind]",e.message)),60*1000)),15*1000);
     setTimeout(()=>sweepUnclaimed(guild).catch(()=>{}),35*1000);
     // The built-in middleman bot: every 5 seconds while a deal waits for a deposit, every 20 seconds otherwise (survives restarts: the deals live in Postgres);
     // the wallet is checked against the deals every hour, and once at start-up together with payout recovery and the backup reminder
