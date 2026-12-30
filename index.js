@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v69b";
+const BOT_VERSION="v69c";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -1040,7 +1040,7 @@ const MM_CHAINS={
   avax:{key:"avax",name:"Avalanche",short:"Avalanche C-Chain",family:"evm",chainId:43114,native:"AVAX",decimals:18,confs:12,blockSec:2,feeMult:[1,1],
        rpcs:["https://api.avax.network/ext/bc/C/rpc","https://avalanche-c-chain-rpc.publicnode.com","https://avalanche.drpc.org"],tx:"https://snowtrace.io/tx/"},
   sol:{key:"sol",name:"Solana",short:"Solana",family:"sol",native:"SOL",decimals:9,confs:1,
-       rpcs:["https://api.mainnet-beta.solana.com","https://solana-rpc.publicnode.com","https://solana-mainnet.gateway.tatum.io"],tx:"https://solscan.io/tx/"},
+       rpcs:["https://api.mainnet-beta.solana.com","https://solana-rpc.publicnode.com"],tx:"https://solscan.io/tx/"},
   btc:{key:"btc",name:"Bitcoin",short:"Bitcoin",family:"utxo",native:"BTC",decimals:8,confs:2,
        rpcs:["https://mempool.space/api","https://blockstream.info/api"],tx:"https://mempool.space/tx/"},
   ltc:{key:"ltc",name:"Litecoin",short:"Litecoin",family:"utxo",native:"LTC",decimals:8,confs:2,
@@ -1535,8 +1535,10 @@ function mmOrder(urls,opts){
   return good.concat(bad);
 }
 // A server's own "I don't do that" (method switched off, needs a token, not on the free tier) says nothing about the payment: the next server is asked
-const MM_NODE_NO_RE=/\bmethod\b.{0,60}\b(not found|not supported|unsupported|not available|unavailable|disabled|not allowed|restricted|blocked|does not exist)|(not supported|unsupported|disabled|not available|unavailable) (on|in|for|by) (this|the|your|free)|free ?tier|free plan|personal token|(needs?|requires?) (a|an|your) .{0,24}(token|key|plan|account)|whitelist/i;
+const MM_NODE_NO_RE=/\bmethod\b.{0,60}\b(not found|not supported|unsupported|not available|unavailable|disabled|not allowed|restricted|blocked|does not exist)|(not supported|unsupported|disabled|not available|unavailable) (on|in|for|by) (this|the|your|free)|free ?tier|free plan|paid plans?|upgrade (your|to)|subscription|personal token|(needs?|requires?) (a|an|your) .{0,24}(token|key|plan|account)|whitelist/i;
 const mmHost=u=>{try{return new URL(u).hostname;}catch{return String(u);}};
+// v69c: servers that take payments but don't answer balance questions without a paid plan: payments are handed to them, and nothing is ever read from them
+const MM_PUSH_ONLY={sol:["https://solana-mainnet.gateway.tatum.io"]};
 // opts.start = which node to ask first · opts.one = ask only that node · opts.nullNext = an empty answer is not an answer, ask the next node too
 async function mmRpc(chainKey,method,params,opts){
   opts=opts||{};
@@ -1778,7 +1780,7 @@ async function mmRpcAsk(url,method,params,ms){
 const MM_EVM_KNOWN=/already known|known transaction|already imported|alreadyknown|same hash|already exists|already in (the )?(tx ?|mem)?pool/i,MM_SOL_KNOWN=/already been processed|already processed/i;
 async function mmPushRpc(ck,raw,hash,opts){
   opts=opts||{};
-  const sol=MM_CHAINS[ck].family==="sol",ms=opts.ms||12000,out={ok:[],no:[],dead:[]},urls=mmRpcUrls(ck);
+  const sol=MM_CHAINS[ck].family==="sol",ms=opts.ms||12000,out={ok:[],no:[],dead:[]},urls=[...mmRpcUrls(ck),...(process.env.MM_RPC_ONLY==="1"?[]:MM_PUSH_ONLY[ck]||[])];
   const method=sol?"sendTransaction":"eth_sendRawTransaction",params=sol?[raw,opts.free?{encoding:"base64",skipPreflight:true,maxRetries:3}:{encoding:"base64",preflightCommitment:"confirmed",maxRetries:5}]:[raw];
   const same=v=>sol?String(v)===String(hash):String(v).toLowerCase()===String(hash).toLowerCase();
   const jobs=urls.map(u=>mmRpcAsk(u,method,params,ms).then(r=>{
@@ -7226,6 +7228,7 @@ async function mmRouteTx(ck){
   return _mmRtTx[ck]=t;
 }
 const MM_RT_SAID=/validating transaction|transaction\b.{0,90}(not found|orphan|missing|unknown|invalid)|missing input|invalid transaction|unspent/i;      // (how some websites word a refusal)
+const mmRtWallet=ck=>mmDepositAddress(ck)||(MM_CHAINS[ck].family==="sol"?MM_SYS_PROGRAM:"0x000000000000000000000000000000000000dEaD");
 const _mmRtBusy=new Map();
 function mmRouteCheck(ck){                                               // (one at a time per network: whoever asks meanwhile gets the same answer)
   if(!_mmRtBusy.has(ck))_mmRtBusy.set(ck,mmRouteLook(ck).finally(()=>_mmRtBusy.delete(ck)));
@@ -7235,7 +7238,8 @@ async function mmRouteLook(ck){
   const ch=MM_CHAINS[ck],fam=ch.family,urls=mmRpcUrls(ck),t=await mmRouteTx(ck),reads=[],why=x=>String(x||"no answer").replace(/<[^>]*>?/g," ").replace(/\s+/g," ").trim().slice(0,70)||"a web page instead of an answer";
   const own=urls.map((u,i)=>fam==="utxo"
     ?mmApiMain(ck,"/blocks/tip/height",{start:i,one:true,text:true,timeoutMs:8000}).then(v=>reads.push({url:u,name:mmHost(u),h:Number(v)||0}),e=>reads.push({url:u,name:mmHost(u),h:0,msg:why(e.message)}))
-    :mmRpcAsk(u,fam==="sol"?"getSlot":"eth_blockNumber",fam==="sol"?[{commitment:"finalized"}]:[],8000).then(r=>{let h=0;try{h=r.ok?Number(BigInt(r.result)):0;}catch{}reads.push({url:u,name:r.name,h,msg:h?"":why(r.err)});}));
+    :(fam==="sol"?mmRpcAsk(u,"getBalance",[mmRtWallet(ck),{commitment:"confirmed"}],8000).then(r=>({h:r.ok&&r.result&&r.result.context&&r.result.value!=null?Number(r.result.context.slot)||0:0,err:r.err}))
+      :Promise.all([mmRpcAsk(u,"eth_blockNumber",[],8000),mmRpcAsk(u,"eth_getBalance",[mmRtWallet(ck),"latest"],8000)]).then(([a,b])=>{let h=0;try{h=a.ok&&b.ok&&BigInt(b.result)>=0n?Number(BigInt(a.result)):0;}catch{}return {h,err:a.err||b.err};})).then(r=>reads.push({url:u,name:mmHost(u),h:r.h,msg:r.h?"":why(r.err)})));
   const more=(MM_ELECTRUM[ck]||[]).map(([h,p])=>mmElectrum(h,p,[["blockchain.headers.subscribe",[]]],8000).then(([r])=>reads.push({name:h,owner:mmElOwner(h),h:Number(r.result&&r.result.height)||0}),e=>reads.push({name:h,owner:mmElOwner(h),h:0,msg:why(e.message)})));
   for(const b of MM_BLOCKBOOK[ck]||[])more.push(mmWebJson(b+"/api/v2").then(j=>reads.push({name:mmHost(b),owner:mmElOwner(mmHost(b)),h:Number(j.blockbook&&j.blockbook.bestHeight)||0}),e=>reads.push({name:mmHost(b),owner:mmElOwner(mmHost(b)),h:0,msg:why(e.message)})));
   const [p]=await Promise.all([mmPushAny(ck,t.raw,t.hash,{full:true,ms:9000}),...own,...more]);
