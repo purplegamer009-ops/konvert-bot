@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v69";
+const BOT_VERSION="v69b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -1026,25 +1026,25 @@ let MM_SCAN_BLOCKS=120,              // most blocks of one network read in a sin
 // confs = confirmations before a deposit counts · feeMult = cushion on the network fee taken out of a native-coin release (num/den)
 const MM_CHAINS={
   eth:{key:"eth",name:"Ethereum",short:"ERC20",family:"evm",chainId:1,native:"ETH",decimals:18,confs:5,blockSec:12,type2:true,feeMult:[5,4],
-       rpcs:["https://ethereum-rpc.publicnode.com","https://eth.drpc.org","https://gateway.tenderly.co/public/mainnet","https://1rpc.io/eth"],tx:"https://etherscan.io/tx/"},
+       rpcs:["https://ethereum-rpc.publicnode.com","https://eth.drpc.org","https://gateway.tenderly.co/public/mainnet"],tx:"https://etherscan.io/tx/"},
   bsc:{key:"bsc",name:"BNB Chain",short:"BEP20",family:"evm",chainId:56,native:"BNB",decimals:18,confs:15,blockSec:0.5,feeMult:[1,1],
        rpcs:["https://bsc-dataseed.binance.org","https://bsc-rpc.publicnode.com","https://bsc-dataseed1.defibit.io","https://bsc.drpc.org"],tx:"https://bscscan.com/tx/"},
   base:{key:"base",name:"Base",short:"Base",family:"evm",chainId:8453,native:"ETH",decimals:18,confs:20,blockSec:2,feeMult:[3,1],
-       rpcs:["https://mainnet.base.org","https://base-rpc.publicnode.com","https://base.drpc.org","https://1rpc.io/base"],tx:"https://basescan.org/tx/"},
+       rpcs:["https://mainnet.base.org","https://base-rpc.publicnode.com","https://base.drpc.org"],tx:"https://basescan.org/tx/"},
   arb:{key:"arb",name:"Arbitrum",short:"Arbitrum",family:"evm",chainId:42161,native:"ETH",decimals:18,confs:40,blockSec:0.25,feeMult:[1,1],
-       rpcs:["https://arb1.arbitrum.io/rpc","https://arbitrum-one-rpc.publicnode.com","https://arbitrum.drpc.org","https://1rpc.io/arb"],tx:"https://arbiscan.io/tx/"},
+       rpcs:["https://arb1.arbitrum.io/rpc","https://arbitrum-one-rpc.publicnode.com","https://arbitrum.drpc.org"],tx:"https://arbiscan.io/tx/"},
   pol:{key:"pol",name:"Polygon",short:"Polygon",family:"evm",chainId:137,native:"POL",decimals:18,confs:60,blockSec:2,feeMult:[1,1],
-       rpcs:["https://polygon-bor-rpc.publicnode.com","https://polygon.drpc.org","https://gateway.tenderly.co/public/polygon","https://1rpc.io/matic"],tx:"https://polygonscan.com/tx/"},
+       rpcs:["https://polygon-bor-rpc.publicnode.com","https://polygon.drpc.org","https://gateway.tenderly.co/public/polygon"],tx:"https://polygonscan.com/tx/"},
   op:{key:"op",name:"Optimism",short:"Optimism",family:"evm",chainId:10,native:"ETH",decimals:18,confs:20,blockSec:2,feeMult:[3,1],
        rpcs:["https://mainnet.optimism.io","https://optimism-rpc.publicnode.com","https://optimism.drpc.org","https://gateway.tenderly.co/public/optimism"],tx:"https://optimistic.etherscan.io/tx/"},
   avax:{key:"avax",name:"Avalanche",short:"Avalanche C-Chain",family:"evm",chainId:43114,native:"AVAX",decimals:18,confs:12,blockSec:2,feeMult:[1,1],
-       rpcs:["https://api.avax.network/ext/bc/C/rpc","https://avalanche-c-chain-rpc.publicnode.com","https://avalanche.drpc.org","https://1rpc.io/avax/c"],tx:"https://snowtrace.io/tx/"},
+       rpcs:["https://api.avax.network/ext/bc/C/rpc","https://avalanche-c-chain-rpc.publicnode.com","https://avalanche.drpc.org"],tx:"https://snowtrace.io/tx/"},
   sol:{key:"sol",name:"Solana",short:"Solana",family:"sol",native:"SOL",decimals:9,confs:1,
-       rpcs:["https://api.mainnet-beta.solana.com","https://solana-rpc.publicnode.com","https://public.rpc.solanavibestation.com","https://solana-mainnet.gateway.tatum.io"],tx:"https://solscan.io/tx/"},
+       rpcs:["https://api.mainnet-beta.solana.com","https://solana-rpc.publicnode.com","https://solana-mainnet.gateway.tatum.io"],tx:"https://solscan.io/tx/"},
   btc:{key:"btc",name:"Bitcoin",short:"Bitcoin",family:"utxo",native:"BTC",decimals:8,confs:2,
        rpcs:["https://mempool.space/api","https://blockstream.info/api"],tx:"https://mempool.space/tx/"},
   ltc:{key:"ltc",name:"Litecoin",short:"Litecoin",family:"utxo",native:"LTC",decimals:8,confs:2,
-       rpcs:["https://litecoinspace.org/api"],tx:"https://litecoinspace.org/tx/"},
+       rpcs:["https://litecoinspace.org/api"],tx:"https://live.blockcypher.com/ltc/tx/"},
 };
 // A token is only ever recognised by its contract address (all lowercase here), never by its name.
 const MM_ASSETS=[
@@ -2248,16 +2248,19 @@ const MM_PUSH_WEB={
        {name:"BitPay",url:"https://api.bitcore.io/api/LTC/mainnet/tx/send",type:"application/json",body:h=>_mmJson({rawTx:h})},
        {name:"Blockchair",url:"https://api.blockchair.com/litecoin/push/transaction",type:"application/x-www-form-urlencoded",body:h=>"data="+h},
        {name:"Atomic",url:"https://litecoin.atomicwallet.io/api/v2/sendtx/",type:"text/plain",body:h=>h},
-       {name:"Zelcore",url:"https://blockbook.ltc.zelcore.io/api/v2/sendtx/",type:"text/plain",body:h=>h}],
+       {name:"Zelcore",url:"https://blockbook.ltc.zelcore.io/api/v2/sendtx/",type:"text/plain",body:h=>h}],      // (Atomic and Zelcore: see MM_BLOCKBOOK)
   btc:[{name:"BlockCypher",url:"https://api.blockcypher.com/v1/btc/main/txs/push",type:"application/json",body:h=>_mmJson({tx:h})},
        {name:"BitPay",url:"https://api.bitcore.io/api/BTC/mainnet/tx/send",type:"application/json",body:h=>_mmJson({rawTx:h})},
-       {name:"Blockchair",url:"https://api.blockchair.com/bitcoin/push/transaction",type:"application/x-www-form-urlencoded",body:h=>"data="+h}],
+       {name:"Blockchair",url:"https://api.blockchair.com/bitcoin/push/transaction",type:"application/x-www-form-urlencoded",body:h=>"data="+h},
+       {name:"Atomic",url:"https://bitcoin.atomicwallet.io/api/v2/sendtx/",type:"text/plain",body:h=>h},
+       {name:"Zelcore",url:"https://blockbook.btc.zelcore.io/api/v2/sendtx/",type:"text/plain",body:h=>h}],
 };
+const MM_BLOCKBOOK={ltc:["https://litecoin.atomicwallet.io","https://blockbook.ltc.zelcore.io"],btc:["https://bitcoin.atomicwallet.io","https://blockbook.btc.zelcore.io"]};
 const MM_ELECTRUM={
-  ltc:[["electrum-ltc.bysh.me",50002],["electrum.ltc.xurious.com",50002],["ltc.electrum1.cipig.net",20063],["ltc.electrum2.cipig.net",20063],["ltc.electrum3.cipig.net",20063],["electrum.privateservers.network",50005],["46.101.3.154",50002],["backup.electrum-ltc.org",443],["ltc.rentonisk.com",50002]],
-  btc:[["electrum.blockstream.info",50002],["electrum.emzy.de",50002],["bitcoin.lu.ke",50002],["btc.electrum1.cipig.net",20000],["fulcrum.sethforprivacy.com",50002],["electrum.bitaroo.net",50002],["electrum.diynodes.com",50022],["fortress.qtornado.com",443]],
+  ltc:[["electrum-ltc.bysh.me",50002],["electrum.ltc.xurious.com",50002],["ltc.electrum1.cipig.net",20063],["ltc.electrum2.cipig.net",20063]],
+  btc:[["electrum.blockstream.info",50002],["electrum.emzy.de",50002],["bitcoin.lu.ke",50002],["btc.electrum1.cipig.net",20000],["fulcrum.sethforprivacy.com",50002],["electrum.bitaroo.net",50002],["fortress.qtornado.com",443]],
 };
-const MM_EXPLORER2={ltc:"https://live.blockcypher.com/ltc/tx/",btc:"https://live.blockcypher.com/btc/tx/"};
+const MM_EXPLORER2={ltc:"https://blockchair.com/litecoin/transaction/",btc:"https://live.blockcypher.com/btc/tx/"};
 const MM_PUSH_KNOWN=/already in (the )?(block ?chain|mempool|utxo)|already known|txn-already|already-in-mempool|already exists|already have transaction/i;
 const MM_PUSH_NO=/bad-txns|missing ?inputs|missingorspent|mempool-conflict|insufficient fee|min relay|mempool min fee|fee not met|script-verify|scriptsig|non-canonical|non-final|\bdust\b|double ?spen|decode failed/i;
 let _mmTls=null;                                                       // (tests put their own here)
@@ -2386,27 +2389,37 @@ async function mmElTxRaw(ck,txid){
   const got=await mmElAsk(ck,[["blockchain.transaction.get",[txid]]],{want:99,enough:look});look(got);
   if(hit)return mmKeep(_mmElRaw,k,hit,300);
   if(new Set(got.filter(g=>g.res[0].error).map(g=>g.owner)).size>=2)return null;
+  for(const u of [...(MM_BLOCKBOOK[ck]||[]).map(b=>`${b}/api/v2/tx/${txid}`),`https://api.blockcypher.com/v1/${ck}/main/txs/${txid}?includeHex=true&limit=1`]){      // (its bytes prove what it is, so it doesn't matter who gives them)
+    try{const t=mmTxParse(String((await mmWebJson(u)).hex));if(t.txid===txid)return mmKeep(_mmElRaw,k,t,300);}catch{}
+  }
   throw mmElFew(ck);
 }
-// BlockCypher's view of a wallet, as one more owner's word (asked at most every 20 seconds per wallet: its free use is limited)
-async function mmBcWallet(ck,address){
+// What websites say about a wallet, as more owners' words: BlockCypher and the Blockbook sites (asked when fewer than two Electrum owners answer, at most every 20 seconds per wallet)
+async function mmWebJson(url){const r=await fetch(url,{headers:{accept:"application/json","user-agent":"Mozilla/5.0 (compatible; KonvertBot)"},signal:AbortSignal.timeout(7000)});if(!r.ok){_drop(r);throw new Error("HTTP "+r.status);}return r.json();}
+const mmHex64=x=>/^[0-9a-f]{64}$/i.test(String(x))?String(x).toLowerCase():null;
+async function mmWebWallets(ck,address){
   const k=ck+address,m=_mmBcAt.get(k);if(m&&Date.now()-m.at<20*1000)return m.p;
-  const p=(async()=>{
-    const r=await fetch(`https://api.blockcypher.com/v1/${ck}/main/addrs/${address}?limit=200`,{signal:AbortSignal.timeout(7000)});
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    const j=await r.json();if(String(j.address)!==address)throw new Error("another address");
-    const hist=new Map(),coins=new Map();
+  const bc=async()=>{
+    const j=await mmWebJson(`https://api.blockcypher.com/v1/${ck}/main/addrs/${address}?limit=200`),hist=new Map(),coins=new Map();if(String(j.address)!==address)throw new Error("another address");
     for(const x of [...(j.txrefs||[]),...(j.unconfirmed_txrefs||[])]){
-      const id=String(x.tx_hash||"").toLowerCase(),h=Number(x.block_height)>0?Number(x.block_height):0,n=Number(x.tx_output_n);
-      if(!/^[0-9a-f]{64}$/.test(id))continue;
+      const id=mmHex64(x.tx_hash),h=Number(x.block_height)>0?Number(x.block_height):0,n=Number(x.tx_output_n);if(!id)continue;
       hist.set(id,Math.max(hist.get(id)||0,h));
       if(n>=0&&x.spent===false&&/^\d+$/.test(String(x.value)))coins.set(`${id}:${n}`,`${x.value}:${h}`);
     }
     return {owner:"blockcypher.com",hist,coins};
-  })();
-  mmKeep(_mmBcAt,k,{at:Date.now(),p},200);p.catch(()=>{});
-  return p;
+  };
+  const bb=async base=>{
+    const [a,u]=await Promise.all([mmWebJson(`${base}/api/v2/address/${address}?details=txslight&pageSize=50`),mmWebJson(`${base}/api/v2/utxo/${address}`)]),hist=new Map(),coins=new Map();
+    if(String(a.address)!==address||!Array.isArray(u))throw new Error("another address");
+    for(const x of a.transactions||[]){const id=mmHex64(x.txid);if(id)hist.set(id,Number(x.blockHeight)>0&&Number(x.confirmations)>0?Number(x.blockHeight):0);}
+    for(const x of u){const id=mmHex64(x.txid);if(id&&Number.isInteger(x.vout)&&/^\d+$/.test(String(x.value)))coins.set(`${id}:${x.vout}`,`${x.value}:${Number(x.height)>0&&Number(x.confirmations)>0?Number(x.height):0}`);}
+    return {owner:mmElOwner(mmHost(base)),hist,coins};
+  };
+  const p=Promise.all([bc(),...(MM_BLOCKBOOK[ck]||[]).map(bb)].map(x=>x.catch(()=>null))).then(l=>l.filter(Boolean));
+  return mmKeep(_mmBcAt,k,{at:Date.now(),p},200).p;
 }
+// The newest block each website knows: [[owner, height]]
+const mmWebTips=ck=>Promise.all([mmWebJson(`https://api.blockcypher.com/v1/${ck}/main`).then(j=>["blockcypher.com",Number(j.height)||0]),...(MM_BLOCKBOOK[ck]||[]).map(b=>mmWebJson(b+"/api/v2").then(j=>[mmElOwner(mmHost(b)),Number(j.blockbook&&j.blockbook.bestHeight)||0]))].map(x=>x.catch(()=>null))).then(l=>l.filter(x=>x&&x[1]>0));
 // A wallet (its script): {hist: Map(transaction id -> its block, 0 = not in a block that two owners agree on), coins:[{txid,vout,value,height}]}
 async function mmElWallet(ck,script){
   const sh=Buffer.from(_mmSha256(script)).reverse().toString("hex"),said=[];
@@ -2417,7 +2430,7 @@ async function mmElWallet(ck,script){
     said.push({owner:g.owner,hist,coins});
   }
   const owners=()=>new Set(said.map(x=>x.owner)).size;
-  if(owners()<2){const a=mmScriptAddr(ck,script),b=a?await mmBcWallet(ck,a).catch(()=>null):null;if(b)said.push(b);}
+  if(owners()<2){const a=mmScriptAddr(ck,script);if(a)said.push(...await mmWebWallets(ck,a));}
   if(owners()<2)throw mmElFew(ck);
   const hist=new Map(),coins=[];
   for(const id of new Set(said.flatMap(x=>[...x.hist.keys()])))hist.set(id,mmTwo(said.map(x=>[x.owner,x.hist.get(id)]))||0);
@@ -2464,9 +2477,7 @@ async function mmElNow(ck,path){
   if(path==="/blocks/tip/height"){                                       // the second highest of the owners' newest blocks: one server can't push it up, and one that is behind doesn't matter
     const top=new Map();
     for(const g of await mmElAsk(ck,[["blockchain.headers.subscribe",[]]])){const h=Number(g.res[0].result&&g.res[0].result.height);if(h>0)top.set(g.owner,Math.max(top.get(g.owner)||0,h));}
-    if(top.size<2)try{                                                   // (BlockCypher as one more owner's word, as for a wallet)
-      const r=await fetch(`https://api.blockcypher.com/v1/${ck}/main`,{signal:AbortSignal.timeout(7000)}),h=r.ok?Number((await r.json()).height):0;if(h>0)top.set("blockcypher.com",h);
-    }catch{}
+    if(top.size<2)for(const [o,h] of await mmWebTips(ck))top.set(o,Math.max(top.get(o)||0,h));      // (the websites' word, as for a wallet)
     const v=[...top.values()].sort((a,b)=>b-a);
     if(v.length<2)throw mmElFew(ck);
     return v[1];
@@ -6501,7 +6512,7 @@ async function mmResendOnce(id,by){
   if(!first)throw new MmError("no",`There is no deal ${id}. Nothing changed.`);
   return MMDB.lock("drive:"+id,async()=>{
     let e=await mmFresh(id);const o=e.out||{},sent=(o.txids||[]).filter(t=>t&&t.raw&&t.txid),what=o.kind==="refund"?"refund":"release";
-    const links=t=>`${mmTxLink(e,t)}${MM_EXPLORER2[e.chain]?`  ·  [second explorer](${MM_EXPLORER2[e.chain]}${t}/)`:""}`;
+    const links=t=>`${mmTxLink(e,t)}${MM_EXPLORER2[e.chain]?`  ·  [second explorer](${MM_EXPLORER2[e.chain]}${t})`:""}`;
     if(MM_TERMINAL.has(e.state))return {ok:true,title:`${id} Is Finished`,text:`It was ${e.state}.${o.txid?` ${links(o.txid)}`:""}`};
     if(!["sending","stuck"].includes(e.state)||!sent.length)throw new MmError("state",`${id} has no payout waiting for the network (it is "${e.state}"). Nothing changed and the funds are safe. \`$mm release\` or \`$mm refund\` in its ticket starts one.`);
     let gone=0,dead=0;
@@ -6987,6 +6998,8 @@ async function mmFindSol(address,sinceMs,untilSig){
     delete opts.until;
     list=await mmRpc("sol","getSignaturesForAddress",[address,opts]);
   }
+  // v69: some public servers keep no history and answer "nothing" for a wallet that did get paid: an empty list only counts when the others say the same
+  for(let i=0,n=mmRpcUrls("sol").length;n>1&&i<n&&Array.isArray(list)&&!list.length;i++)list=(await mmRpc("sol","getSignaturesForAddress",[address,opts],{start:i,one:true,timeoutMs:6000}).catch(()=>null))||[];
   const out=[];
   for(const s of Array.isArray(list)?list:[]){
     if(!s||!s.signature||s.err)continue;
@@ -7194,7 +7207,7 @@ async function mmNodeCheck(){
 //   · when: at start-up, every 30 minutes, every 5 minutes for a network with an open deal, every minute while something is wrong, and before a deal gets its address when the last look is over 10 minutes old
 //   · nobody takes payments, or nobody can be read (twice in a row): the owners are told once, and the network is not offered until it works again: no money goes in that couldn't come out
 //   · `$routes` (every network) and `$routes ltc` (every server of one)
-let MM_ROUTE_ACTS=false;                                               // false: it only looks and writes to the log
+let MM_ROUTE_ACTS=true;                                                // false: it only looks and writes to the log
 const _mmRoute=new Map(),_mmRtTx={};
 async function mmRouteTx(ck){
   if(_mmRtTx[ck])return _mmRtTx[ck];
@@ -7224,6 +7237,7 @@ async function mmRouteLook(ck){
     ?mmApiMain(ck,"/blocks/tip/height",{start:i,one:true,text:true,timeoutMs:8000}).then(v=>reads.push({url:u,name:mmHost(u),h:Number(v)||0}),e=>reads.push({url:u,name:mmHost(u),h:0,msg:why(e.message)}))
     :mmRpcAsk(u,fam==="sol"?"getSlot":"eth_blockNumber",fam==="sol"?[{commitment:"finalized"}]:[],8000).then(r=>{let h=0;try{h=r.ok?Number(BigInt(r.result)):0;}catch{}reads.push({url:u,name:r.name,h,msg:h?"":why(r.err)});}));
   const more=(MM_ELECTRUM[ck]||[]).map(([h,p])=>mmElectrum(h,p,[["blockchain.headers.subscribe",[]]],8000).then(([r])=>reads.push({name:h,owner:mmElOwner(h),h:Number(r.result&&r.result.height)||0}),e=>reads.push({name:h,owner:mmElOwner(h),h:0,msg:why(e.message)})));
+  for(const b of MM_BLOCKBOOK[ck]||[])more.push(mmWebJson(b+"/api/v2").then(j=>reads.push({name:mmHost(b),owner:mmElOwner(mmHost(b)),h:Number(j.blockbook&&j.blockbook.bestHeight)||0}),e=>reads.push({name:mmHost(b),owner:mmElOwner(mmHost(b)),h:0,msg:why(e.message)})));
   const [p]=await Promise.all([mmPushAny(ck,t.raw,t.hash,{full:true,ms:9000}),...own,...more]);
   const sends=[...p.ok.map(name=>({name,ok:true})),...p.no.map(x=>({name:x.name,ok:true})),...p.dead.map(x=>({name:x.name,ok:MM_RT_SAID.test(x.msg)&&!/<(!doctype|html)/i.test(x.msg),msg:why(x.msg)}))];
   const hs=reads.map(r=>r.h).filter(h=>h>0).sort((a,b)=>b-a),top=hs.length>2?hs[1]:hs[0]||0,slack=fam==="evm"?Math.max(5,Math.ceil(90/(ch.blockSec||2))):fam==="sol"?250:ck==="ltc"?3:2;
