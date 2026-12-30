@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v68";
+const BOT_VERSION="v68b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -6099,7 +6099,7 @@ async function mmDrive(id,opts){
     if(sent.length){
       let pending=null,failed=null;
       for(const t of sent){
-        const st=await mmOneStatus(e,t);
+        const st=await mmOneStatus(e,t).catch(err=>{if(fam!=="utxo")throw err;return "pending";});      // v68b: our Litecoin / Bitcoin node gives no answer: the payout counts as still waiting, so it goes out again through the other servers (always the same coins)
         if(st==="landed"){e=await mmFinish(id,t.txid);await mmAnnounceDone(e);return e;}
         if(st==="failed")failed=t;else if(st==="pending")pending=t;
       }
