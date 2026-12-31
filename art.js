@@ -257,12 +257,13 @@ module.exports=function studio(lib,dir){
     foot(x,`EVERY BAR IS A KONVERT CLIENT. ${n} OF THEM.`,"#aab4ca");
     return png(cv);
   }
-  const COIN_FILE={BTC:"btc",ETH:"eth",SOL:"sol",BNB:"bnb",LTC:"ltc"};
+  const COIN_FILE={BTC:"btc",ETH:"eth",SOL:"sol",BNB:"bnb",LTC:"ltc"},OWN_COIN={DOGE:["#e8c25a","#a97a17","\u00D0"]};      // (Doge's own picture is a pale dog on white: unreadable when it is small)
   async function disc(x,coin,cx,cy,r){ // a coin: its own logo, or its letters on a dark disc
     x.save();x.shadowColor="rgba(0,0,0,0.45)";x.shadowBlur=r*0.3*HD;x.shadowOffsetY=r*0.1*HD;x.fillStyle=INK;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.restore();
-    const f=COIN_FILE[coin],im=await load(f?`coins/hd/${f}.png`:/^[A-Z0-9]{2,10}$/.test(coin)?`icons/${coin}.svg`:"-").catch(()=>null);
+    const f=COIN_FILE[coin],own=OWN_COIN[coin],im=own?null:await load(f?`coins/hd/${f}.png`:/^[A-Z0-9]{2,10}$/.test(coin)?`icons/${coin}.svg`:"-").catch(()=>null);
     x.save();x.beginPath();x.arc(cx,cy,r,0,TAU);x.clip();
-    if(im)x.drawImage(im.width>=16*r?small(im,2*r,2*r):im,cx-r,cy-r,2*r,2*r);
+    if(own){const g=x.createLinearGradient(cx-r,cy-r,cx+r,cy+r);g.addColorStop(0,own[0]);g.addColorStop(1,own[1]);x.fillStyle=g;x.fillRect(cx-r,cy-r,2*r,2*r);x.strokeStyle="rgba(255,255,255,0.45)";x.lineWidth=r*0.07;x.beginPath();x.arc(cx,cy,r*0.84,0,TAU);x.stroke();text(x,own[2],r*1.18,"KxInter700",0,cx,cy+r*0.43,"#ffffff","center");}
+    else if(im)x.drawImage(im.width>=16*r?small(im,2*r,2*r):im,cx-r,cy-r,2*r,2*r);
     else{const T=fit(x,coin,r*0.62,12,"KxInter700",0,r*1.6);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.35,"#ffffff","center");}
     x.restore();
   }
@@ -416,7 +417,7 @@ module.exports=function studio(lib,dir){
     const W=1200,R=d.rows,n=Math.max(0,Math.min(10,R.length)-3),per=Math.ceil(n/2),wide=n>0&&n%2===0,FOOT=440,Y0=FOOT+24,end=n?Y0+(per+(wide?1:0))*78-12:FOOT,H=R.length?end+62:484,{cv,x}=sheet(W,H);x.fillStyle="#0a0815";x.fillRect(0,0,W,H);
     for(const [cx,cy,r,c,a] of [[W*0.5,250,620,"#7c4dff",0.40],[W,0,560,"#28d7ff",0.20],[0,H,520,"#ff4fd8",0.12]]){const g=x.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,rgba(c,a));g.addColorStop(1,rgba(c,0));x.fillStyle=g;x.fillRect(0,0,W,H);}
     drawSeal(x,"konvert-server-93",W/2,262,880,{ink:"#ffffff",disc:null,line:1.1,alpha:0.06});
-    text(x,"TOP EXCHANGERS",46,"KxWide",-1.5,44,84,"#ffffff");const pw=width(x,d.period,26,"KxInter700",3)+44;x.fillStyle="#7c4dff";rr(x,W-44-pw,42,pw,52,26);x.fill();text(x,d.period,26,"KxInter700",3,W-44-pw/2,77.4,"#ffffff","center");
+    text(x,d.title||"TOP EXCHANGERS",46,"KxWide",-1.5,44,84,"#ffffff");const pw=width(x,d.period,26,"KxInter700",3)+44;x.fillStyle="#7c4dff";rr(x,W-44-pw,42,pw,52,26);x.fill();text(x,d.period,26,"KxInter700",3,W-44-pw/2,77.4,"#ffffff","center");
     if(!R.length){text(x,"Nobody yet. The first one takes the gold.",40,"KxInter700",0,W/2,H/2+34,"#ffffff","center");return png(cv);}
     const tag=(X,Y,al)=>{const w=94;x.fillStyle="rgba(255,200,87,0.18)";rr(x,al==="center"?X-w/2:X,Y-22,w,30,15);x.fill();text(x,"OWNER",17,"KxInter700",2,al==="center"?X:X+w/2,Y-0.8,"#ffc857","center");};
     const G=392,S=344,two=(W-S-20-G)/2,at=R.length===2?[two+S+20,two]:[(W-G)/2,44,W-44-S];      // (two of them: the pair stands in the middle)
@@ -426,19 +427,184 @@ module.exports=function studio(lib,dir){
       const ar=big?56:46,ay=Y+24+faceR(ar);await face(x,r.avatar,r.name,cx,ay,ar,c);
       const dr=big?22:19;x.fillStyle="#141026";x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,dr+4,0,TAU);x.fill();x.fillStyle=c;x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,dr,0,TAU);x.fill();text(x,String(i+1),big?26:22,"KxInter700",0,cx+ar*0.86,ay+ar*0.70+(big?9.4:8),"#0b0817","center");
       const N=fit(x,r.name,big?34:30,19,"KxInter700",-0.3,w-36);text(x,N.t,N.px,"KxInter700",-0.3,cx,Y+(big?195:169),"#ffffff","center");
-      const A=fit(x,r.total,big?48:39,22,"KxWide",-1.5,w-40);text(x,A.t,A.px,"KxWide",-1.5,cx,Y+(big?251:217),c,"center");text(x,r.count,24,"KxInter600",0,cx,Y+(big?287:251),"#b9c1d4","center");if(r.owner)tag(X+14,Y+38);
+      const A=fit(x,r.total,big?48:39,22,"KxWide",-1.5,w-40);text(x,A.t,A.px,"KxWide",-1.5,cx,Y+(big?251:217),c,"center");if(r.tier)await pill(x,r.tier[0],cx-pillW(r.tier[0],19)/2,Y+(big?263:228),{px:19,tier:r.tier[1]});else text(x,r.count,24,"KxInter600",0,cx,Y+(big?287:251),"#b9c1d4","center");if(r.owner)tag(X+14,Y+38);
     }
     for(let i=3;i<n+3;i++){
       const r=R[i],q=i-3,X=q<per?44:612,Y=Y0+(q%per)*78,w=544;x.fillStyle="rgba(255,255,255,0.065)";rr(x,X,Y,w,66,18);x.fill();
       text(x,String(i+1),27,"KxInter700",0,X+34,Y+42.8,"#aab4ca","center");await face(x,r.avatar,r.name,X+88,Y+33,20,"rgba(255,255,255,0.35)");
-      const aw=width(x,r.total,29,"KxInter700",-0.3);text(x,r.total,29,"KxInter700",-0.3,X+w-20,Y+32,"#ffffff","right");text(x,r.count,20,"KxInter600",0,X+w-20,Y+54,"#aab4ca","right");
+      const aw=width(x,r.total,29,"KxInter700",-0.3);text(x,r.total,29,"KxInter700",-0.3,X+w-20,Y+(r.count?32:43.4),"#ffffff","right");if(r.count)text(x,r.count,20,"KxInter600",0,X+w-20,Y+54,"#aab4ca","right");
       const room=w-128-Math.max(aw,120)-34-(r.owner?104:0),N=fit(x,r.name,28,18,"KxInter600",0,room),nw=text(x,N.t,N.px,"KxInter600",0,X+128,Y+33+N.px*0.36,"#ffffff");if(r.owner)tag(X+128+nw+10,Y+40);
     }
-    if(n){const X=wide?44:612,Y=Y0+(wide?per:per-1)*78,w=wide?W-88:544;const g=x.createLinearGradient(X,0,X+w,0);g.addColorStop(0,"rgba(124,77,255,0.55)");g.addColorStop(1,"rgba(40,215,255,0.30)");x.fillStyle=g;rr(x,X,Y,w,66,18);x.fill();const V=fit(x,d.more,31,20,"KxWide",-1,250);text(x,V.t,V.px,"KxWide",-1,X+24,Y+33+V.px*0.35,"#ffffff");text(x,"Your place: My Stats",22,"KxInter600",0,X+w-20,Y+41,"#e3defc","right");}
+    if(n){const X=wide?44:612,Y=Y0+(wide?per:per-1)*78,w=wide?W-88:544;const g=x.createLinearGradient(X,0,X+w,0);g.addColorStop(0,"rgba(124,77,255,0.55)");g.addColorStop(1,"rgba(40,215,255,0.30)");x.fillStyle=g;rr(x,X,Y,w,66,18);x.fill();const V=fit(x,d.more,31,20,"KxWide",-1,250);text(x,V.t,V.px,"KxWide",-1,X+24,Y+33+V.px*0.35,"#ffffff");text(x,d.hint||"Your place: My Stats",22,"KxInter600",0,X+w-20,Y+41,"#e3defc","right");}
     text(x,d.note,20,"KxInter600",0,W/2,(end+H)/2+7.2,"#8f98ad","center");
     return png(cv);
   }
-  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,stamp,wordmark,small,png,font}};
+  // ── Pictures for the everyday commands (v74) ─────────────────────────────────────────────────────────────────────────────────
+  // /stats, /rank, /leaderboard, /myexchanges, /rates, /market, /fee, /convert, /estimate, /tierlist, /snapshot and the rest: one sheet, 1000 wide, made of blocks from
+  // top to bottom and exactly as tall as they need. index.js says what is on it, this only draws:
+  //   d = {seal (a person's ID, else Konvert's own colours), alert (red), head:{…}, blocks:[{t, …}], note}
+  // The bottom left corner stays empty: Discord puts its ALT mark there.
+  const PNW=1000,PM=52,PI=PNW-2*PM,UP="#2ee68a",DOWN="#ff5c74",DIM="#a9b3c9",SOFT="#c4cbdd",WHITE="#ffffff";
+  const scratch=lib.createCanvas(4,4).getContext("2d");
+  const finish=t=>FINISH[Math.max(0,Math.min(FINISH.length-1,Number(t)||0))];
+  // A piece of a tier's own metal, cut to a rounded shape
+  async function metal(x,tier,X,Y,W,H,r,k=2.1,calm=0){
+    const F=finish(tier),im=await load(`cards/${F.f}.webp`),sw=Math.min(im.width,W*k),sh=Math.min(im.height,sw*H/W),sx=(im.width-sw)*0.32,sy=(im.height-sh)*0.3;
+    x.save();rr(x,X,Y,W,H,r);x.clip();x.drawImage(im,sx,sy,sw,sh,X,Y,W,H);
+    const v=F.dark?0:Math.max(F.veil*0.75,calm);if(v){x.fillStyle=`rgba(4,3,12,${v})`;x.fillRect(X,Y,W,H);}
+    const g=x.createLinearGradient(0,Y,0,Y+H);g.addColorStop(0,"rgba(255,255,255,0.30)");g.addColorStop(0.5,"rgba(255,255,255,0.02)");g.addColorStop(1,"rgba(0,0,0,0.22)");x.fillStyle=g;x.fillRect(X,Y,W,H);x.restore();
+    x.strokeStyle=F.dark?"rgba(255,255,255,0.75)":"rgba(255,255,255,0.42)";x.lineWidth=2;rr(x,X+1,Y+1,W-2,H-2,Math.max(1,r-1));x.stroke();
+    return F;
+  }
+  // A small label in a pill. o: {tier} = in that tier's metal, {fill,ink} = plain
+  const pillW=(t,px=23,ls=2.2)=>width(scratch,t,px,"KxInter700",ls)+2*Math.round(px*0.85);
+  async function pill(x,t,X,Y,o={}){
+    const px=o.px||23,h=Math.round(px*1.74),w=pillW(t,px),b=Y+h/2+px*0.364;
+    if(o.tier!==undefined&&o.tier!==null){const F=await metal(x,o.tier,X,Y,w,h,h/2,2.1,0.42);text(x,t,px,"KxInter700",2.2,X+w/2+1,b+1,F.dark?"rgba(255,255,255,0.55)":"rgba(0,0,0,0.55)","center");text(x,t,px,"KxInter700",2.2,X+w/2,b,F.ink,"center");}
+    else{x.fillStyle=o.fill||"rgba(124,77,255,0.95)";rr(x,X,Y,w,h,h/2);x.fill();text(x,t,px,"KxInter700",2.2,X+w/2,b,o.ink||WHITE,"center");}
+    return w;
+  }
+  const tri=(x,cx,cy,w,up,c)=>{const h=w*0.82;x.fillStyle=c;x.beginPath();if(up){x.moveTo(cx-w/2,cy+h/2);x.lineTo(cx+w/2,cy+h/2);x.lineTo(cx,cy-h/2);}else{x.moveTo(cx-w/2,cy-h/2);x.lineTo(cx+w/2,cy-h/2);x.lineTo(cx,cy+h/2);}x.closePath();x.fill();};
+  const FIAT_SIGN={USD:"$",CAD:"C$",EUR:"\u20AC",GBP:"\u00A3",AUD:"A$",JPY:"\u00A5",MXN:"M$",SGD:"S$",CHF:"Fr",AED:"AED"};
+  // What stands in front of a line: a coin, a currency, a face, a number
+  async function mark(x,m,cx,cy,r){
+    if(m.coin)return disc(x,m.coin,cx,cy,r);
+    if(m.fiat){const g=x.createLinearGradient(cx-r,cy-r,cx+r,cy+r);g.addColorStop(0,"#38d996");g.addColorStop(1,"#0c7a4d");x.fillStyle=g;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.strokeStyle="rgba(255,255,255,0.35)";x.lineWidth=Math.max(1.5,r*0.05);x.beginPath();x.arc(cx,cy,r-x.lineWidth/2,0,TAU);x.stroke();const s=FIAT_SIGN[m.fiat]||m.fiat,T=fit(x,s,r*(s.length>2?0.66:s.length>1?0.86:1.16),10,"KxInter700",0,r*1.56);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.36,WHITE,"center");return;}
+    if(m.name!==undefined)return face(x,m.face||null,m.name,cx,cy,r-6,m.ring||"rgba(255,255,255,0.35)");
+    if(m.sign){x.fillStyle=m.fill||"rgba(255,255,255,0.10)";x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();const T=fit(x,m.sign,r*0.86,10,"KxInter700",0,r*1.5);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.36,m.ink||WHITE,"center");}
+  }
+  const tone=v=>v==="up"?UP:v==="down"?DOWN:v==="gold"?"#ffd15c":v==="dim"?DIM:v==="bad"?"#ff6b7a":WHITE;
+  // Words over as many lines as they need
+  function wrap(t,px,f,max,ls=0){const out=[];let l="";for(const w of String(t).split(" ")){const n=l?l+" "+w:w;if(l&&width(scratch,n,px,f,ls)>max){out.push(l);l=w;}else l=n;}if(l)out.push(l);return out;}
+  const bigFit=b=>{if(b.fit)return b.fit;let px=96,L;for(;;px-=4){L=wrap(b.text,px,"KxWide",PI,-px*0.036);if(px<=40||(L.length<=(px>=68?2:3)&&L.every(l=>width(scratch,l,px,"KxWide",-px*0.036)<=PI)))break;}return b.fit={px,L:L.slice(0,3)};};
+
+  const BLOCK={
+    // one big figure, and a second one at the right
+    hero:{h:b=>(b.sub||(b.right&&b.right.sub)?170:128),async draw(x,b,Y,P){
+      text(x,b.label,26,"KxInter700",4.5,PM+2,Y+22,SOFT);const R=b.right,rv=R?String(R.value):"",rf=R?fit(x,rv,R.px||80,34,"KxWide",-3,340):null,rw=R?width(x,rf.t,rf.px,"KxWide",-3):0;
+      if(R)text(x,R.label,26,"KxInter700",4.5,PNW-PM,Y+22,SOFT,"right");
+      const T=fit(x,b.value,104,44,"KxWide",-4,PI-(R?rw+56:0));x.save();x.shadowColor=rgba(P.a,0.42);x.shadowBlur=32*HD;text(x,T.t,T.px,"KxWide",-T.px*0.038,PM-4,Y+122,b.tone?tone(b.tone):P.g);x.restore();
+      if(R)text(x,rf.t,rf.px,"KxWide",-3,PNW-PM+1,Y+122,R.tone?tone(R.tone):WHITE,"right");
+      if(b.sub)text(x,b.sub,27,"KxInter600",0,PM+1,Y+164,DIM);if(R&&R.sub)text(x,R.sub,27,"KxInter600",0,PNW-PM,Y+164,DIM,"right");
+    }},
+    // the way to the next tier: from this tier's metal to the next one's (b.next null = the top is reached: a full track that ends in this tier's own metal)
+    bar:{h:()=>92,async draw(x,b,Y,P){
+      text(x,b.left,28,"KxInter700",0,PM+1,Y+24,WHITE);if(b.right)text(x,b.right,28,"KxInter600",0,PNW-PM,Y+24,SOFT,"right");
+      const r=23,cy=Y+68,h=24,top=b.next===null||b.next===undefined,p=top?1:Math.max(0,Math.min(1,Number(b.pct)||0)),A=PM+(top?0:2*r-4),B=PNW-PM-2*r+4,W=B-A;
+      x.fillStyle="rgba(255,255,255,0.12)";x.fillRect(A,cy-h/2,W,h);
+      if(p>0){const fw=Math.max(14,W*p);x.save();x.shadowColor=rgba(P.a,0.5);x.shadowBlur=14*HD;x.fillStyle=P.g;if(top)rr(x,A,cy-h/2,fw,h,h/2);else{x.beginPath();x.moveTo(A,cy-h/2);x.lineTo(A+fw-h/2,cy-h/2);x.arc(A+fw-h/2,cy,h/2,-TAU/4,TAU/4);x.lineTo(A,cy+h/2);x.closePath();}x.fill();x.restore();}
+      const dot=async(cx,t)=>{x.fillStyle="#0a0815";x.beginPath();x.arc(cx,cy,r+6,0,TAU);x.fill();await metal(x,t,cx-r,cy-r,2*r,2*r,r,5.5);};
+      if(!top)await dot(PM+r,b.tier);await dot(PNW-PM-r,top?b.tier:b.next);
+    }},
+    // small figures: [label, value, tone, mark]
+    cells:{h:b=>Math.ceil(b.items.length/(b.cols||3))*100-20,async draw(x,b,Y){
+      const n=b.cols||3,w=PI/n;let i=0;
+      for(const [l,v,t,m] of b.items){
+        const X=PM+(i%n)*w,y=Y+Math.floor(i/n)*100;i++;text(x,l,25,"KxInter700",2.6,X+1,y+20,DIM);
+        let vx=X;if(m){await mark(x,m,X+19,y+53,19);vx+=50;}
+        const V=fit(x,String(v),b.px||43,22,"KxInter700",-0.6,w-22-(vx-X));text(x,V.t,V.px,"KxInter700",-0.6,vx,y+68,tone(t));
+      }
+    }},
+    // lines. b.cols 1 or 2 · b.title · items: {mark, title, sub, right, rsub, rtone, dir (1/-1: an arrow before rsub), hot, no, tier}
+    rows:{h:b=>(b.titles?58:0)+Math.ceil(b.items.length/(b.cols||1))*((b.rh||84)+(b.gap===undefined?10:b.gap))-(b.gap===undefined?10:b.gap),async draw(x,b,Y,P){
+      const cols=b.cols||1,g=b.gap===undefined?10:b.gap,rh=b.rh||84,cg=24,w=(PI-(cols-1)*cg)/cols,per=Math.ceil(b.items.length/cols);let y0=Y;
+      if(b.titles){for(let c=0;c<cols;c++){const t=b.titles[c];if(t)text(x,t[0],27,"KxInter700",3.5,PM+c*(w+cg)+2,Y+26,t[1]?tone(t[1]):SOFT);}y0+=58;}
+      for(let i=0;i<b.items.length;i++){
+        const it=b.items[i];if(!it)continue;const c=Math.floor(i/per),X=PM+c*(w+cg),y=y0+(i%per)*(rh+g),mid=y+rh/2,big=rh>=78;
+        if(it.hot){const f=x.createLinearGradient(X,0,X+w,0);f.addColorStop(0,rgba(P.a,0.40));f.addColorStop(1,rgba(P.b,0.20));x.fillStyle=f;rr(x,X,y,w,rh,20);x.fill();x.strokeStyle=P.g;x.lineWidth=3;rr(x,X+1.5,y+1.5,w-3,rh-3,18.5);x.stroke();}
+        else{x.fillStyle="rgba(255,255,255,0.062)";rr(x,X,y,w,rh,20);x.fill();}
+        let L=X+22,R=X+w-22;
+        if(it.no!==undefined){const nw=Math.max(46,width(x,String(it.no),29,"KxInter700",-0.5));text(x,String(it.no),29,"KxInter700",-0.5,L+nw/2,mid+10.6,it.hot?WHITE:DIM,"center");L+=nw+16;}
+        if(it.mark){const r=b.mr||(big?27:22);await mark(x,it.mark,L+r,mid,r);L+=2*r+18;}
+        const tp=b.tp||(big?33:29),sp=b.sp||(big?24:21),two=it.sub||it.rsub,ty=two?mid-(big?4:3):mid+tp*0.36,sy=mid+(big?27:23);
+        const rw=it.right?width(x,it.right,tp,"KxInter700",-0.4):0,rs=it.rsub?width(x,it.rsub,sp,"KxInter600",0)+(it.dir?sp*0.95:0):0,room=R-L-Math.max(rw,0)-26;
+        if(it.right)text(x,it.right,tp,"KxInter700",-0.4,R,it.rsub?mid-(big?4:3):mid+tp*0.36,tone(it.rtone),"right");
+        if(it.rsub){const cc=it.dir>0?UP:it.dir<0?DOWN:DIM;text(x,it.rsub,sp,"KxInter600",0,R,sy,cc,"right");if(it.dir)tri(x,R-rs+sp*0.30,sy-sp*0.36,sp*0.58,it.dir>0,cc);}
+        const T=fit(x,it.title,tp,Math.round(tp*0.62),"KxInter700",-0.4,room);text(x,T.t,T.px,"KxInter700",-0.4,L,it.sub?ty:mid+T.px*0.36,WHITE);
+        if(it.sub){const S=fit(x,it.sub,sp,Math.round(sp*0.7),"KxInter600",0,R-L-rs-22);text(x,S.t,S.px,"KxInter600",0,L,sy,DIM);}
+      }
+    }},
+    // two sides next to each other: what goes in, what comes out. sides: [{label, mark, value, sub, chip}] · arrow
+    swap:{h:b=>(b.title?46:0)+(b.h||236),async draw(x,b,Y,P){
+      const g=b.arrow?72:24,w=(PI-g)/2,h=b.h||236;if(b.title){text(x,b.title,26,"KxInter700",4.5,PM+2,Y+22,SOFT);Y+=46;}
+      for(let i=0;i<2;i++){
+        const s=b.sides[i],X=PM+i*(w+g),hot=b.hot===undefined?i===1:b.hot===i;
+        if(hot){const f=x.createLinearGradient(X,Y,X+w,Y+h);f.addColorStop(0,rgba(P.a,0.36));f.addColorStop(1,rgba(P.b,0.18));x.fillStyle=f;}else x.fillStyle="rgba(255,255,255,0.062)";
+        rr(x,X,Y,w,h,26);x.fill();x.strokeStyle=hot?P.g:"rgba(255,255,255,0.10)";x.lineWidth=hot?3:1.5;rr(x,X+1.5,Y+1.5,w-3,h-3,24.5);x.stroke();
+        let lx=X+30;if(s.mark){await mark(x,s.mark,X+30+26,Y+56,26);lx+=68;}
+        const L=fit(x,s.label,26,17,"KxInter700",2.6,X+w-24-lx);text(x,L.t,L.px,"KxInter700",2.6,lx,Y+56+L.px*0.364,SOFT);
+        const V=fit(x,s.value,62,26,"KxWide",-2,w-56);text(x,V.t,V.px,"KxWide",-V.px*0.03,X+28,Y+(s.sub?146:160),WHITE);
+        if(s.sub){const S=fit(x,s.sub,29,18,"KxInter600",0,w-58);text(x,S.t,S.px,"KxInter600",0,X+30,Y+196,s.tone?tone(s.tone):SOFT);}
+      }
+      if(b.arrow){const cx=PNW/2,cy=Y+h/2;x.fillStyle=P.g;x.beginPath();x.arc(cx,cy,30,0,TAU);x.fill();x.strokeStyle="#0b0817";x.lineWidth=5;x.lineCap="round";x.lineJoin="round";x.beginPath();x.moveTo(cx-12,cy);x.lineTo(cx+12,cy);x.moveTo(cx+3,cy-9);x.lineTo(cx+12,cy);x.lineTo(cx+3,cy+9);x.stroke();}
+    }},
+    // label left, value right, like a receipt. items: [label, value, tone, big]
+    ledger:{h:b=>b.items.reduce((s,i)=>s+(i[3]?84:62),0)-14,async draw(x,b,Y){
+      let y=Y;for(const [l,v,t,big] of b.items){const h=big?84:62,px=big?46:32;if(y>Y){x.fillStyle="rgba(255,255,255,0.10)";x.fillRect(PM,y-10,PI,1.5);}const V=fit(x,String(v),px,20,big?"KxWide":"KxInter700",big?-1.6:-0.4,PI*0.68);text(x,l,big?30:29,"KxInter600",0,PM+1,y+(big?40:30),big?WHITE:DIM);text(x,V.t,V.px,big?"KxWide":"KxInter700",big?-1.6:-0.4,PNW-PM,y+(big?46:30),tone(t),"right");y+=h;}
+    }},
+    // the fee table: heads [3 words], items [amount, one way, the other way]
+    fees:{h:b=>52+b.items.length*76-6,async draw(x,b,Y,P){
+      const c=[PM+1,PM+PI*0.56,PM+PI*0.862];b.heads.forEach((t,i)=>text(x,t,22,"KxInter700",1.8,c[i],Y+20,SOFT,i?"center":"left"));
+      b.items.forEach((r,i)=>{const y=Y+46+i*76;x.fillStyle="rgba(255,255,255,0.062)";rr(x,PM-14,y,PI+28,66,18);x.fill();text(x,r[0],31,"KxInter700",-0.3,c[0]+8,y+44,WHITE);text(x,r[1],35,"KxWide",-1.2,c[1],y+45.6,P.g,"center");text(x,r[2],35,"KxWide",-1.2,c[2],y+45.6,P.g,"center");});
+    }},
+    // the ladder: sixteen plates, each in its own metal. items: [name, from, here]
+    tiers:{h:b=>Math.ceil(b.items.length/4)*(132+16)-16,async draw(x,b,Y,P){
+      const g=16,w=(PI-3*g)/4,h=132;
+      for(let i=0;i<b.items.length;i++){
+        const [n,a,here]=b.items[i],X=PM+(i%4)*(w+g),y=Y+Math.floor(i/4)*(h+g);
+        x.save();x.shadowColor="rgba(0,0,0,0.5)";x.shadowBlur=14*HD;x.shadowOffsetY=5*HD;x.fillStyle="#141026";rr(x,X,y,w,h,18);x.fill();x.restore();
+        const F=await metal(x,i,X,y,w,h,18,2.6),T=fit(x,n,29,17,"KxInter700",-0.2,w-36);raised(x,T.t,T.px,"KxInter700",-0.2,X+18,y+82,F);raised(x,a,24,"KxInter600",0,X+18,y+113,F,F.sub);
+        if(here){x.strokeStyle="#ffffff";x.lineWidth=5;rr(x,X-3.5,y-3.5,w+7,h+7,21);x.stroke();const pw=pillW("YOU",19);await pill(x,"YOU",X+w-pw-12,y+12,{px:19,fill:"#ffffff",ink:"#0b0817"});}
+      }
+    }},
+    // one bar for each day or month. items: [letter, amount]
+    days:{h:()=>118,async draw(x,b,Y,P){
+      const n=b.items.length,mx=Math.max(1,...b.items.map(m=>m[1])),gap=n>20?6:12,bw=(PI+gap)/n,by=Y+84;b.items.forEach(([l,v],i)=>{const h=v>0?Math.max(7,78*Math.sqrt(v/mx)):3,X=PM+i*bw,last=i===n-1;x.fillStyle=v>0?(last?WHITE:P.g):"rgba(255,255,255,0.14)";rr(x,X,by-h,bw-gap,h,Math.min(5,h/2));x.fill();if(l)text(x,l,21,"KxInter700",0.6,X+(bw-gap)/2,by+30,last?WHITE:"#8f98ad","center");});
+    }},
+    // a few big words, like a prize
+    big:{h:b=>{const {px,L}=bigFit(b);return 40+L.length*Math.round(px*1.08)-Math.round(px*0.2);},async draw(x,b,Y,P){
+      const {px,L}=bigFit(b);text(x,b.label,26,"KxInter700",4.5,PM+2,Y+22,SOFT);
+      L.forEach((l,i)=>{const T=fit(x,l,px,28,"KxWide",-px*0.036,PI);x.save();x.shadowColor=rgba(P.a,0.42);x.shadowBlur=30*HD;text(x,T.t,T.px,"KxWide",-T.px*0.036,PM-3,Y+40+px*0.80+i*Math.round(px*1.08),P.g);x.restore();});
+    }},
+    // a sentence
+    say:{h:b=>(b.lines||(b.lines=wrap(b.text,b.px||31,"KxInter600",PI))).length*Math.round((b.px||31)*1.42)-8,async draw(x,b,Y){const px=b.px||31,lh=Math.round(px*1.42);b.lines.forEach((l,i)=>text(x,l,px,"KxInter600",0,b.center?PNW/2:PM+1,Y+px*0.78+i*lh,b.tone?tone(b.tone):SOFT,b.center?"center":"left"));}},
+  };
+  // The head: a person (face, tier or kind, name, a line, their seal) or a title with a pill
+  const HEADP=214,HEADT=112;
+  async function panelHead(x,h,d,P,k){
+    if(h.name!==undefined){
+      const cy=48+HEADP/2-20,r=68,L=PM+2*faceR(r)+30,mr=84,mx=PNW-PM-mr*1.045,max=mx-mr*1.045-24-L;
+      await face(x,h.face||null,h.name,PM+faceR(r),cy,r,angled(x,PM+faceR(r),cy,P.a,P.b));
+      let cx=L;const chips=(h.chips||[]).slice(0,2),top=cy-(h.sub?74:56);
+      for(const c of chips)cx+=await pill(x,c.t,cx,top,{...c,px:c.px||22})+10;
+      const base=top+(chips.length?38+56:58),N=fit(x,h.name,56,30,"KxInter700",-1,max);text(x,N.t,N.px,"KxInter700",-1,L-2,base,WHITE);
+      if(h.sub){const S=fit(x,h.sub,27,18,"KxInter600",0,max);text(x,S.t,S.px,"KxInter600",0,L,base+42,SOFT);}
+      medal(x,d.seal,mx,cy,mr,k);return;
+    }
+    const kh=50,kw=kh*k.width/k.height;x.drawImage(small(k,kw,kh),PM,46,kw,kh);
+    const pw=h.pill?pillW(h.pill,24):0,T=fit(x,h.title,44,26,"KxWide",-1.4,PI-kw-22-(pw?pw+24:0));text(x,T.t,T.px,"KxWide",-1.4,PM+kw+22,46+kh/2+T.px*0.36,WHITE);
+    if(h.pill)await pill(x,h.pill,PNW-PM-pw,46+kh/2-21,{px:24,fill:h.pillTone==="up"?"rgba(46,230,138,0.20)":h.pillTone==="down"?"rgba(255,92,116,0.22)":"rgba(124,77,255,0.95)",ink:h.pillTone?tone(h.pillTone):WHITE});
+  }
+  async function panel(d){
+    const k=await load("brand/k.png"),H0=d.head.name!==undefined?48+HEADP:48+HEADT-24,GAP=34;let H=H0;const at=[];
+    for(const b of d.blocks||[]){const B=BLOCK[b.t];if(!B)throw new Error(`no block ${b.t}`);at.push([B,b,H]);H+=B.h(b)+(b.after===undefined?GAP:b.after);}
+    H+=54;const {cv,x}=sheet(PNW,Math.round(H));let P;
+    if(d.seal&&!d.alert){const s=night(x,PNW,H,d.seal,PNW-PM-88,142,{glow:0.44,lines:0.065});P={a:s.ink[1],b:s.ink[2]};}
+    else{
+      const c=d.alert?[["#ff3d57",0.34],["#7c1030",0.30],["#ff7a3d",0.10]]:[["#7c4dff",0.42],["#28d7ff",0.18],["#ff4fd8",0.13]];x.fillStyle="#0a0815";x.fillRect(0,0,PNW,H);
+      for(const [i,[cx,cy,r]] of [[PNW*0.62,40,720],[PNW,H*0.62,560],[0,H,520]].entries()){const g=x.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,rgba(c[i][0],c[i][1]));g.addColorStop(1,rgba(c[i][0],0));x.fillStyle=g;x.fillRect(0,0,PNW,H);}
+      drawSeal(x,"konvert-server-93",PNW*0.72,Math.min(H*0.4,320),760,{ink:"#ffffff",disc:null,line:1.1,alpha:0.055});P=d.alert?{a:"#ff5c74",b:"#ff9a5c"}:{a:"#9a6bff",b:"#38d0ff"};
+    }
+    P.g=x.createLinearGradient(PM,0,PNW-PM,0);P.g.addColorStop(0,P.a);P.g.addColorStop(1,P.b);
+    await panelHead(x,d.head,d.seal?d:{...d,seal:"konvert-server-93"},P,k);
+    for(const [B,b,Y] of at)await B.draw(x,b,Y,P);
+    // the last line: a note in the middle, the name at the right on a person's picture (the left corner stays free)
+    if(d.note){const N=fit(x,d.note,23,16,"KxInter600",0,PNW-2*158);text(x,N.t,N.px,"KxInter600",0,PNW/2,H-31,"#98a2b8","center");}
+    if(d.head.name!==undefined){const wh=19;wordmark(x,PNW-PM-wordW(wh),H-31-wh*0.93,wh,"rgba(255,255,255,0.42)");}
+    return png(cv);
+  }
+
+  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,panel,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,stamp,wordmark,small,png,font}};
 };
 module.exports.sealSpec=sealSpec;
 
@@ -449,7 +615,7 @@ module.exports.sealSpec=sealSpec;
   const wt=require("worker_threads");
   if(!wt.isMainThread&&wt.workerData&&wt.workerData.kxArt){
     let st=null,line=Promise.resolve();
-    const JOBS=new Set(["cardFront","cardBack","badge","exStats","exBoard","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
+    const JOBS=new Set(["cardFront","cardBack","badge","exStats","exBoard","panel","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
     wt.parentPort.on("message",m=>{line=line.then(async()=>{
       try{
         if(!JOBS.has(m.fn))throw new Error("no such picture");

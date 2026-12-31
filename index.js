@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v73";
+const BOT_VERSION="v74";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -387,19 +387,6 @@ function methodLabel(id){
   if(!raw||INTERNAL_METHODS.includes(raw))return "Unknown";
   return raw.charAt(0).toUpperCase()+raw.slice(1).replace(/_/g," ");
 }
-// The most used payment method or coin among some trades, as {name,n}, or null when the trades do not say. A staff adjustment is not a payment method, so it can never be the top one.
-function topOf(list,kind){
-  const c={};
-  for(const t of list||[]){
-    if(!t)continue;
-    const k=kind==="coin"?t.coin:(t.method&&!INTERNAL_METHODS.includes(t.method)?t.method:null);
-    if(k)c[k]=(c[k]||0)+1;
-  }
-  const e=Object.entries(c).sort((a,b)=>b[1]-a[1])[0];
-  return e?{name:kind==="coin"?String(e[0]):methodLabel(e[0]),n:e[1]}:null;
-}
-const noTop=list=>(list&&list.length)?"Unknown":"\u2014";      // there are exchanges but they do not say: "Unknown". No exchanges at all: a dash
-
 // ── Several payment methods on one ticket ────────────────────────────────────────────────────────────────────
 // A client can open one ticket for up to MAX_TICKET_METHODS payment methods ("Cash App or Venmo"). Exchangers for ANY of them can see and claim it, and
 // the exchanger who claims it fixes the method the deal is done in. Until then ticket.methods lists what it accepts (ticket.method is the first of them).
@@ -13465,7 +13452,6 @@ function isExchanger(member){
     allRoles.some(r=>member.roles.cache.has(r));
 }
 function calcFeeWithTag(usd,dir,isVip,hasTag){const base=calcFee(usd,dir,isVip);if(hasTag)return Math.max(base-(usd*0.002),CONFIG.MIN_FEE);return base;}
-const base=title=>new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle(title).setTimestamp();
 
 // == Compact embeds ==============================================
 // Calculators and guides are one slim, wide card: no big logo image, no title line, and short columns that sit side by side on a phone.
@@ -14880,18 +14866,6 @@ async function healBackupPosts(guild){
   return fixed;
 }
 const confirmRow=()=>new ActionRowBuilder().addComponents(kBtn("btn_confirm_ticket","Confirm & Open Ticket",ButtonStyle.Success),kBtn("btn_cancel_ticket","Cancel",ButtonStyle.Secondary));
-function howtoEmbed(){
-  return kEmbed("How To").setTitle("How to Use Konvert").setThumbnail(IMG.LOGO)
-    .setDescription([kHero("Your first exchange, step by step"),kNote("Every step happens in your own private ticket."),"\u200b"].join("\n"))
-    .addFields(
-      {name:"1 · Check the price",value:"Type `$BTC`, `$ETH` or any coin in chat for the live price.",inline:false},
-      {name:"2 · Work out the fee",value:`Press **Calculate Fee** or type \`$fee 250\`. Fees are 5% – 10%, with a $${CONFIG.MIN_FEE} minimum fee and a $${CONFIG.MIN_AMOUNT} minimum amount.`,inline:false},
-      {name:"3 · Open a ticket",value:TICKET_ONE?"Press **Exchange Now**, pick your payment method and fill in the details. Your private ticket opens straight away. Need another method later? Press **Add Method** inside it.":"Press **Exchange Now** and pick your payment methods. Pick more than one and every matching exchanger is pinged at once, so you're claimed faster. Fill in the details and your private ticket opens straight away.",inline:false},
-      {name:"4 · Built-in middleman",value:"Your exchanger's go-first limit is in their name (like **Up To $50**). Above it, Konvert's built-in middleman bot holds the crypto inside your ticket, so nobody has to go first. Ask for it any time with `$mm`.",inline:false},
-      {name:"5 · Send and confirm",value:"Send only what your ticket tells you to and share proof. Once it's confirmed, you get your crypto or payment.",inline:false},
-      {name:"Stay Safe",value:"Staff never DM you first. Anyone who does is an impersonator. Keep everything inside your ticket.",inline:false},
-    ).setFooter(kFoot("Questions? Ask in your ticket"));
-}
 function supportEmbed(){
   return kEmbed("Support").setTitle("Support").setThumbnail(IMG.LOGO)
     .setDescription([
@@ -14975,7 +14949,7 @@ const PUBLIC_POSTS=[
   {kind:"rules",cmd:"postrules",titles:["Server Rules"],ok:m=>Object.keys(MM_EMO).length>0||!/<a?:\w+:\d+>/.test(String(m.embeds[0].description||"")),make:()=>({content:null,embeds:[buildRulesEmbed()],components:[]}),
     after:async(sent,ch)=>{await dbSet(RULES_KEY,{messageId:sent.id,channelId:ch.id,at:Date.now()}).catch(()=>{});}},
   // the live leaderboard: the bot's own is kept fresh by updateLiveLeaderboard; one the old account posted is swapped and becomes the live one
-  {kind:"leaderboard",cmd:"postleaderboard",titles:["Top Exchange Clients"],mineSkip:true,ok:m=>/updates live/i.test(String((m.embeds[0].footer&&m.embeds[0].footer.text)||"")),make:async(m,g)=>({embeds:[await buildLiveLeaderboardEmbed(g)]}),
+  {kind:"leaderboard",cmd:"postleaderboard",titles:["Top Exchange Clients"],mineSkip:true,ok:m=>/updates live/i.test(String((m.embeds[0].footer&&m.embeds[0].footer.text)||"")),make:async(m,g)=>{const {plain,key,...p}=await clientBoardPayload(g,{live:true});_liveLbKey=key;return p;},
     after:async(sent,ch)=>{state.liveLbMessageId=sent.id;state.liveLbChannelId=ch.id;await saveLiveLb();}},
   // the posted guide (/postguide with no topic): its first card opens with "How Konvert works"
   {kind:"guide",cmd:"postguide",match:e=>!e.title&&/^##\s*How Konvert works/.test(String(e.description||"")),ok:()=>true,make:(m,g)=>({embeds:guideOverview({guild:g,exchange:CONFIG.EXCHANGE_CHANNEL,support:SUPPORT_CH},null)})},
@@ -15117,31 +15091,23 @@ function step2Embed(method,opts){
 
 const RATES_CHANNEL_ID=process.env.RATES_CHANNEL_ID||null;
 
-async function buildRatesEmbed(){
-  const ids=RATE_COINS.map(c=>GECKO[c]).join(",");
-  const [qs,fxr]=await Promise.all([
-    quoteMany(RATE_COINS,6500).catch(()=>({})),
-    fxRate("USD","CAD").catch(()=>null),
-  ]);
-  // v35: CAD per USD is Google's rate. Only when no currency source answers are CoinGecko's own CAD prices used (as before); with neither, the CAD column is left out rather than made up.
-  const cadP=fxr?{}:await _getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=cad`,_cgHeaders()).catch(()=>({}));
-  let cadPer=fxr?fxr.rate:null;
-  if(!cadPer)for(const c of RATE_COINS){const x=cadP[GECKO[c]]&&cadP[GECKO[c]].cad,u=qs[c]&&qs[c].usd;if(x>0&&u>0){cadPer=x/u;break;}}
-  const px=n=>n>=0.01?Number(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):fmtPrice(n);
-  const anyLive=RATE_COINS.some(c=>!STABLE.has(c)&&qs[c]);      // the two stablecoins alone would make a panel that looks live when nothing is
-  const lines=!anyLive?"":RATE_COINS.map(coin=>{
-    const q=qs[coin];
-    if(!q)return null;
-    const ch=q.change||0,g=cadP[GECKO[coin]],cadNum=!fxr&&g&&g.cad>0?g.cad:cadPer?q.usd*cadPer:null;
-    return `\`${coin.padEnd(5)}\` **$${px(q.usd)}**${cadNum!=null?`  ·  CA$${px(cadNum)}`:""}  ·  ${ch>=0?"▲":"▼"} ${ch.toFixed(2)}%`;
-  }).filter(Boolean).join("\n");
-  const now=new Date(),next=new Date(now.getTime()+30*60*1000);
-  return kEmbed().setTitle(`Live Rates`).setThumbnail(IMG.LOGO)
-    .setDescription((lines||"Unable to fetch rates right now.")+"\n\u200b")
-    .addFields({name:`Exchange`,value:`Open a ticket in <#${CONFIG.EXCHANGE_CHANNEL}>`,inline:true},{name:`Tip`,value:"Type **$BTC**, **$ETH** etc. for live price",inline:true})
-    .setImage(IMG.BANNER).setFooter(kFoot(`Updates every 30 min  ·  Next: ${next.toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"})}`)).setTimestamp();
+// The coins on the panel with their price in US and Canadian dollars and the change of the last 24 hours, or null when no price came in
+async function ratesFacts(){
+  const [qs,fxr]=await Promise.all([quoteMany(PIC_COINS,6500).catch(()=>({})),fxRate("USD","CAD").catch(()=>null)]);
+  if(!PIC_COINS.some(c=>!STABLE.has(c)&&qs[c]))return null;      // the two stablecoins alone would make a panel that looks live when nothing is
+  // v35: CAD per USD is Google's rate. Only when no currency source answers are CoinGecko's own CAD prices used (as before); with neither, the CAD side is left out rather than made up.
+  const cadP=fxr?{}:await _getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${PIC_COINS.map(c=>GECKO[c]).join(",")}&vs_currencies=cad`,_cgHeaders()).catch(()=>({}));
+  let cad=fxr?fxr.rate:null;
+  if(!cad)for(const c of PIC_COINS){const x=cadP[GECKO[c]]&&cadP[GECKO[c]].cad,u=qs[c]&&qs[c].usd;if(x>0&&u>0){cad=x/u;break;}}
+  return {cad,rows:PIC_COINS.map(coin=>{const q=qs[coin],g=cadP[GECKO[coin]];return q?{coin,usd:q.usd,cad:!fxr&&g&&g.cad>0?g.cad:cad?q.usd*cad:null,change:typeof q.change==="number"&&Number.isFinite(q.change)?q.change:null}:null;}).filter(Boolean)};
+}
+async function buildRatesEmbed(f){
+  if(f===undefined)f=await ratesFacts();
+  const ch=n=>n===null?"":`  ·  ${n>=0?"▲":"▼"} ${Math.abs(n).toFixed(2)}%`;
+  return kEmbed("Rates").setTitle("Live Rates").setDescription(f?f.rows.map(r=>`\`${r.coin.padEnd(5)}\` **$${_px(r.usd)}**${r.cad!==null?`  ·  CA$${_px(r.cad)}`:""}${ch(r.change)}`).join("\n"):"Unable to fetch rates right now.").setTimestamp();
 }
 
+const mineCard=(lines,tone)=>kEmbed("Mine",tone).setDescription(lines.filter(Boolean).join("\n"));
 function buildMineGrid(userId,game){
   const rows=[];
   for(let r=0;r<5;r++){
@@ -15188,15 +15154,18 @@ async function endGiveaway(guild,channel){
   state.lastGiveaway={prize,entrants:[...entrants],numWinners,channelId};
   const arr=[...entrants];
   if(!arr.length){
-    await channel.send({embeds:[new EmbedBuilder().setColor(0xef4444).setTitle("Giveaway Over").setDescription(`Prize: **${prize}**\n\nNo one entered.`).setTimestamp()]}).catch(()=>{});
+    await channel.send({content:`The giveaway for **${String(prize).slice(0,200)}** is over. Nobody entered.`,allowedMentions:{parse:[]}}).catch(()=>{});
+    await giveClose(guild,channelId,messageId,0);
     return;
   }
   const winners=[];const pool=[...arr];
   while(winners.length<Math.min(numWinners,pool.length)){const idx=Math.floor(Math.random()*pool.length);winners.push(pool.splice(idx,1)[0]);}
-  const wMentions=winners.map(id=>`<@${id}>`).join(", ");
-  await channel.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Giveaway",iconURL:IMG.LOGO}).setTitle("Giveaway Ended!").setDescription(`**Prize:** ${prize}\n\n**Winner${winners.length>1?"s":""}:** ${wMentions}\n\nCongratulations! Staff will reach out.`).addFields({name:"Total Entries",value:`**${arr.length}**`,inline:true}).setImage(IMG.BANNER).setTimestamp()]}).catch(()=>{});
-  try{const gc=guild.channels.cache.get(channelId);if(gc){const gm=await gc.messages.fetch(messageId).catch(()=>null);if(gm){const dr=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("btn_giveaway_enter").setLabel("Giveaway Ended").setStyle(ButtonStyle.Secondary).setDisabled(true));await gm.edit({components:[dr]}).catch(()=>{});}}}
-  catch{}
+  await picSend(x=>channel.send(x),await givenPayload(guild,prize,winners,arr.length),priceCanAttach(channel)).catch(()=>{});
+  await giveClose(guild,channelId,messageId,arr.length);
+}
+// The post of a giveaway that is over: its button is off, and the line under it says so
+async function giveClose(guild,channelId,messageId,n){
+  try{const gc=guild.channels.cache.get(channelId),gm=gc?await gc.messages.fetch(messageId).catch(()=>null):null;if(gm)await gm.edit({content:`Ended  ·  **${_int(n)}** ${n===1?"person":"people"} took part`,components:[kRow(kBtn("btn_giveaway_enter","Giveaway Ended",ButtonStyle.Secondary).setDisabled(true))]});}catch{}
 }
 
 // ── v61: the "Exchange Complete" post is a picture ─────────────────────────────────────────────────────────────────────────────
@@ -16112,6 +16081,366 @@ async function boardTick(guild,{force=false}={}){
   finally{_boardBusy=false;}
 }
 
+// ═══ v74: every answer with numbers in it is a picture ═══════════════════════════════════════════════════════════════════════════
+// /stats, /rank, /leaderboard, /myexchanges, /rates, /market, /fee, /convert, /estimate, /tierlist, /howto, the owners' /snapshot, /volume, /serverinfo, /clientinfo,
+// /receipt, /passes and promo lists, price alerts, payment steps, giveaways: one look, drawn by art.js ("panel": a head and a few blocks). Every picture travels with
+// `plain`, the same facts as a small card: that one goes out when the picture can't be drawn or posted. What people press or copy (channels, addresses) is never only
+// in a picture. All of it only reads the records.
+const _MO=_MONTH.map(m=>m.slice(0,3)),picDay=ms=>{const p=bizParts(ms);return `${_MO[p.m-1]} ${p.d}, ${p.y}`;};
+const picClock=ms=>{const p=bizParts(ms);return `${p.h%12||12}:${String(p.mi).padStart(2,"0")} ${p.h<12?"AM":"PM"} ET`;};
+const _monWord=s=>s?s[0]+s.slice(1).toLowerCase():"";                        // "AUG 2026" as it reads in a sentence
+const _int=n=>Number(n||0).toLocaleString("en-US"),kRow=(...b)=>new ActionRowBuilder().addComponents(...b.filter(Boolean));
+const kStart=g=>g&&CONFIG.EXCHANGE_CHANNEL?kLink("Start Exchange",`https://discord.com/channels/${g.id}/${CONFIG.EXCHANGE_CHANNEL}`):null;
+// o: {file, area, title, text} for the small card and the picture's description (alt: another text for that one) · {rows, content, mentions, embed, tone, fn} when needed · off: no picture this time
+async function pic(d,o){
+  const extra={components:(o.rows||[]).filter(r=>r&&r.components&&r.components.length),allowedMentions:o.mentions||{parse:[]},...(o.content===undefined?{}:{content:o.content})};
+  const plain={...extra,embeds:[o.embed||kEmbed(o.area,o.tone).setTitle(o.title).setDescription(String(o.text||"").slice(0,4000)||"\u200b")],files:[]};
+  const b=o.off?null:await art(o.fn||"panel",d);
+  if(!b)return plain;
+  const alt=`${o.title}. ${o.alt||o.text||""}`.replace(/[*`]/g,"").replace(/\s*\n+\s*/g,". ").replace(/([.!?])\.(?=\s|$)/g,"$1").slice(0,1000);      // (read out loud to people who can't see the picture)
+  return {...extra,embeds:[],files:[{attachment:b,name:`konvert-${o.file}.png`,description:alt}],plain};
+}
+// Sends it with `send`. can === false (no permission for files here), or Discord doesn't take the picture: the small card
+async function picSend(send,p,can){
+  const {plain,key,...m}=p;
+  if(!plain)return send(m);
+  if(can===false)return send(plain);
+  try{return await send(m);}catch(e){console.log(`[pic] ${m.files[0].name} was not sent, the small card is: ${String(e&&e.message||e).slice(0,140)}`);return send(plain);}
+}
+const picCan=i=>i&&i.appPermissions&&typeof i.appPermissions.has==="function"?i.appPermissions.has(PermissionFlagsBits.AttachFiles):undefined;
+
+// ── A client ──
+async function clientFacts(guild,user){
+  const c=await cardFacts(guild,user),member=guild?await exMember(guild,user.id):null,vol=getUserVolume(user.id);
+  const mine=bizRows().map(r=>r[1]).filter(t=>t.userId===user.id&&realDone(t)).sort((a,b)=>(Number(b.completedAt)||0)-(Number(a.completedAt)||0));
+  return {...c,vol,member,mine,level:tierLevel(vol),label:getTier(vol).label,avg:c.count?vol/c.count:0,big:mine.length?Math.max(...mine.map(bizAmt)):0,last:mine.length?Number(mine[0].completedAt)||0:0,vip:isVipVolume(vol),face:await faceBuf(member||user)};
+}
+const clientHead=(f,chips)=>({name:f.name,face:f.face,sub:[f.no?`Client no. ${f.no}`:"",f.since?`${f.no?"since":"Here since"} ${_monWord(f.since)}`:""].filter(Boolean).join("  \u00B7  "),chips:chips||[{t:f.label.toUpperCase(),tier:f.level},...(f.vip?[{t:"VIP",fill:"rgba(255,255,255,0.16)"}]:[])]});
+const tierBar=f=>({t:"bar",tier:f.level,next:f.next?f.level+1:null,pct:f.next?f.next.pct:1,left:f.tierName,right:f.next?`${f.next.left} to ${f.next.name}`:"Top tier reached"});
+const _cells=(items,cols)=>{const a=items.filter(c=>c&&c[1]!==null&&c[1]!==undefined&&c[1]!=="");return a.length?{t:"cells",cols:cols||(a.length===2||a.length===4?2:3),items:a}:null;};
+const clientRow=uid=>kRow(kBtn("kx_lb__a","Leaderboard",ButtonStyle.Secondary),kBtn("kx_st__me","My Stats",ButtonStyle.Secondary),uid&&exchangerRecord(uid).n?kBtn(`kx_exu__${uid}`,"As An Exchanger",ButtonStyle.Secondary):null);      // (somebody who also exchanges for others: one button away)
+// /stats · owner: what /clientinfo adds (fees, open tickets, when they came, blacklisted)
+async function statsPayload(guild,user,{self=false,owner=false}={}){
+  const f=await clientFacts(guild,user),some=f.vol>0&&f.count>0,all=bizRows().map(r=>r[1]).filter(t=>t.userId===user.id),ban=owner&&!!(load("blacklist")||{})[user.id];
+  const cells=[["EXCHANGES",_int(f.count)],[owner?"FEES PAID":"AVERAGE",owner?fmtUSD(f.mine.reduce((s,t)=>s+(ticketFee(t)||0),0)):f.count>1?fmtUSD(f.avg):null],["BIGGEST",f.mine.length>1||(owner&&f.big)?fmtUSD(f.big):null],["TOP METHOD",f.method],["TOP COIN",f.coin,null,{coin:f.coin}],["LAST ONE",f.last?picDay(f.last):null]];
+  if(owner)cells.push(["OPEN TICKETS",_int(all.filter(t=>t.status==="open").length)],["JOINED",f.member?(f.member.joinedTimestamp?picDay(f.member.joinedTimestamp):null):"Not here now"],["ACCOUNT MADE",user.createdTimestamp?picDay(user.createdTimestamp):null]);
+  const right=f.rank&&some?{label:"RANK",value:`#${_int(f.rank)}`,sub:`of ${_int(f.of)}`}:{label:"EXCHANGES",value:_int(f.count)};
+  const none=self?"Your first exchange starts your stats, your member card and your rank.":"No finished exchange yet.";
+  const text=[`**${f.label}**${f.vip?"  \u00B7  VIP":""}${ban?"  \u00B7  **BLACKLISTED**":""}  \u00B7  ${f.next?`${f.next.left} to ${f.next.name}`:"top tier reached"}`,
+    some?`**${f.volume}** exchanged in **${_exN(f.count)}**${f.rank?`  \u00B7  rank **#${f.rank}** of ${f.of}`:""}`:none,
+    some?cells.slice(1).filter(c=>c[1]).map(([l,v])=>`${l[0]}${l.slice(1).toLowerCase()} ${v}`).join("  \u00B7  "):""].filter(Boolean).join("\n");
+  return pic({seal:user.id,alert:ban||undefined,head:clientHead(f,ban?[{t:"BLACKLISTED",fill:"#ff3d57"},{t:f.label.toUpperCase(),tier:f.level}]:null),note:f.vip&&!ban?"VIP: 0.75% off every fee":null,
+    blocks:[{t:"hero",label:"EXCHANGED",value:f.volume,right},tierBar(f),some||owner?_cells(cells):{t:"say",text:none}].filter(Boolean)},
+    {file:owner?"client":"stats",area:owner?"Client":"Stats",title:f.name,text,rows:owner?[]:[clientRow(user.id)],...(owner?{content:`<@${user.id}>  \u00B7  \`${user.id}\``}:{})});
+}
+// /stats of somebody who never exchanged as a client but does exchange for clients: their numbers as an exchanger, not an empty card
+async function statsFor(guild,user,o={}){
+  const f=!(getUserVolume(user.id)>0)&&exchangerRecord(user.id).n?await exFacts(guild,user):null;
+  return f?exStatsPayload(guild,user,f):statsPayload(guild,user,o);
+}
+// /rank: the place, and who stands right above and below
+async function rankPayload(guild,user,{self=false}={}){
+  const R=Object.entries(buildLeaderboardVolumes()).sort((a,b)=>b[1]-a[1]),i=R.findIndex(([u])=>u===user.id);
+  if(i<0)return statsPayload(guild,user,{self});
+  const f=await clientFacts(guild,user),from=Math.max(0,Math.min(i-1,R.length-3)),near=R.slice(from,from+3),up=i>0?R[i-1][1]-R[i][1]+0.01:0;
+  const items=await Promise.all(near.map(async([u,v],k)=>{const m=await exMember(guild,u),name=u===user.id?f.name:await xcName(guild,u,"Former member");return {no:from+k+1,mark:{name,face:u===user.id?f.face:await faceBuf(m)},title:name,sub:tierWord(getTier(v)),right:lbMoney(v),...(u===user.id?{hot:1}:{})};}));
+  const pct=R.length>=20?`Top ${Math.max(1,Math.ceil((i+1)/R.length*100))}%`:undefined,note=i>0?`${_usd2(up)} more takes place ${i}`:"First place. Nobody exchanged more.";
+  return pic({seal:user.id,head:clientHead(f),note,blocks:[{t:"hero",label:"RANK",value:`#${_int(i+1)}`,sub:`of ${_int(R.length)} clients`,right:{label:"EXCHANGED",value:lbMoney(R[i][1]),px:64,sub:pct}},{t:"rows",items}]},
+    {file:"rank",area:"Rank",title:f.name,text:[`**#${i+1}** of ${R.length} clients${pct?`  \u00B7  ${pct.toLowerCase()}`:""}  \u00B7  **${lbMoney(R[i][1])}**`,...items.map(x=>`${x.no}. ${x.hot?`**${x.title}**`:x.title}  \u00B7  ${x.right}`),note].join("\n"),rows:[kRow(kBtn("kx_lb__a","Leaderboard",ButtonStyle.Secondary),kBtn("kx_rk__me","My Rank",ButtonStyle.Secondary))]});
+}
+// /myexchanges: the latest ones, only for the person who asks
+const HIST_N=6;
+async function historyPayload(guild,user){
+  const f=await clientFacts(guild,user);if(!f.mine.length)return statsPayload(guild,user,{self:true});
+  const items=f.mine.slice(0,HIST_N).map(t=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{sign:String(s.paid||"?")[0].toUpperCase()},title:`${s.paid} \u2192 ${s.got}`,sub:t.completedAt?picDay(Number(t.completedAt)):"Earlier",right:fmtUSD(bizAmt(t))};});
+  const note=f.mine.length>HIST_N?`The latest ${HIST_N} of ${f.mine.length}`:null;
+  return pic({seal:user.id,head:clientHead(f),note,blocks:[{t:"hero",label:"EXCHANGED",value:f.volume,right:{label:"EXCHANGES",value:_int(f.count)}},{t:"rows",items}]},
+    {file:"exchanges",area:"My Exchanges",title:`${f.volume} in ${_exN(f.count)}`,text:[...items.map(x=>`**${x.title}**  \u00B7  ${x.right}  \u00B7  ${x.sub}`),note?kNote(note):""].filter(Boolean).join("\n")});
+}
+// The client leaderboard: /leaderboard, and the live post. known: what the live post shows already (nothing new: null, so nothing is drawn or sent)
+async function clientBoardPayload(guild,{live=false,known=null}={}){
+  const all=Object.entries(buildLeaderboardVolumes()).sort((a,b)=>b[1]-a[1]),top=all.slice(0,10);
+  const rows=await Promise.all(top.map(async([id,v])=>({id,name:await xcName(guild,id,"Former member"),avatar:await faceBuf(await exMember(guild,id)),total:lbMoney(v),count:"",tier:[tierWord(getTier(v)).toUpperCase(),tierLevel(v)]})));
+  const key=JSON.stringify([all.length,...rows.map(r=>[r.id,r.name,r.total,r.tier[1],r.avatar?r.avatar.length:0])]);
+  if(known&&known===key)return null;
+  const p=await pic({title:"TOP CLIENTS",period:"ALL TIME",note:live?"Updates after every exchange.":"Every finished exchange counts.",hint:"Your place: My Rank",rows,more:all.length>10?`+${_int(all.length-10)} more`:`${_int(all.length)} ${all.length===1?"client":"clients"}`},
+    {fn:"exBoard",file:"top-clients",area:"Leaderboard",title:"Top clients",text:rows.map((r,i)=>`${i+1}. ${r.name} ${r.total}`).join("\n")||"Nobody yet.",embed:await buildLbEmbed(guild,{live}),rows:[kRow(kBtn("kx_rk__me","My Rank",ButtonStyle.Secondary))]});
+  return {...p,key};
+}
+
+// ── Prices ──
+const PIC_COINS=RATE_COINS.filter(c=>c!=="MATIC"&&c!=="FTM");      // (the same two coins under their old tickers: MATIC is POL now, FTM is S)
+const _px=n=>n>=1?Number(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):fmtPrice(n);
+const _dir=ch=>ch===null||ch===undefined||Math.abs(ch)<0.005?0:ch>0?1:-1;
+async function ratesPayload(guild,{live=false}={}){
+  const f=await ratesFacts();if(!f)return null;
+  const items=f.rows.map(r=>({mark:{coin:r.coin},title:r.coin,...(r.cad?{sub:`CA$${_px(r.cad)}`}:{}),right:`$${_px(r.usd)}`,...(r.change===null?{}:{rsub:`${Math.abs(r.change).toFixed(2)}%`,dir:_dir(r.change)})}));
+  if(f.cad&&items.length%2)items.push({mark:{fiat:"CAD"},title:"1 USD",right:`CA$${f.cad.toFixed(3)}`});
+  return pic({head:{title:"LIVE RATES",pill:picClock(Date.now())},note:live?"Updates every 30 minutes":"Any other coin: type $ and its name, like $XMR",blocks:[{t:"rows",cols:2,rh:80,items}]},
+    {file:"rates",area:"Rates",title:"Live Rates",text:f.rows.map(r=>`${r.coin} $${_px(r.usd)}`).join(", "),embed:await buildRatesEmbed(f),rows:[kRow(live?null:kBtn("btn_refresh_rates","Refresh",ButtonStyle.Secondary),kStart(guild))]});
+}
+async function marketPayload(guild){
+  const qs=await quoteMany(PIC_COINS,8000),rows=PIC_COINS.filter(c=>!STABLE.has(c)).map(c=>{const q=qs[c];return q&&q.change!==null&&q.change!==undefined?{coin:c,usd:q.usd,ch:q.change}:null;}).filter(Boolean);
+  if(rows.length<3)return null;      // two or three coins are not a market
+  const by=[...rows].sort((a,b)=>b.ch-a.ch),k=Math.min(4,Math.max(1,Math.floor(rows.length/2))),up=by.slice(0,k),down=by.slice(-k).reverse(),avg=rows.reduce((s,r)=>s+r.ch,0)/rows.length;
+  const pct=n=>`${n<0?"\u2212":"+"}${Math.abs(n).toFixed(2)}%`,row=r=>({mark:{coin:r.coin},title:r.coin,right:pct(r.ch),rtone:_dir(r.ch)>0?"up":_dir(r.ch)<0?"down":undefined,rsub:`$${_px(r.usd)}`});
+  const T=[up[0].ch>0?["TOP GAINERS","up"]:["SMALLEST LOSSES","down"],down[0].ch<0?["TOP LOSERS","down"]:["SMALLEST GAINS","up"]],line=a=>a.map(r=>`${r.coin} ${pct(r.ch)}`).join("  \u00B7  ");
+  return pic({head:{title:"MARKET TODAY",pill:`${avg>=0?"UP":"DOWN"} ${Math.abs(avg).toFixed(2)}%`,pillTone:avg>=0?"up":"down"},note:`The last 24 hours, ${rows.length} coins`,blocks:[{t:"rows",cols:2,rh:88,titles:T,items:[...up.map(row),...down.map(row)]}]},
+    {file:"market",area:"Market",title:`${avg>=0?"Up":"Down"} ${Math.abs(avg).toFixed(2)}% in 24 hours`,text:`**${T[0][0][0]}${T[0][0].slice(1).toLowerCase()}**\n${line(up)}\n**${T[1][0][0]}${T[1][0].slice(1).toLowerCase()}**\n${line(down)}`,rows:[kRow(kStart(guild))]});
+}
+
+// ── What it costs ──
+const _pctText=r=>`${+Number(r).toFixed(2)}%`,_feeLine=(amt,r,fee)=>amt*r/100<CONFIG.MIN_FEE?`${_usd2(CONFIG.MIN_FEE)} fee, the smallest there is`:`${_pctText(r)} fee  \u00B7  ${_usd2(fee)}`;
+const _coinNum=n=>!(n>0)?"0":n>=1000?n.toLocaleString("en-US",{maximumFractionDigits:2}):n>=1?String(+n.toFixed(4)):n>=0.0001?String(+n.toFixed(6)):n.toFixed(8);
+async function feePayload(guild,amt,{vip=false,prices={},off=false}={}){
+  const side=d=>{const fee=calcFee(amt,d,vip);return {get:Math.max(0,amt-fee),line:_feeLine(amt,feeRate(amt,d,vip),fee)};},a=side("send"),b=side("receive"),small=!meetsMinimum(amt);
+  const coins=["BTC","ETH","SOL"].filter(c=>prices[c]>0&&a.get>0).map(c=>[`IN ${c}`,_coinNum(a.get/prices[c]),null,{coin:c}]);
+  return pic({head:{title:"FEE",...(vip?{pill:"VIP RATE"}:{})},note:`Smallest amount ${_usd2(CONFIG.MIN_AMOUNT)}  \u00B7  smallest fee ${_usd2(CONFIG.MIN_FEE)}`,
+    blocks:[{t:"hero",label:"AMOUNT",value:_usd2(amt)},small?{t:"say",tone:"bad",text:`Too small for a ticket. The smallest amount is ${_usd2(CONFIG.MIN_AMOUNT)}.`}:{t:"swap",hot:-1,title:"WHAT YOU GET",sides:[{label:"CASH TO CRYPTO",value:_usd2(a.get),sub:a.line},{label:"CRYPTO TO CASH",value:_usd2(b.get),sub:b.line}]},small?null:_cells(coins,3)].filter(Boolean)},
+    {file:"fee",area:"Fee",title:`Fee on ${_usd2(amt)}`,text:`Cash to crypto: you get **${_usd2(a.get)}** (${a.line})\nCrypto to cash: you get **${_usd2(b.get)}** (${b.line})`,embed:feeEmbed(amt,{vip,prices}),rows:[kRow(kStart(guild))],off});
+}
+// The fee on an amount at the rate of one person: /fee, "$fee 250" and the Calculate Fee button
+async function feeAnswer(guild,amt,uid,off){
+  const [BTC,ETH,SOL]=await Promise.all(["BTC","ETH","SOL"].map(c=>_within(getPrice(c),6000)));
+  return feePayload(guild,amt,{vip:isVipVolume(getUserVolume(uid)),prices:{BTC,ETH,SOL},off});
+}
+const FEE_STEPS=[["Under $150",100],["$150 to $349",150],["$350 to $599",350],["$600 to $799",600],["$800 and up",800]];
+const feesPayload=(guild,off)=>pic({head:{title:"FEES",pill:`MINIMUM $${CONFIG.MIN_FEE}`},note:"From $7,000 exchanged: 0.75% less on every exchange",blocks:[{t:"fees",heads:["AMOUNT","CASH TO CRYPTO","CRYPTO TO CASH"],items:FEE_STEPS.map(([l,a])=>[l,_pctText(feeRate(a,"send")),_pctText(feeRate(a,"receive"))])}]},
+  {file:"fees",area:"Fees",title:"Fees",text:[...FEE_STEPS.map(([l,a])=>`${l}: **${_pctText(feeRate(a,"send"))}** cash to crypto, **${_pctText(feeRate(a,"receive"))}** crypto to cash`),`At least $${CONFIG.MIN_FEE} per exchange. From $7,000 exchanged: 0.75% less.`].join("\n"),rows:[kRow(kBtn("btn_fee_calc","Calculate Fee",ButtonStyle.Secondary),kStart(guild))],off});
+const FIAT_WORD={USD:"US dollars",CAD:"Canadian dollars",EUR:"Euros",GBP:"British pounds",AUD:"Australian dollars",CHF:"Swiss francs",JPY:"Japanese yen",MXN:"Mexican pesos",AED:"UAE dirhams",SGD:"Singapore dollars"};
+// "/convert 100 USD BTC" and "100 usd to btc" typed in chat. cv: what fxConvert worked out
+async function convertPayload(guild,amount,from,to,cv,off){
+  const F=isFiatCode(from),G=isFiatCode(to),say=(c,n)=>isFiatCode(c)?fxMoney(c,n):`${_coinNum(n)} ${c}`,big=(c,n)=>isFiatCode(c)?fxMoney(c,n):_coinNum(n),side=(l,c,n)=>({label:l,mark:isFiatCode(c)?{fiat:c}:{coin:c},value:big(c,n),sub:FIAT_WORD[c]||c});
+  const unit=!F?from:!G?to:from,one=!F?cv.out/amount:!G?amount/cv.out:cv.out/amount,oneIn=!F?to:!G?from:to,usd=cv.usd,ok=(!F||!G)&&meetsMinimum(usd),fee=ok?calcFee(usd,F?"send":G?"receive":"send"):0,left=ok?cv.out*(usd-fee)/usd:0;
+  const rate=F&&G?`${(FX_SYM[to]||"")}${one>=100?one.toFixed(2):one.toFixed(4)}`:isFiatCode(oneIn)?`${FX_SYM[oneIn]||""}${_px(one)}`:`${_coinNum(one)} ${oneIn}`;
+  const cells=[[`1 ${unit}`,amount===1&&unit===from?null:rate],["WORTH",from!=="USD"&&to!=="USD"?fmtUSD(usd):null],["KONVERT FEE",ok?fmtUSD(fee):null],["AFTER THE FEE",ok?say(to,left):null]],src=fxLabel(cv.used),note=[src,"an estimate, your ticket has the final rate"].filter(Boolean).join("  \u00B7  ");
+  return pic({head:{title:"CONVERTER"},note:note[0].toUpperCase()+note.slice(1),blocks:[{t:"swap",arrow:1,sides:[side("YOU HAVE",from,amount),side("YOU GET",to,cv.out)]},_cells(cells)].filter(Boolean)},
+    {file:"convert",area:"Converter",title:`${say(from,amount)} \u2192 ${say(to,cv.out)}`,text:cells.filter(c=>c[1]).map(([l,v])=>`${l[0]==="1"?l:l[0]+l.slice(1).toLowerCase()} **${v}**`).join("  \u00B7  "),rows:[kRow(kStart(guild))],off});
+}
+const METHOD_TINT={paypal:"#0070e0",cashapp:"#00c244",zelle:"#6d1ed4",interac:"#e6a100",venmo:"#3d95ce",applepay:"#3a3a40",skrill:"#862165",revolut:"#0666eb",upi:"#ff7909",chime:"#1ec677",giftcard:"#e0457b",googlepay:"#4285f4"};
+// /estimate: one exchange worked out
+async function quotePayload(guild,user,{m,amount,coin,direction}){
+  const vol=getUserVolume(user.id),vip=isVipVolume(vol),fee=calcFee(amount,direction,vip),rate=feeRate(amount,direction,vip),price=await getPrice(coin),d=dealOf({method:m.value,direction,coin,amountUSD:amount,feeUSD:fee}),net=Math.max(0,amount-fee),send=direction==="send";
+  const cash={mark:{sign:m.label[0].toUpperCase(),fill:METHOD_TINT[m.value]||"#4b5a78"}},cr=n=>price?_coinNum(n/price):null;
+  const give=send?{label:"YOU SEND",...cash,value:fmtUSD(amount),sub:m.label}:{label:"YOU SEND",mark:{coin},value:cr(amount)||fmtUSD(amount),sub:cr(amount)?`${coin}, about ${fmtUSD(amount)}`:coin};
+  const get=send?{label:"YOU RECEIVE",mark:{coin},value:cr(net)||fmtUSD(net),sub:cr(net)?`${coin}, about ${fmtUSD(net)}`:coin}:{label:"YOU RECEIVE",...cash,value:fmtUSD(net),sub:m.label};
+  const items=[["Konvert fee",amount*rate/100<CONFIG.MIN_FEE?`${_usd2(CONFIG.MIN_FEE)}, the smallest there is`:`${_pctText(rate)}  \u00B7  ${_usd2(fee)}`],["Price of "+coin,price?`$${_px(price)}`:null],["Your tier",tierWord(getTier(vol))+(vip?", 0.75% off":"")]].filter(x=>x[1]);
+  return pic({head:{title:"YOUR QUOTE",...(vip?{pill:"VIP RATE"}:{})},note:"The final rate is set in your ticket",blocks:[{t:"swap",arrow:1,sides:[give,get]},{t:"ledger",items}]},
+    {file:"quote",area:"Quote",title:`${d.hero||m.label}`,text:`You send **${give.value}** ${give.sub}\nYou receive **${get.value}** ${get.sub}\n${items.map(([l,v])=>`${l}: ${v}`).join("  \u00B7  ")}`,rows:[kRow(kStart(guild))]});
+}
+// /tierlist: the whole ladder in its metals, with the place of whoever asks
+async function tiersPayload(guild,uid){
+  const L=[...TIERS].reverse(),vol=getUserVolume(uid),me=tierLevel(vol),vip=L.find(t=>isVipVolume(t.min));
+  return pic({head:{title:"CLIENT TIERS"},note:`Every exchange counts  \u00B7  from ${tierWord(vip)} up: 0.75% off every fee`,blocks:[{t:"tiers",items:L.map((t,i)=>[tierWord(t),t.min?`$${_int(t.min)}+`:"Start here",i===me?1:0])}]},
+    {file:"tiers",area:"Tiers",title:"Client Tiers",text:L.map((t,i)=>`${i===me?"**":""}${tierWord(t)}  \u00B7  ${t.min?`$${_int(t.min)}+`:"start here"}${i===me?"**  (you)":""}`).join("\n"),rows:[kRow(kBtn("kx_st__me","My Stats",ButtonStyle.Secondary))]});
+}
+const HOW_STEPS=()=>[["Check the price","Type $BTC, $ETH or any other coin in chat"],["See the fee",`Press Calculate Fee, or type $fee 250`],["Open a ticket","Press Exchange Now and pick your method"],["Nobody has to go first","The middleman bot can hold the crypto"],["Send and confirm","Only what your ticket says, then confirm"]];
+const howPayload=guild=>pic({head:{title:"HOW IT WORKS"},note:"Staff never DM you first. Everything happens in your ticket.",blocks:[{t:"rows",rh:98,items:HOW_STEPS().map(([t,s],i)=>({mark:{sign:String(i+1),fill:"#7c4dff"},title:t,sub:s}))}]},
+  {file:"how-it-works",area:"How It Works",title:"How It Works",text:HOW_STEPS().map(([t,s],i)=>`**${i+1}. ${t}**\n${s}`).join("\n"),rows:[kRow(kStart(guild),kBtn("btn_fee_calc","Calculate Fee",ButtonStyle.Secondary),kBtn("btn_rates_quick","Live Rates",ButtonStyle.Secondary))]});
+// "$paypal", "$zelle"… : the exchanger posts how to pay
+const PAY_STEPS={
+  paypal:["PayPal",[["From your balance only","No card, no bank"],["Friends and Family","Never Goods and Services"],["Record it","The whole payment, start to finish"]]],
+  cashapp:["Cash App",[["From your balance only","No linked card, no bank"],["Check the Cashtag","It has to match the one in this ticket"],["Record it","The whole payment, start to finish"]]],
+  venmo:["Venmo",[["From your balance only","No linked card, no bank"],["Set it to Private","Not public, not friends"],["Record it","The whole payment, start to finish"]]],
+  zelle:["Zelle",[["From your bank, with Zelle","Straight from your own account"],["Check who it goes to","Zelle can't be taken back"],["Record it","The whole payment, start to finish"]]],
+  interac:["Interac e-Transfer",[["From your online banking","As an Interac e-Transfer"],["No security question","Unless your exchanger asks for one"],["Record it","The whole payment, start to finish"]]],
+  applepay:["Apple Pay",[["From Apple Cash","Not from a linked card"],["Check who it goes to","Only the contact given in this ticket"],["Record it","The whole payment, start to finish"]]]};
+const PAY_STEP_WARN="Skip a step and the money can be lost.";
+const payStepsPayload=k=>{const [n,S]=PAY_STEPS[k];return pic({head:{title:n.toUpperCase(),pill:"BEFORE YOU SEND"},note:PAY_STEP_WARN,blocks:[{t:"rows",rh:98,items:S.map(([t,s],i)=>({mark:{sign:String(i+1),fill:METHOD_TINT[k]||"#7c4dff"},title:t,sub:s}))}]},
+  {file:`pay-${k}`,area:"How To Pay",title:n,text:[...S.map(([t,s],i)=>`**${i+1}.** ${t}. ${s}.`),kNote(PAY_STEP_WARN)].join("\n")});};
+
+// ── The owners' numbers ──
+async function serverNums(guild){
+  const all=bizRows().map(r=>r[1]),done=all.filter(bizDone),now=Date.now(),p=bizParts(now),day0=bizDayStart(now),sum=a=>a.reduce((s,t)=>s+bizAmt(t),0),from=ms=>sum(done.filter(t=>(Number(t.completedAt)||0)>=ms)),days=[];
+  for(let i=13;i>=0;i--){const a=bizAddDays(day0,-i),b=bizAddDays(day0,1-i);days.push(["MTWTFSS"[bizParts(a+3600000).wd-1],+sum(done.filter(t=>t.completedAt>=a&&t.completedAt<b)).toFixed(2)]);}
+  const pay=_tally(done,t=>sidesOf(t).pay)[0],coin=_tally(done,t=>sidesOf(t).coin)[0],total=sum(done);
+  return {total,n:done.length,avg:done.length?total/done.length:0,fees:done.reduce((s,t)=>s+(ticketFee(t)||0),0),today:from(day0),week:from(bizWeekStart(now)),month:from(bizUtc(p.y,p.m,1)),open:all.filter(t=>t.status==="open"&&t.method!=="adjustment").length,members:guild.memberCount||0,pay:pay?pay[0]:null,coin:coin?coin[0]:null,days,now};
+}
+const _numText=(s,cells)=>`**${fmtUSD(s.total)}** exchanged in **${_exN(s.n)}**\n${cells.filter(c=>c&&c[1]).map(([l,v])=>`${l[0]}${l.slice(1).toLowerCase()} ${v}`).join("  \u00B7  ")}`;
+async function snapshotPayload(guild){
+  const s=await serverNums(guild),best=(await exRanking(guild))[0],cells=[["TODAY",fmtUSD(s.today)],["THIS WEEK",fmtUSD(s.week)],["THIS MONTH",fmtUSD(s.month)],["OPEN TICKETS",_int(s.open)],["MEMBERS",_int(s.members)],["AVERAGE",fmtUSD(s.avg)],["TOP METHOD",s.pay],["TOP COIN",s.coin,null,{coin:s.coin}],["TOP EXCHANGER",best?exShort(await xcName(guild,best.id,"Exchanger")):null]];
+  return pic({head:{title:"SERVER SNAPSHOT",pill:picDay(s.now).split(",")[0].toUpperCase()},blocks:[{t:"hero",label:"EXCHANGED",value:fmtUSD(s.total),right:{label:"EXCHANGES",value:_int(s.n),px:64}},_cells(cells,3),{t:"days",items:s.days}]},{file:"snapshot",area:"Snapshot",title:"Server Snapshot",text:_numText(s,cells)});
+}
+async function volumePayload(guild){
+  const s=await serverNums(guild),cells=[["TODAY",fmtUSD(s.today)],["THIS WEEK",fmtUSD(s.week)],["THIS MONTH",fmtUSD(s.month)],["EXCHANGES",_int(s.n)],["AVERAGE",fmtUSD(s.avg)],["TOP METHOD",s.pay||"\u2014"]];
+  return pic({head:{title:"VOLUME",pill:picDay(s.now).split(",")[0].toUpperCase()},blocks:[{t:"hero",label:"EXCHANGED",value:fmtUSD(s.total),right:{label:"FEES",value:"$"+_int(Math.round(s.fees)),px:64}},_cells(cells,3),{t:"days",items:s.days}]},{file:"volume",area:"Volume",title:"Volume",text:_numText(s,[...cells,["FEES",fmtUSD(s.fees)]])});
+}
+async function serverInfoPayload(guild){
+  const s=await serverNums(guild),up=Math.floor(process.uptime()/60),feed=state.feedEnabled&&state.feedChannel,cells=[["MEMBERS",_int(s.members)],["OPEN TICKETS",_int(s.open)],["EXCHANGES",_int(s.n)],["FEE MODE",state.feeMode==="reduced"?"5 to 9%":"5 to 10%"],["LIVE FEED",feed?"On":"Off"],["PRICE ALERTS",_int(state.alerts.length)],["RUNNING FOR",up>=2880?`${Math.floor(up/1440)} days`:up>=60?`${Math.floor(up/60)}h ${up%60}m`:`${up} min`],["VERSION",BOT_VERSION],["DISCORD",client.ws&&client.ws.ping>=0?`${client.ws.ping} ms`:"\u2014"]];
+  return pic({head:{title:"SERVER INFO"},blocks:[{t:"hero",label:"EXCHANGED",value:fmtUSD(s.total)},_cells(cells,3)]},{file:"server",area:"Server",title:"Server Info",text:_numText(s,cells),...(feed?{content:`Live feed: <#${state.feedChannel}>`}:{})});
+}
+// /receipt: one exchange, or the latest five of a person
+async function receiptPayload(guild,list,query){
+  const kv=id=>`KV-${String(id).slice(-6).toUpperCase()}`,who=(id,f)=>/^\d{15,25}$/.test(String(id||""))?xcName(guild,id,f).then(exShort):Promise.resolve(id?String(id).slice(0,30):"\u2014"),deal=t=>{const s=sidesOf(t);return `${s.paid} \u2192 ${s.got}`;},at=t=>t.completedAt?`${picDay(Number(t.completedAt))}, ${picClock(Number(t.completedAt))}`:"\u2014",ping=([id,t])=>`\`${kv(id)}\`  <@${t.userId}>${t.completedBy?` with <@${t.completedBy}>`:""}`;
+  const content=list.map(ping).join("\n");
+  if(list.length===1){
+    const [id,t]=list[0],items=[["Deal",deal(t)],["Client",await who(t.userId,"Client")],["Exchanger",await who(t.completedBy,"Exchanger")],["Completed",at(t)],["Fee",fmtUSD(ticketFee(t)||0)]];
+    return pic({head:{title:"RECEIPT",pill:kv(id)},blocks:[{t:"hero",label:"EXCHANGED",value:fmtUSD(bizAmt(t))},{t:"ledger",items}]},{file:"receipt",area:"Receipt",title:kv(id),text:`**${fmtUSD(bizAmt(t))}**\n${items.map(([l,v])=>`${l}: ${v}`).join("\n")}`,content});
+  }
+  const items=await Promise.all(list.map(async([id,t])=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{sign:String(s.paid||"?")[0].toUpperCase()},title:deal(t),sub:`${kv(id)}  \u00B7  ${t.completedAt?picDay(Number(t.completedAt)):"\u2014"}  \u00B7  ${await who(t.completedBy,"Exchanger")}`,right:fmtUSD(bizAmt(t)),rsub:`${fmtUSD(ticketFee(t)||0)} fee`};}));
+  return pic({head:{title:"RECEIPTS",pill:`LATEST ${items.length}`},blocks:[{t:"rows",items}]},{file:"receipts",area:"Receipts",title:`${items.length} exchanges`,text:items.map(x=>`**${x.title}**  \u00B7  ${x.right}  \u00B7  ${x.sub}`).join("\n"),content});
+}
+async function passesPayload(guild){
+  const H=Object.entries(state.passes).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]);if(!H.length)return "Nobody has an exchange pass yet.";
+  const items=await Promise.all(H.slice(0,12).map(async([id,n])=>{const name=await xcName(guild,id,"Former member");return {mark:{name,face:await faceBuf(await exMember(guild,id))},title:name,right:`${n} ${n===1?"pass":"passes"}`};}));
+  return pic({head:{title:"EXCHANGE PASSES",pill:`${H.reduce((s,x)=>s+x[1],0)} IN ALL`},note:H.length>12?`The first 12 of ${H.length} people`:null,blocks:[{t:"rows",items}]},{file:"passes",area:"Passes",title:"Exchange Passes",text:H.slice(0,40).map(([id,n])=>`<@${id}>  \u00B7  **${n}**`).join("\n"),alt:items.map(x=>`${x.title}: ${x.right}`).join(", ")});
+}
+// Promo codes: all of them (/listpromos), or what counts right now (/promostatus)
+async function promosPayload(only){
+  const now=Date.now(),on=p=>p.active&&!(p.expiresAt&&now>p.expiresAt)&&!(p.maxUses&&p.uses>=p.maxUses),L=Object.entries(state.promos||{}).filter(([,p])=>!only||on(p)).sort((a,b)=>on(b[1])-on(a[1])||(b[1].createdAt||0)-(a[1].createdAt||0)),D=state.dualPromo&&state.dualPromo.active&&now<state.dualPromo.expiresAt?state.dualPromo:null;
+  const items=[...(D?[{title:"In both servers",sub:`Until ${picDay(D.expiresAt)}`,right:`${D.feePercent}% fee`,rtone:"up",rsub:"Active"}]:[]),...L.map(([c,p])=>({title:xcClean(c.toUpperCase(),"CODE"),sub:`Used ${p.uses||0}${p.maxUses?` of ${p.maxUses}`:p.uses===1?" time":" times"}  \u00B7  ${p.expiresAt?`${now>p.expiresAt?"ended":"until"} ${picDay(p.expiresAt)}`:"no end date"}`,right:`${p.discount}% off`,rtone:on(p)?"up":"dim",rsub:on(p)?"Active":"Off"}))];
+  if(!items.length)return only?"No promo is running. `/createpromo` makes one.":"No promo codes yet. `/createpromo` makes one.";
+  return pic({head:{title:"PROMO CODES",pill:`${items.filter(x=>x.rtone==="up").length} ACTIVE`},note:items.length>10?`The first 10 of ${items.length}`:null,blocks:[{t:"rows",items:items.slice(0,10)}]},{file:"promos",area:"Promos",title:"Promo Codes",text:items.map(x=>`**${x.title}**  \u00B7  ${x.right}  \u00B7  ${x.sub}  \u00B7  ${x.rsub}`).join("\n")});
+}
+// Price alerts: the ones somebody has (after /alert too: the new one stands out)
+const _alertPx=n=>`$${Number(n).toLocaleString("en-US",n>=1?{maximumFractionDigits:2}:{minimumFractionDigits:2,maximumFractionDigits:8})}`;
+async function alertsPayload(uid,fresh,off){
+  const mine=state.alerts.filter(a=>a.userId===uid);if(!mine.length)return "You have no price alerts. `/alert` sets one.";
+  const qs=await quoteMany([...new Set(mine.map(a=>a.coin))],5000).catch(()=>({})),items=mine.slice(0,10).map(a=>{const q=qs[_symOf(a.coin)],p=q&&q.usd,gap=p?Math.max(0,(a.dir==="above"?a.target-p:p-a.target)/p*100):null;return {mark:{coin:a.coin},title:`${a.coin} ${a.dir==="above"?"above":"below"} ${_alertPx(a.target)}`,sub:p?`Now $${_px(p)}`:"Price is loading",right:gap===null?undefined:gap<0.05?"There now":`${gap.toFixed(1)}% to go`,...(a===fresh?{hot:1}:{})};});
+  return pic({head:{title:"PRICE ALERTS",pill:`${mine.length} OF 10`},note:"You get a DM when one is reached",blocks:[{t:"rows",items}]},{file:"alerts",area:"Price Alerts",title:fresh?"Alert set":"Your price alerts",text:items.map(x=>`**${x.title}**  \u00B7  ${x.sub.toLowerCase()}`).join("\n"),off});
+}
+// Giveaways: the prize in a picture; the time left and how many are in stay text, so they can change
+const giveText=(ends,n)=>`Ends <t:${Math.floor(ends/1000)}:R>  \u00B7  **${_int(n)}** ${n===1?"person":"people"} in`;
+const promoPayload=(code,p,was,now,saved)=>pic({head:{title:"PROMO APPLIED",pill:xcClean(code.toUpperCase(),"CODE").slice(0,18)},blocks:[{t:"swap",arrow:1,sides:[{label:"FEE BEFORE",value:fmtUSD(was)},{label:"FEE NOW",value:fmtUSD(now)}]},_cells([["DISCOUNT",`${p.discount}%`],["YOU SAVE",fmtUSD(saved),"up"],["USES LEFT",p.maxUses?_int(Math.max(0,p.maxUses-p.uses)):null]],3)]},
+  {file:"promo",area:"Promo",tone:"ok",title:`${code.toUpperCase()} Applied`,text:`**${p.discount}% off the fee**: ${fmtUSD(was)} \u2192 **${fmtUSD(now)}**. You save **${fmtUSD(saved)}**.`});
+const givePayload=(prize,winners,ends,n)=>pic({head:{title:"GIVEAWAY",pill:"KONV TAG ONLY"},note:"Press the button to enter",blocks:[{t:"big",label:"THE PRIZE",text:xcClean(prize,"A surprise")},_cells([["WINNERS",_int(winners)],["ENTRY","Free"],["YOU NEED","KONV tag"]])]},
+  {file:"giveaway",area:"Giveaway",title:xcClean(prize,"Giveaway"),text:`**${winners}** ${winners===1?"winner":"winners"}. You need the **KONV** tag to enter.`,content:giveText(ends,n),rows:[kRow(kBtn("btn_giveaway_enter","Enter Giveaway",ButtonStyle.Success))]});
+let _giveT=null;
+function giveTouch(){                                                          // somebody entered: the number under the picture follows (one edit for a whole rush of people)
+  if(_giveT)return;
+  _giveT=setTimeout(async()=>{
+    _giveT=null;const G=state.activeGiveaway;if(!G)return;
+    try{const g=client.guilds.cache.get(CONFIG.GUILD_ID)||client.guilds.cache.first(),ch=g&&g.channels.cache.get(G.channelId),m=ch?await ch.messages.fetch(G.messageId).catch(()=>null):null;if(m)await m.edit({content:giveText(G.endsAt,G.entrants.size)});}catch(e){console.log("[giveaway]",e.message);}
+  },GIVE_MS);if(_giveT.unref)_giveT.unref();
+}
+let GIVE_MS=4000;
+async function givenPayload(guild,prize,ids,total,again){
+  const items=await Promise.all(ids.slice(0,10).map(async id=>{const name=await xcName(guild,id,"Winner");return {mark:{name,face:await faceBuf(await exMember(guild,id))},title:name,hot:1};}));
+  return pic({head:{title:again?"NEW WINNER":ids.length===1?"WE HAVE A WINNER":"WE HAVE WINNERS"},note:`Picked out of ${_int(total)} ${total===1?"person":"people"}`,blocks:[{t:"big",label:"THE PRIZE",text:xcClean(prize,"A surprise")},{t:"rows",items}]},
+    {file:"winner",area:"Giveaway",title:again?"New winner":"Giveaway ended",text:`**${String(prize).slice(0,500)}**`,alt:`${prize}, won by ${items.map(x=>x.title).join(", ")}`,content:`Congratulations ${ids.map(x=>`<@${x}>`).join(", ")}! Staff will reach out here.`,mentions:{users:ids.slice(0,100)}});
+}
+
+// ── v74: small things that every restart used to forget ──
+// Price alerts, exchange passes, the mine's waiting time, saved addresses, the fee mode, the live feed, the both-servers promo and a running giveaway. They only lived
+// in memory, so each new version of the bot wiped them. Now they are in the database ("konvert_small"), looked at every few seconds and written when something changed.
+const KEEP_KEYS=["alerts","passes","cooldowns","exchangerWallets","personalWallets","feeMode","feedChannel","feedEnabled","dualPromo"],KEEP_ROW="konvert_small";
+let _keepLast=null,_keepOn=false,_keepBusy=false,_giveEnd=null;
+function keepPack(){
+  const o={},old=Date.now()-3*60*60*1000;for(const k of KEEP_KEYS)o[k]=state[k]===undefined?null:state[k];
+  o.cooldowns=Object.fromEntries(Object.entries(state.cooldowns||{}).filter(([,at])=>at>old));
+  const G=state.activeGiveaway;o.giveaway=G?{messageId:G.messageId,channelId:G.channelId,prize:G.prize,endsAt:G.endsAt,numWinners:G.numWinners,entrants:[...G.entrants]}:null;o.lastGiveaway=state.lastGiveaway||null;
+  return o;
+}
+async function keepLoad(guild){
+  if(!pgPool||_keepOn)return false;
+  const r=await dbQuery("SELECT value FROM kv_store WHERE key = $1",[KEEP_ROW]);
+  if(!r){const t=setTimeout(()=>keepLoad(guild).catch(()=>{}),20*1000);if(t.unref)t.unref();return false;}      // the database didn't answer: nothing is written over it before it was read
+  const d=r.rows.length?r.rows[0].value:null,fresh=JSON.parse(_keepStart);
+  if(d&&typeof d==="object"){
+    for(const k of KEEP_KEYS)if(d[k]!==undefined&&d[k]!==null&&JSON.stringify(state[k]===undefined?null:state[k])===JSON.stringify(fresh[k]))state[k]=d[k];
+    if(!state.lastGiveaway&&d.lastGiveaway)state.lastGiveaway=d.lastGiveaway;
+    const G=d.giveaway;if(!state.activeGiveaway&&G&&G.messageId){state.activeGiveaway={...G,entrants:new Set(G.entrants||[])};giveTimer(guild);}
+    console.log(`[keep] back after the restart: ${(state.alerts||[]).length} price alerts · ${Object.values(state.passes||{}).reduce((a,b)=>a+b,0)} exchange passes · addresses of ${Object.keys(state.exchangerWallets||{}).length} exchangers · fees ${state.feeMode}${state.activeGiveaway?` · giveaway with ${state.activeGiveaway.entrants.size} people`:""}`);
+  }
+  _keepLast=r.rows.length?JSON.stringify(keepPack()):null;_keepOn=true;
+  const t=setInterval(()=>keepTick().catch(()=>{}),5*1000);if(t.unref)t.unref();
+  return true;
+}
+async function keepTick(){
+  if(!_keepOn||_keepBusy)return false;const j=JSON.stringify(keepPack());if(j===_keepLast)return false;
+  _keepBusy=true;try{const r=await dbQuery("INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = NOW()",[KEEP_ROW,j]);if(r)_keepLast=j;return !!r;}finally{_keepBusy=false;}
+}
+const _keepStart=JSON.stringify(keepPack());                                   // what a bot that just started has
+// The end of the running giveaway, also after a restart (one timer can't wait longer than 24 days, so it looks again)
+function giveTimer(guild){
+  clearTimeout(_giveEnd);const G=state.activeGiveaway;if(!G)return;
+  _giveEnd=setTimeout(async()=>{
+    if(state.activeGiveaway!==G)return;
+    if(Date.now()<G.endsAt-500)return giveTimer(guild);
+    const ch=guild&&(guild.channels.cache.get(G.channelId)||await guild.channels.fetch(G.channelId).catch(()=>null));
+    if(ch)await endGiveaway(guild,ch).catch(e=>console.log("[giveaway]",e.message));else state.activeGiveaway=null;
+  },Math.min(Math.max(1000,G.endsAt-Date.now()),2000000000));if(_giveEnd.unref)_giveEnd.unref();
+}
+
+// ── What the bot posts by itself ──
+// Somebody new. In a rush of people (a raid) only the first ones get a picture
+const _joins=[];
+async function welcomePayload(member){
+  const now=Date.now(),guild=member.guild;while(_joins.length&&now-_joins[0]>60000)_joins.shift();_joins.push(now);
+  const name=xcClean(member.displayName||(member.user&&(member.user.globalName||member.user.username)),"New member"),n=guild.memberCount||0;
+  return pic({seal:member.id,head:{name,face:_joins.length>6?null:await faceBuf(member),sub:n?`Member no. ${_int(n)}`:"",chips:[{t:"WELCOME",fill:"rgba(124,77,255,0.95)"}]},blocks:[{t:"say",px:34,text:"Crypto to cash, cash to crypto. Open a ticket and an exchanger takes it from there."}]},
+    {file:"welcome",area:"Welcome",title:`Welcome, ${name}`,text:"Crypto to cash, cash to crypto. Open a ticket and an exchanger takes it from there.",content:`<@${member.id}>`,mentions:{users:[member.id]},rows:[kRow(kStart(guild))],off:_joins.length>6});
+}
+const factPayload=(guild,fact,coin,price)=>pic({head:{title:"DID YOU KNOW?"},blocks:[{t:"say",px:39,text:fact},price?_cells([[`${coin} NOW`,`$${_px(price)}`,null,{coin}]],1):null].filter(Boolean)},
+  {file:"fact",area:"Daily Fact",title:"Did You Know?",text:`${fact}${price?`\n**${coin}** is **$${_px(price)}** now.`:""}`,rows:[kRow(kStart(guild))]});
+// A client's week, by DM
+async function weekPayload(guild,user,week){
+  const f=await clientFacts(guild,user),sum=week.reduce((s,t)=>s+bizAmt(t),0),cells=[["ALL TIME",f.volume],["EXCHANGES",_int(f.count)],["RANK",f.rank?`#${_int(f.rank)}`:null]];
+  return pic({seal:user.id,head:clientHead(f),note:f.vip?"VIP: 0.75% off every fee":null,blocks:[{t:"hero",label:"THIS WEEK",value:fmtUSD(sum),right:{label:"EXCHANGES",value:_int(week.length)}},tierBar(f),_cells(cells,3)]},
+    {file:"week",area:"Your Week",title:"Your Week On Konvert",text:`**${fmtUSD(sum)}** in **${_exN(week.length)}**\nAll time **${f.volume}**  \u00B7  **${f.label}**${f.next?`  \u00B7  ${f.next.left} to ${f.next.name}`:""}`,rows:[kRow(kStart(guild))]});
+}
+// The owners' evening report
+async function digestPayload(guild,x){
+  const s=await serverNums(guild),cells=[["FEES TODAY",fmtUSD(x.fees)],["THIS WEEK",fmtUSD(s.week)],["THIS MONTH",fmtUSD(s.month)],["ALL TIME",fmtUSD(s.total)],["ALL FEES",fmtUSD(s.fees)],["AVERAGE",fmtUSD(s.avg)],["OPEN TICKETS",_int(x.open)],["DISPUTES",_int(x.disputes),x.disputes?"bad":null],["TOP TODAY",x.topEx?exShort(await xcName(guild,x.topEx[0],"Exchanger")):null]];
+  const who=[x.topClient?`Top client <@${x.topClient[0]}>, ${fmtUSD(x.topClient[1])}`:"",x.topEx?`Top exchanger <@${x.topEx[0]}>, ${fmtUSD(x.topEx[1])}`:""].filter(Boolean).join("  \u00B7  ");
+  return pic({head:{title:"DAILY DIGEST",pill:picDay(s.now).split(",")[0].toUpperCase()},blocks:[{t:"hero",label:"TODAY",value:fmtUSD(x.vol),right:{label:"EXCHANGES",value:_int(x.n)}},_cells(cells,3),{t:"days",items:s.days}]},
+    {file:"digest",area:"Daily Digest",title:"Daily Digest",text:`**${fmtUSD(x.vol)}** today in **${_exN(x.n)}**\n${cells.filter(c=>c[1]).map(([l,v])=>`${l[0]}${l.slice(1).toLowerCase()} ${v}`).join("  \u00B7  ")}`,...(who?{content:who}:{})});
+}
+
+// ── The commands ──
+const PIC_CMDS=new Set(["stats","rank","leaderboard","myexchanges","rates","market","fee","convert","estimate","tierlist","howto","snapshot","volume","serverinfo","clientinfo","receipt","passes","listpromos","promostatus","myalerts"]);
+const PIC_PRIVATE=new Set(["myexchanges","fee","estimate","howto","snapshot","volume","serverinfo","clientinfo","receipt","passes","listpromos","promostatus","myalerts"]);
+const _within=(p,ms)=>{let t;return Promise.race([p,new Promise(r=>{t=setTimeout(()=>r(null),ms);})]).catch(()=>null).finally(()=>clearTimeout(t));};
+async function picCommand(i,cmd){
+  const guild=i.guild,me=i.user,opt=i.options,no=t=>i.reply({content:t,flags:64});
+  // what was typed is looked at first, so a mistake gets a private answer
+  let amt,from,to,m,coin,dir,user;
+  if(cmd==="fee"){amt=opt.getNumber("amount_usd");if(!(amt>0)||amt>1e9)return no("Please enter a valid amount greater than $0.");}
+  if(cmd==="convert"){
+    const nm=x=>{const u=String(x||"").trim().toUpperCase();return isFiatCode(u)?u:resolveCoin(x);};
+    amt=opt.getNumber("amount");from=nm(opt.getString("from"));to=nm(opt.getString("to"));if(!(amt>0)||amt>1e12)return no("Please enter a valid amount greater than 0.");
+  }
+  if(cmd==="estimate"){
+    const raw=String(opt.getString("method")||"").toLowerCase().trim();amt=opt.getNumber("amount");coin=resolveCoin(opt.getString("coin"));dir=opt.getString("direction");m=METHODS.find(x=>x.label.toLowerCase().includes(raw)||x.value.includes(raw));
+    if(!m)return no(`**${xcClean(raw,"That").slice(0,40)}** is not a payment method here. Try PayPal, Interac, Zelle or Cash App.`);
+    if(!isKnownCoin(coin))return no(`**${xcClean(String(coin),"That").slice(0,20)}** is not a coin I know. Try BTC, ETH, SOL or LTC.`);
+    if(!aboveMinimum(amt))return no(minAmountText());
+  }
+  if(cmd==="stats"||cmd==="rank"||cmd==="clientinfo")user=opt.getUser("user")||me;
+  if(kxTooFast(me.id))return no(KX_SLOW);
+  const self=!!user&&user.id===me.id,bad=(cmd==="stats"||cmd==="rank")&&exBad(guild.members.cache.get(user.id),user.id);
+  await i.deferReply(PIC_PRIVATE.has(cmd)||bad?{flags:64}:{});
+  const done=p=>typeof p==="string"?i.editReply({content:p,allowedMentions:{parse:[]}}):picSend(x=>i.editReply(x),p,picCan(i));
+  if(bad&&!self)return done(await verifyPayload(guild,user));                  // banned, a marked scammer or under review: the warning, never a good-looking card with their numbers
+  if(cmd==="stats")return done(await statsFor(guild,user,{self}));
+  if(cmd==="clientinfo")return done(await statsPayload(guild,user,{owner:true}));
+  if(cmd==="rank")return done(await rankPayload(guild,user,{self}));
+  if(cmd==="leaderboard")return done(await clientBoardPayload(guild));
+  if(cmd==="myexchanges")return done(await historyPayload(guild,me));
+  if(cmd==="rates")return done(await _within(ratesPayload(guild),12000)||"Could not fetch rates right now. Try again.");
+  if(cmd==="market")return done(await marketPayload(guild)||"Could not load market data right now. Try again in a moment.");
+  if(cmd==="fee")return done(await feeAnswer(guild,amt,me.id));
+  if(cmd==="convert"){
+    const cv=await fxConvert(amt,from,to,c=>_within(getPrice(c),9000));
+    if(cv.fail)return done(isFiatCode(cv.fail)?`Could not fetch the **${cv.fail}** exchange rate right now. Try again in a moment.`:isKnownCoin(cv.fail)?`Could not fetch the price of **${cv.fail}**. Try again.`:`**${xcClean(String(cv.fail),"That").slice(0,20)}** is not a coin or currency I know.`);
+    return done(await convertPayload(guild,amt,from,to,cv));
+  }
+  if(cmd==="estimate")return done(await quotePayload(guild,me,{m,amount:amt,coin,direction:dir}));
+  if(cmd==="tierlist")return done(await tiersPayload(guild,me.id));
+  if(cmd==="howto")return done(await howPayload(guild));
+  if(cmd==="snapshot")return done(await snapshotPayload(guild));
+  if(cmd==="volume")return done(await volumePayload(guild));
+  if(cmd==="serverinfo")return done(await serverInfoPayload(guild));
+  if(cmd==="passes")return done(await passesPayload(guild));
+  if(cmd==="listpromos"||cmd==="promostatus")return done(await promosPayload(cmd==="promostatus"));
+  if(cmd==="myalerts")return done(await alertsPayload(me.id));
+  if(cmd==="receipt"){
+    const q=String(opt.getString("query")||"").trim(),uid=q.replace(/[<@!>]/g,""),kv=q.match(/^kv-?(\d{4,8})$/i),fin=bizRows().filter(([,t])=>bizDone(t));
+    const seen=new Set(),L=[...fin.filter(([id])=>id===q||(kv&&id.slice(-kv[1].length)===kv[1])),...fin.filter(([,t])=>t.userId===uid).sort((a,b)=>(b[1].completedAt||0)-(a[1].completedAt||0))].filter(([id])=>!seen.has(id)&&seen.add(id)).slice(0,5);
+    return done(L.length?await receiptPayload(guild,L,q):`No completed exchange found for \`${q.replace(/`/g,"'").slice(0,60)}\`.`);
+  }
+}
+
 // ── Buttons and commands ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 const _shareAt=new Map(),_kxRate=new Map();
 let KX_MAX=8;                                                          // pictures one person can ask for in half a minute (so nobody can keep the drawing thread busy)
@@ -16166,6 +16495,13 @@ async function kxInteraction(i){
   }
   if(head==="kx_eb"){await i.deferUpdate();await i.editReply({...await exBoardPayload(guild,a),attachments:[]});return true;}      // another period, in the same message
   if(head==="kx_ebn"){await i.deferReply({flags:64});await i.editReply(await exBoardPayload(guild,a));return true;}
+  if(head==="kx_lb"){await i.deferReply({flags:64});await picSend(x=>i.editReply(x),await clientBoardPayload(guild),picCan(i));return true;}      // v74
+  if(head==="kx_st"||head==="kx_rk"){await i.deferReply({flags:64});await picSend(x=>i.editReply(x),await (head==="kx_rk"?rankPayload:statsFor)(guild,i.user,{self:true}),picCan(i));return true;}
+  if(head==="kx_exu"&&/^\d{15,25}$/.test(a||"")){
+    await i.deferReply({flags:64});
+    const u=await client.users.fetch(a).catch(()=>null),f=u&&!exBad(guild.members.cache.get(a),a)?await exFacts(guild,u):null;
+    await i.editReply(f?await exStatsPayload(guild,u,f):{content:"There are no exchanger stats to show."});return true;
+  }
   if(head==="kx_ex"){
     await i.deferReply({flags:64});
     const f=await exFacts(guild,i.user);
@@ -17609,26 +17945,9 @@ client.on(Events.MessageCreate,async message=>{
     if(ticket&&ticket.status==="open"&&!message.author.bot&&message.content&&message.content.length>=43)txlMessage(message,ticket).catch(err=>console.error("[tx]",err&&err.message));      // v73
     if(ticket&&ticket.status==="open"&&await mmMessage(message,ticket))return;
     // Payment method prompts
-    const _pmCmds={
-      "$paypal":{name:"PayPal",color:0x003087,rules:["Send from your **PayPal Balance only** — no card, no bank","Use **Friends & Family** — never Goods & Services","Record the **entire process** start to finish","Failure to follow these steps may result in **loss of funds**"]},
-      "$cashapp":{name:"Cash App",color:0x00D632,rules:["Send from your **Cash App Balance only** — no linked card or bank","Record the **entire process** start to finish","Ensure you are sending to the correct **Cashtag**","Failure to follow these steps may result in **loss of funds**"]},
-      "$venmo":{name:"Venmo",color:0x3D95CE,rules:["Send from your **Venmo Balance only** — no linked card or bank","Set the payment to **Private** — not public or friends","Record the **entire process** start to finish","Failure to follow these steps may result in **loss of funds**"]},
-      "$zelle":{name:"Zelle",color:0x6D1ED4,rules:["Send directly from your **bank account via Zelle**","Once sent, Zelle payments **cannot be reversed** — double check the recipient","Record the **entire process** start to finish","Failure to follow these steps may result in **loss of funds**"]},
-      "$interac":{name:"Interac e-Transfer",color:0xFFCC00,rules:["Send via **Interac e-Transfer** from your online banking","Do **not** set a security question unless instructed","Record the **entire process** start to finish","Failure to follow these steps may result in **loss of funds**"]},
-      "$applepay":{name:"Apple Pay",color:0x000000,rules:["Send from your **Apple Cash balance** — not a linked card","Only send to contacts confirmed inside this ticket","Record the **entire process** start to finish","Failure to follow these steps may result in **loss of funds**"]},
-    };
-    const _pmKey=message.content.trim().toLowerCase();
-    if(_pmCmds[_pmKey]&&(isExchanger(message.member)||isOwner(message.author.id,message.member))){
-      const _pm=_pmCmds[_pmKey];
-      const _pmSteps=_pm.rules.slice(0,-1),_pmWarn=_pm.rules[_pm.rules.length-1];
-      await message.channel.send({embeds:[new EmbedBuilder()
-        .setColor(_pm.color)
-        .setAuthor(kAuthor("Payment Instructions"))
-        .setTitle(`${_pm.name} Instructions`)
-        .setDescription("Please read and follow **all steps** before sending.\n\n"+_pmSteps.map((r,i)=>`**${i+1}.**  ${r}`).join("\n")+`\n\n${_pmWarn}`)
-        .setFooter(kFoot("Always confirm the details inside this ticket"))
-        .setTimestamp()
-      ]}).catch(()=>{});
+    const _pmKey=(message.content.trim().toLowerCase().match(/^\$([a-z]+)$/)||[])[1];
+    if(_pmKey&&Object.hasOwn(PAY_STEPS,_pmKey)&&(isExchanger(message.member)||isOwner(message.author.id,message.member))){      // v74: the steps as a picture
+      await picSend(x=>message.channel.send(x),await payStepsPayload(_pmKey),priceCanAttach(message.channel)).catch(()=>{});
       await message.delete().catch(()=>{});
       return;
     }
@@ -17707,7 +18026,7 @@ client.on(Events.MessageCreate,async message=>{
     // $fee [amount]
     if(message.content.trim().startsWith("$fee ")){
       const _fa=parseFloat(message.content.trim().split(" ")[1]);
-      if(!isNaN(_fa)&&_fa>0){const _fr=feeRate(_fa,"send"),_fu=calcFee(_fa,"send");await message.reply("Fee on $"+_fa+": **"+_fr+"%** = **"+fmtUSD(_fu)+"** | Client receives **"+fmtUSD(_fa-_fu)+"**").catch(()=>{});return;}
+      if(!isNaN(_fa)&&_fa>0&&_fa<=1e9){const _slow=kxTooFast(message.author.id);await picSend(x=>message.reply(x),await feeAnswer(message.guild,_fa,ticket?ticket.userId:message.author.id,_slow),priceCanAttach(message.channel)).catch(()=>{});return;}      // (in a ticket: at the client's own rate)
     }
     // $vip — check client VIP status
     if(message.content.trim()==="$vip"&&ticket){
@@ -17715,7 +18034,7 @@ client.on(Events.MessageCreate,async message=>{
     }
     // $rate — show fee table
     if(message.content.trim()==="$rate"){
-      await message.reply("Rates: <$150=10% | $150-349=9% | $350-599=8% | $600-799=7% | $800+=6% | Min fee $5 per exchange | Min amount $6 | VIP -0.75%").catch(()=>{});return;
+      await picSend(x=>message.reply(x),await feesPayload(message.guild,kxTooFast(message.author.id)),priceCanAttach(message.channel)).catch(()=>{});return;
     }
     // $vol [@user]
     if(message.content.trim().startsWith("$vol")&&(isExchanger(message.member)||isOwner(message.author.id,message.member))){
@@ -17816,31 +18135,19 @@ client.on(Events.MessageCreate,async message=>{
         if(p.expiresAt&&Date.now()>p.expiresAt){
           p.active=false;
           savePromos();
-          await message.reply({embeds:[new EmbedBuilder()
-            .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-            .setTitle("Promo Code Expired")
-            .setDescription(`**${code.toUpperCase()}** has expired and is no longer valid.`)
-            .setFooter({text:"Konvert Exchange"}).setTimestamp()]}).catch(()=>{});
+          await message.reply({content:`**${code.toUpperCase()}** has ended.`,allowedMentions:{parse:[]}}).catch(()=>{});
           return;
         }
         // Check max uses
         if(p.maxUses&&p.uses>=p.maxUses){
           p.active=false;
           savePromos();
-          await message.reply({embeds:[new EmbedBuilder()
-            .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-            .setTitle("Promo Code Fully Redeemed")
-            .setDescription(`**${code.toUpperCase()}** has reached its maximum number of uses.`)
-            .setFooter({text:"Konvert Exchange"}).setTimestamp()]}).catch(()=>{});
+          await message.reply({content:`**${code.toUpperCase()}** has been used up.`,allowedMentions:{parse:[]}}).catch(()=>{});
           return;
         }
         // Check if already used
         if(p.usedBy&&p.usedBy.includes(message.author.id)){
-          await message.reply({embeds:[new EmbedBuilder()
-            .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-            .setTitle("Already Applied")
-            .setDescription(`You've already used **${code.toUpperCase()}** on a previous exchange.`)
-            .setFooter({text:"Konvert Exchange"}).setTimestamp()]}).catch(()=>{});
+          await message.reply({content:`You already used **${code.toUpperCase()}** on an exchange.`,allowedMentions:{parse:[]}}).catch(()=>{});
           return;
         }
         // Apply promo to ticket
@@ -17858,20 +18165,7 @@ client.on(Events.MessageCreate,async message=>{
         const newFee=Math.max(origFee*(1-p.discount/100),0.01);
         const savedAmt=origFee-newFee;
         ticket.feeUSD=newFee;
-        await message.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Promo Applied",iconURL:IMG.LOGO})
-          .setTitle("Promo Code Applied!")
-          .setDescription(`**${code.toUpperCase()}** has been applied to your exchange.\n\u200b`)
-          .addFields(
-            {name:"Original Fee",value:`**${fmtUSD(origFee)}**`,inline:true},
-            {name:"Discount",value:`**${p.discount}% off the fee**`,inline:true},
-            {name:"New Fee",value:`**${fmtUSD(newFee)}**`,inline:true},
-            {name:"You Save",value:`**${fmtUSD(savedAmt)}**`,inline:true},
-            {name:"Uses Left",value:p.maxUses?`**${p.maxUses-p.uses}**`:"Unlimited",inline:true},
-            {name:"Expires",value:p.expiresAt?`<t:${Math.floor(p.expiresAt/1000)}:R>`:"Never",inline:true},
-          )
-          .setFooter({text:"Konvert Exchange  ·  Fee updated for this exchange"})
-          .setTimestamp()]}).catch(()=>{});
+        await picSend(x=>message.reply(x),await promoPayload(code,p,origFee,newFee,savedAmt),priceCanAttach(message.channel)).catch(()=>{});
         return;
       }
     }
@@ -17889,27 +18183,14 @@ client.on(Events.MessageCreate,async message=>{
   if(convMatch){
     const rawAmt=parseFloat(convMatch[1].replace(/,/g,""));
     const fromRaw=convMatch[2].toUpperCase(),toRaw=convMatch[3].toUpperCase();
-    if(isNaN(rawAmt)||rawAmt<=0)return;
-    const FIAT_SYM=FX_SYM;                                              // (v35: the rates are Google's, see fxRate; the fixed table is gone)
+    if(isNaN(rawAmt)||rawAmt<=0||rawAmt>1e12)return;
     const isCoin=s=>isKnownCoin(s),isFiat=isFiatCode;
     if(!isCoin(fromRaw)&&!isFiat(fromRaw))return;
     if(!isCoin(toRaw)&&!isFiat(toRaw))return;
     try{
       const cv=await fxConvert(rawAmt,fromRaw,toRaw,getPrice);
       if(cv.fail){await message.reply({content:isFiat(cv.fail)?`Could not fetch the **${cv.fail}** exchange rate right now. Try again in a moment.`:`Could not fetch price for **${cv.fail}**.`}).catch(()=>{});return;}
-      const amtUSD=cv.usd,result=cv.out;
-      const fmtR=n=>{if(n>=1000)return n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});if(n>=1)return n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:4});if(n>=0.01)return n.toFixed(4);return n.toFixed(8);};
-      const fromSym=isFiat(fromRaw)?(FIAT_SYM[fromRaw]||fromRaw+" "):"";
-      const toSym=isFiat(toRaw)?(FIAT_SYM[toRaw]||toRaw+" "):"";
-      const color=(isCoin(fromRaw)||isCoin(toRaw))?0x7C4DFF:0x7C4DFF;
-      const embed=new EmbedBuilder().setColor(color).setAuthor({name:"Konvert Exchange  ·  Converter",iconURL:IMG.LOGO})
-        .setTitle(fromSym+rawAmt.toLocaleString("en-US")+" "+fromRaw+"  \u2192  "+toSym+fmtR(result)+" "+toRaw)
-        .addFields({name:"You have",value:`**${fromSym}${rawAmt.toLocaleString("en-US")} ${fromRaw}**`,inline:true},{name:"You get",value:`**${toSym}${fmtR(result)} ${toRaw}**`,inline:true},{name:"\u2248 USD Value",value:`**$${amtUSD.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}**`,inline:true})
-        .setFooter({text:`Konvert Exchange  ·  ${fxLabel(cv.used)||"Live rates"}  ·  Open a ticket to exchange`}).setTimestamp();
-      let _lg=null;
-      for(const c of [fromRaw,toRaw])if(!_lg&&isCoin(c))_lg=await coinLogo(c);
-      if(_lg)embed.setThumbnail(_lg);
-      await message.reply({embeds:[embed]}).catch(()=>{});
+      await picSend(x=>message.reply(x),await convertPayload(message.guild,rawAmt,fromRaw,toRaw,cv,kxTooFast(message.author.id)),priceCanAttach(message.channel)).catch(()=>{});      // v74: the same picture as /convert
     }catch(e){console.log("[autoConvert]",e.message);}
     return;
   }
@@ -17993,19 +18274,8 @@ async function alertNameChange(guild,userId,kind,before,after){
         console.log(`[nameChange] ${kind} change in ${chId} logged quietly: ${before} -> ${after}`);
         continue;
       }
-      await ch.send({embeds:[new EmbedBuilder()
-        .setColor(0xef4444)
-        .setAuthor({name:"Konvert Exchange  ·  Security Alert",iconURL:IMG.LOGO})
-        .setTitle("Name Changed Mid-Ticket")
-        .setDescription(`<@${userId}> just changed their **${kind}** while this ticket is open.\n\nThis is a common impersonation tactic. Verify you are still talking to the same person before sending anything.`)
-        .addFields(
-          {name:"Before",value:"`"+String(before).slice(0,100)+"`",inline:true},
-          {name:"After",value:"`"+String(after).slice(0,100)+"`",inline:true},
-          {name:"User ID",value:"`"+userId+"`",inline:false},
-        )
-        .setFooter({text:"Konvert Exchange  ·  User IDs never change \u2014 always verify by ID"})
-        .setTimestamp()
-      ]}).catch(()=>{});
+      {const q=x=>`\`${String(x).replace(/`/g,"'").slice(0,100)}\``;
+      await ch.send({embeds:[kEmbed("Security","bad").setTitle("Name Changed").setDescription(`<@${userId}> changed their **${kind}** in the middle of this ticket: ${q(before)} → ${q(after)}\nCheck that this is still the same person before you send anything. The ID never changes: \`${userId}\``)]}).catch(()=>{});}
       console.log(`[nameChange] ${kind} alert in ${chId}: ${before} -> ${after}`);
     }
   }catch(e){console.error("[nameChange]",e.message);}
@@ -18076,7 +18346,7 @@ client.on(Events.GuildMemberAdd,async member=>{
     const WELCOME_CHANNEL="1477787759799435344";
     const ch=guild.channels.cache.get(WELCOME_CHANNEL);
     if(!ch)return;
-    await ch.send({content:`<@${member.id}>`,embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setThumbnail(member.user.displayAvatarURL({size:256})).setDescription(`Welcome to Konvert, <@${member.id}>. \u2014 Member **#${guild.memberCount}**\n\nReady to exchange? Open a ticket in <#${CONFIG.EXCHANGE_CHANNEL}>.\n\u200b`).setFooter({text:"Konvert Exchange  ·  Fast  ·  Safe  ·  Simple"}).setTimestamp()]});
+    await picSend(x=>ch.send(x),await welcomePayload(member),priceCanAttach(ch));
   }catch(e){console.error("Welcome error:",e.message);}
 });
 
@@ -18099,6 +18369,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       const cmd=interaction.commandName;
 
       if(cmd==="card"||cmd==="verify"||cmd==="recap"||cmd==="exchangerstats"||cmd==="exchangerboard")return void await kxCommand(interaction,cmd);      // v64, v65
+      if(PIC_CMDS.has(cmd))return void await picCommand(interaction,cmd);      // v74
       if(cmd==="help"||cmd==="postguide"){return handleGuide(interaction,{post:cmd==="postguide"});}
 
       if(cmd==="postexchange"){await interaction.channel.send({embeds:[mainEmbed()],components:mainButtons()});return interaction.reply({content:"Exchange embed posted.",flags:64});}
@@ -18126,116 +18397,26 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(cmd==="postmm"){try{await interaction.channel.send({embeds:[mmInfoEmbed()]});}catch(e){return interaction.reply({content:`Couldn't post here: ${e.message}`,flags:64});}return interaction.reply({content:"Middleman info posted.",flags:64});}
 
 
-      if(cmd==="rates"){await interaction.deferReply();
-        const _re=await Promise.race([buildRatesEmbed(),new Promise((_,r)=>setTimeout(()=>r(new Error("t")),7000))]).catch(()=>null);
-        if(!_re)return interaction.editReply("Could not fetch rates right now. Try again.");
-        return interaction.editReply({embeds:[_re],components:[new ActionRowBuilder().addComponents(kBtn("btn_refresh_rates","Refresh",ButtonStyle.Secondary))]});}
-
-      if(cmd==="fee"){
-        const amt=interaction.options.getNumber("amount_usd");
-        if(!amt||amt<=0)return interaction.reply({content:"Please enter a valid amount greater than $0.",flags:64});
-        await interaction.deferReply({flags:64});
-        const _feeVol=getUserVolume(interaction.user.id),_feeVip=isVipVolume(_feeVol);
-        const [btcP,ethP,solP]=await Promise.all([getPrice("BTC"),getPrice("ETH"),getPrice("SOL")]);
-        return interaction.editReply({embeds:[feeEmbed(amt,{vip:_feeVip,prices:{BTC:btcP,ETH:ethP,SOL:solP}})]});
-      }
-
       if(cmd==="price"){
         await interaction.deferReply();
         const rawIn=String(interaction.options.getString("coin")||""),coin=_symOf(rawIn);
-        const note=t=>interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setDescription(t)]});
+        const note=t=>interaction.editReply({content:t});
         if(!coin)return note(`**${rawIn.toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,20)||"That"}** is not a coin ticker. Try BTC, ETH, XMR, SOL, LTC, BNB, XRP, DOGE and more.`);
         const q=await Promise.race([quoteCoin(coin),new Promise(r=>setTimeout(()=>r(null),9000))]).catch(()=>null);
         if(!q)return isKnownCoin(coin)?interaction.editReply(`Could not fetch **${coin}** price right now. Try again in a moment.`):note(`**${coin}** is not supported. Try BTC, ETH, XMR, SOL, LTC, BNB, XRP, DOGE and more.`);
         return priceSend(p=>interaction.editReply(p),coin,q,await coinLogo(coin,q),interaction.appPermissions?interaction.appPermissions.has(PermissionFlagsBits.AttachFiles):undefined);
       }
 
-      if(cmd==="convert"){
-        await interaction.deferReply();
-        const amount=interaction.options.getNumber("amount"),from=interaction.options.getString("from").toUpperCase(),to=interaction.options.getString("to").toUpperCase();
-        if(!amount||amount<=0)return interaction.editReply("Please enter a valid amount greater than 0.");
-        const _nm=x=>{const u=String(x||"").trim().toUpperCase();return isFiatCode(u)?u:resolveCoin(x);};
-        const fromNorm=_nm(from),toNorm=_nm(to);
-        const _pr=t=>new Promise(r=>setTimeout(()=>r(null),t));
-        const _no=x=>interaction.editReply(isFiatCode(x)?`Could not fetch the **${x}** exchange rate right now. Try again in a moment.`:isKnownCoin(x)?`Could not fetch price for **${x}**. Try again.`:`**${x}** not recognised.`);
-        const cv=await fxConvert(amount,fromNorm,toNorm,c=>Promise.race([getPrice(c),_pr(9000)]));      // (v35: currency rates are Google's, see fxRate)
-        if(cv.fail)return _no(cv.fail);
-        const amtUSD=cv.usd,result=cv.out,fee=calcFee(amtUSD,"send"),toPrice=cv.toPrice||1,youGet=result-(fee/toPrice);
-        const isToFiat=isFiatCode(toNorm),receiveUSD=isToFiat?youGet:youGet*toPrice;
-        const youGetDisplay=isToFiat?fxMoney(toNorm,youGet):`${youGet.toFixed(6)} ${toNorm}`;
-        const usdDisplay=isToFiat?youGetDisplay:`≈${fmtUSD(receiveUSD)}`;
-        return interaction.editReply({embeds:[slim("Conversion").setDescription(`**${amount} ${fromNorm}** → **${toNorm}**`)
-          .addFields({name:"You send",value:`**${amount} ${fromNorm}**`,inline:true},{name:"Est. fee",value:`**${fmtUSD(fee)}**`,inline:true},{name:"You receive",value:isToFiat?`**${youGetDisplay}**`:`**${youGetDisplay}**\n${usdDisplay}`,inline:true})
-          .setFooter({text:`Konvert Exchange  ·  Estimate only${fxLabel(cv.used)?`  ·  ${fxLabel(cv.used)}`:""}`})]});
-      }
-
-      if(cmd==="stats"){
-        await interaction.deferReply();
-        const target=interaction.options.getUser("user")||interaction.user;
-        const isSelf=target.id===interaction.user.id;
-        const DONE_STATUS=["vouched","completed"];
-        // Always read from _mem first (already loaded from Postgres on startup)
-        const _ticketSource=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
-        const allT=Object.values(_ticketSource);
-        const realTrades=allT.filter(t=>
-          t.userId===target.id&&
-          DONE_STATUS.includes(t.status)&&
-          t.method!=="adjustment"&&
-          t.amountUSD&&
-          parseFloat(t.amountUSD)>0
-        );
-        const volume=getUserVolume(target.id);
-        const avg=realTrades.length>0?realTrades.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0)/realTrades.length:0;
-        const topM=topOf(realTrades,"method"),topC=topOf(realTrades,"coin");
-        const tier=getTier(volume),nextTier=getNextTier(volume),needed=nextTier?Math.max(nextTier.min-volume,0):0;
-        const last=realTrades.length>0?[...realTrades].sort((a,b)=>(b.completedAt||0)-(a.completedAt||0))[0]:null;
-        
-        const tierStatus=nextTier?`**${tier.label}** \u2014 ${fmtUSD(needed)} away from **${nextTier.label}**`:`**${tier.label}** \u2014 Maximum tier reached`;
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF)
-          .setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-          .setTitle(isSelf?"Your Stats":`${target.username}'s Stats`)
-          .setThumbnail(target.displayAvatarURL({size:256}))
-          .setDescription(`**${tier.label}**${isVipVolume(volume)?"  \u00B7  VIP":""} \u2014 ${nextTier?`${fmtUSD(Math.max(nextTier.min-volume,0))} to ${nextTier.label}`:"Max tier reached"}\n\u200b`)
-          .addFields(
-            {name:"Exchanges",value:`**${realTrades.length}**`,inline:true},
-            {name:"Volume",value:`**${volume>0?fmtUSD(volume):"$0.00"}**`,inline:true},
-            {name:"Avg Exchange",value:`**${avg>0?fmtUSD(avg):"\u2014"}**`,inline:true},
-            {name:"Top Method",value:topM?`**${topM.name}**`:noTop(realTrades),inline:true},
-            {name:"Top Coin",value:topC?`**${topC.name}**`:noTop(realTrades),inline:true},
-            {name:"Last Exchange",value:last?.completedAt?`<t:${Math.floor(last.completedAt/1000)}:R>`:"\u2014",inline:true},
-          )
-          .setImage(IMG.BANNER)
-          .setFooter({text:`Konvert Exchange  ·  ${tier.label}`})
-          .setTimestamp()]});
-
-      }
-
-      if(cmd==="leaderboard"){
-        await interaction.deferReply();
-        return interaction.editReply({embeds:[await buildLbEmbed(interaction.guild)]});
-      }
-
-      if(cmd==="market"){
-        await interaction.deferReply();
-        const qs=await quoteMany(RATE_COINS,8000);
-        const rows=RATE_COINS.map(coin=>{const q=qs[coin];return q&&q.change!==null&&q.change!==undefined?{coin,price:q.usd,change:q.change}:null;}).filter(Boolean);
-        if(rows.filter(r=>!STABLE.has(r.coin)).length<3)return interaction.editReply("Could not load market data right now. Try again in a moment.");      // the two stablecoins alone are not a market
-        const gainers=[...rows].sort((a,b)=>b.change-a.change).slice(0,3),losers=[...rows].sort((a,b)=>a.change-b.change).slice(0,3);
-        const avg=(rows.reduce((s,r)=>s+r.change,0)/rows.length).toFixed(2);
-        const fmt2=n=>n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-        return interaction.editReply({embeds:[slim("Market Summary").addFields({name:"Market Sentiment",value:`**${parseFloat(avg)>=0?"Bullish \u25B2":"Bearish \u25BC"}**  \u00b7  Avg 24h: **${avg}%**`,inline:false},{name:"Top Gainers",value:gainers.map(r=>`\`${r.coin.padEnd(5)}\` **\u25B2 ${r.change.toFixed(2)}%**  $${fmt2(r.price)}`).join("\n"),inline:true},{name:"Top Losers",value:losers.map(r=>`\`${r.coin.padEnd(5)}\` **\u25BC ${Math.abs(r.change).toFixed(2)}%**  $${fmt2(r.price)}`).join("\n"),inline:true}).setFooter({text:"Konvert Exchange  ·  Live market data"})]});
-      }
-
-      if(cmd==="wallets"){const w=load("wallets"),fields=Object.entries(w).length?Object.entries(w).map(([coin,addr])=>({name:coin,value:`\`${addr}\``,inline:true})):[{name:"No wallets set",value:"Owner: use /setwallet to add addresses.",inline:false}];return interaction.reply({embeds:[base("Deposit Wallets").setThumbnail(IMG.LOGO).setDescription("Send funds **only** to addresses confirmed by staff **inside your ticket**.\n__Never send to any address given outside of your ticket.__\n\u200b").addFields(fields).setFooter({text:"Konvert Exchange  ·  Always verify with staff before sending"})],flags:64});}
+      if(cmd==="wallets"){const w=Object.entries(load("wallets"));return interaction.reply({embeds:[kEmbed("Addresses").setTitle("Deposit Addresses").setDescription([...(w.length?w.map(([c,a])=>`**${c}**\n\`${a}\``):["None are set."]),kNote("Only send to an address that staff confirm in your ticket.")].join("\n"))],flags:64});}
       if(cmd==="mm"){return interaction.reply({embeds:[mmGuideEmbed()]});}
 
       if(cmd==="mine"){
         const userId=interaction.user.id,cooldownMs=3*60*60*1000,remaining=cooldownMs-(Date.now()-(state.cooldowns[userId]||0));
-        if(remaining>0){const hrs=Math.floor(remaining/3600000),mins=Math.ceil((remaining%3600000)/60000);return interaction.reply({embeds:[base("Mine · On Cooldown").setDescription(`You can mine again in **${hrs>0?`${hrs}h ${mins}m`:`${mins}m`}**.`).setFooter({text:"Konvert Mine  ·  Once every 3 hours"})],flags:64});}
+        if(remaining>0){const hrs=Math.floor(remaining/3600000),mins=Math.ceil((remaining%3600000)/60000);return interaction.reply({content:`You can play again in **${hrs>0?`${hrs}h ${mins}m`:`${mins}m`}**.`,flags:64});}
         state.cooldowns[userId]=Date.now();
         const pos=Array.from({length:25},(_,i)=>i).sort(()=>Math.random()-0.5);
         state.mineGames[userId]={diamonds:pos.slice(0,3),bombs:pos.slice(3,25),revealed:[],found:0,tries:0,over:false};
-        return interaction.reply({embeds:[base("Konvert Mine").setColor(0x7C4DFF).setDescription("Find all **3 Exchange Passes** hidden in the grid.\nHit a bomb and it's over. You have **3 clicks**.\n\u200b").addFields({name:"Passes Found",value:"**0 / 3**",inline:true},{name:"Clicks Left",value:"**3**",inline:true},{name:"Prize",value:"Free Exchange Pass",inline:true}).setFooter({text:"Konvert Mine  ·  Cooldown: 3 hours"})],components:buildMineGrid(userId,state.mineGames[userId]),flags:64});
+        return interaction.reply({embeds:[mineCard([kHero("Find the 3 passes"),"3 clicks. One bomb ends it."])],components:buildMineGrid(userId,state.mineGames[userId]),flags:64});
       }
 
       if(cmd==="vouch"){
@@ -18256,13 +18437,12 @@ client.on(Events.InteractionCreate,async interaction=>{
         return interaction.reply({content:`Vouch recorded \u2014 <@${clientUser.id}> exchanged with <@${exchUser.id}>.`,flags:64});
       }
 
-      if(cmd==="ticket"){const tickets=load("tickets"),found=Object.entries(tickets).find(([,t])=>t.userId===interaction.user.id&&t.status==="open");if(!found)return interaction.reply({content:"You don't have an open ticket. Use **Exchange Now** to start one.",flags:64});const [channelId,t]=found,d=dealOf(t),status=t.reported?"Under owner review":t.mmPending?"Waiting for you to confirm the middleman":t.completionPending?"Waiting for you to confirm completion":t.claimedBy?`Claimed by <@${t.claimedBy}>`:"Waiting for an exchanger";return interaction.reply({embeds:[base("Your Open Ticket").setDescription(`${dealHead(d)}\n\u200b`).addFields({name:"Channel",value:`<#${channelId}>`,inline:true},{name:"Status",value:status,inline:true},{name:"Opened",value:t.createdAt?`<t:${Math.floor(t.createdAt/1000)}:R>`:"Earlier",inline:true}).setFooter({text:"Konvert Exchange  ·  All communication stays in your ticket"})],flags:64});}
-      if(cmd==="howto"){return interaction.reply({embeds:[howtoEmbed()],flags:64});}
-      if(cmd==="ping"){const sent=Date.now();await interaction.deferReply({flags:64});return interaction.editReply({embeds:[base("Bot Status").setThumbnail(IMG.LOGO).setDescription("**All systems operational.** Konvert is online and ready.\n\u200b").addFields({name:"Status",value:"**Online**",inline:true},{name:"Latency",value:`**${Date.now()-sent}ms**`,inline:true},{name:"API Latency",value:client.ws.ping>=0?`**${client.ws.ping}ms**`:"**—**",inline:true}).setFooter({text:`Konvert Exchange  ·  Bot Status  ·  ${BUILD_TEXT}`})]});}
+      if(cmd==="ticket"){const tickets=load("tickets"),found=Object.entries(tickets).find(([,t])=>t.userId===interaction.user.id&&t.status==="open");if(!found)return interaction.reply({content:"You don't have an open ticket. Use **Exchange Now** to start one.",flags:64});const [channelId,t]=found,d=dealOf(t),status=t.reported?"Under owner review":t.mmPending?"Waiting for you to confirm the middleman":t.completionPending?"Waiting for you to confirm completion":t.claimedBy?`Claimed by <@${t.claimedBy}>`:"Waiting for an exchanger";return interaction.reply({embeds:[kEmbed("Your Ticket").setDescription(`${dealHead(d)}\n<#${channelId}>  ·  ${status}${t.createdAt?`  ·  opened <t:${Math.floor(t.createdAt/1000)}:R>`:""}`)],flags:64});}
+      if(cmd==="ping"){const sent=Date.now();await interaction.deferReply({flags:64});return interaction.editReply({content:`**Online**  ·  answers in ${Date.now()-sent} ms${client.ws.ping>=0?`  ·  Discord ${client.ws.ping} ms`:""}  ·  ${BUILD_TEXT}`});}
 
       if(cmd==="calc"){await interaction.deferReply({flags:64});const rc=await ratesChannel(interaction.guild).catch(()=>({}));if(!rc.ch)return interaction.editReply(rc.off?"Live rates are off. `$rates here` in a channel turns them on there.":"There's no live rates channel. Type `$rates here` in the channel they should go to.");await autoRates(interaction.guild);return interaction.editReply(`Rates posted in <#${rc.ch.id}>.`);}
       if(cmd==="setwallet"){const coin=interaction.options.getString("coin").toUpperCase(),addr=interaction.options.getString("address");const w=load("wallets");w[coin]=addr;save("wallets",w);log(interaction.guild,`WALLET: ${interaction.user.tag} set ${coin} to ${addr}`);return interaction.reply({content:`**${coin}** deposit address updated to \`${addr}\``,flags:64});}
-      if(cmd==="announce"){const message=interaction.options.getString("message"),channelId=interaction.options.getString("channel"),ping=interaction.options.getString("ping")||"none",ch=interaction.guild.channels.cache.get(channelId);if(!ch)return interaction.reply({content:"Channel not found.",flags:64});const pingStr=ping==="everyone"?"@everyone ":ping==="here"?"@here ":"";await ch.send({content:pingStr||undefined,embeds:[base("Konvert Announcement").setThumbnail(IMG.LOGO).setDescription(message).setFooter({text:`Konvert Exchange  ·  Announced by ${interaction.user.tag}  ·  Konvert`})]});return interaction.reply({content:"Announced.",flags:64});}
+      if(cmd==="announce"){const message=interaction.options.getString("message"),channelId=interaction.options.getString("channel"),ping=interaction.options.getString("ping")||"none",ch=interaction.guild.channels.cache.get(channelId);if(!ch)return interaction.reply({content:"Channel not found.",flags:64});const pingStr=ping==="everyone"?"@everyone ":ping==="here"?"@here ":"";await ch.send({content:pingStr||undefined,embeds:[kEmbed("Announcement").setDescription(message)]});return interaction.reply({content:"Announced.",flags:64});}
       if(cmd==="blacklist"){const target=interaction.options.getUser("user"),reason=interaction.options.getString("reason")||"No reason given";if(isOwner(target.id))return interaction.reply({content:"Owners can't be blacklisted.",flags:64});const bl=load("blacklist");bl[target.id]={tag:target.tag,reason,by:interaction.user.tag,at:Date.now()};save("blacklist",bl);log(interaction.guild,`BLACKLIST: ${target.tag} -- ${reason}`);return interaction.reply({content:`**${target.tag}** blacklisted. Reason: ${reason}`,flags:64});}
       if(cmd==="unblacklist"){const target=interaction.options.getUser("user");const bl=load("blacklist");delete bl[target.id];save("blacklist",bl);return interaction.reply({content:`**${target.tag}** removed from blacklist.`,flags:64});}
       if(cmd==="closeticket"){
@@ -18272,59 +18452,30 @@ client.on(Events.InteractionCreate,async interaction=>{
         const isDealComplete=!reason||reason.toLowerCase().includes("complete")||reason.toLowerCase().includes("done");
         const isCancelled=reason.toLowerCase().includes("cancel");
         const closeTitle=isCancelled?`Deal Cancelled`:isDealComplete?`Deal Complete`:`Ticket Closed`;
-        await interaction.editReply({embeds:[new EmbedBuilder()
-          .setColor(isCancelled?UI.mute:isDealComplete?UI.ok:UI.mute)
-          .setAuthor(kAuthor("Ticket"))
-          .setTitle(closeTitle)
-          .setDescription(`${isCancelled?"This exchange has been cancelled.":"This exchange has been completed and the ticket is now closed."}
-Deleting in 10 seconds.`)
-          .setTimestamp()]});
+        await interaction.editReply({embeds:[kEmbed("Ticket",isDealComplete&&!isCancelled?"ok":"mute").setTitle(closeTitle).setDescription("This channel closes in 10 seconds.")]});
         setTimeout(()=>interaction.channel.delete().catch(()=>{}),10000);return;
       }
-      if(cmd==="cancelticket"){const reason=interaction.options.getString("reason")||"Cancelled by staff";await interaction.deferReply();{const _mw=await mmBeforeClose(interaction.channel,true).catch(()=>null);if(_mw)return interaction.editReply({content:_mw});}const tickets=load("tickets");if(tickets[interaction.channel.id]){tickets[interaction.channel.id].status="cancelled";tickets[interaction.channel.id].cancelledAt=Date.now();save("tickets",tickets);const t=tickets[interaction.channel.id];try{const mem=await interaction.guild.members.fetch(t.userId).catch(()=>null);if(mem)await mem.send({embeds:[base("Ticket Cancelled").setDescription(`Your Konvert exchange ticket has been cancelled by staff.\n**Reason:** ${reason}\n\nIf this is a mistake, please open a new ticket.`).setFooter({text:"Konvert Exchange"})]}).catch(()=>{});}catch{}}await interaction.editReply({embeds:[kEmbed("Ticket","mute").setTitle(`Deal Cancelled`).setDescription(`This exchange has been cancelled.${reason&&reason!=="Cancelled by staff"?`\n**Reason:** ${reason}`:""}\nDeleting in 10 seconds.`).setTimestamp()]});log(interaction.guild,`CANCELLED: #${interaction.channel.name} by ${interaction.user.tag}`);setTimeout(()=>interaction.channel.delete().catch(()=>{}),10000);return;}
+      if(cmd==="cancelticket"){const reason=interaction.options.getString("reason")||"Cancelled by staff";await interaction.deferReply();{const _mw=await mmBeforeClose(interaction.channel,true).catch(()=>null);if(_mw)return interaction.editReply({content:_mw});}const tickets=load("tickets");if(tickets[interaction.channel.id]){tickets[interaction.channel.id].status="cancelled";tickets[interaction.channel.id].cancelledAt=Date.now();save("tickets",tickets);const t=tickets[interaction.channel.id];try{const mem=await interaction.guild.members.fetch(t.userId).catch(()=>null);if(mem)await mem.send({embeds:[kEmbed("Ticket","mute").setTitle("Your Ticket Was Cancelled").setDescription(`**Reason:** ${reason}\nA mistake? Open a new ticket.`)]}).catch(()=>{});}catch{}}await interaction.editReply({embeds:[kEmbed("Ticket","mute").setTitle("Deal Cancelled").setDescription(`${reason&&reason!=="Cancelled by staff"?`**Reason:** ${reason}\n`:""}This channel closes in 10 seconds.`)]});log(interaction.guild,`CANCELLED: #${interaction.channel.name} by ${interaction.user.tag}`);setTimeout(()=>interaction.channel.delete().catch(()=>{}),10000);return;}
 
       if(cmd==="openticket"){
         await interaction.deferReply();
         const allRoleIds=[...Object.values(CONFIG.ROLES),CONFIG.STAFF_ROLE,CONFIG.EXCHANGER_ROLE].filter(Boolean),uniqueRoles=[...new Set(allRoleIds)],addedRoles=[];
         for(const roleId of uniqueRoles){try{const role=await interaction.guild.roles.fetch(roleId).catch(()=>null);if(!role)continue;await interaction.channel.permissionOverwrites.edit(roleId,{ViewChannel:true,SendMessages:true,ReadMessageHistory:true});addedRoles.push(`<@&${roleId}>`);}catch{}}
-        await interaction.editReply({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Ticket Opened to All Exchangers").setDescription("This ticket is now **visible to all Konvert exchangers**.\n\nAny available handler can step in and assist with this exchange.\n\u200b").addFields({name:"Roles Added",value:addedRoles.length?addedRoles.join("  "):"None configured",inline:false}).setFooter({text:"Konvert Exchange  ·  Open Ticket"}).setTimestamp()]});
+        await interaction.editReply({embeds:[kEmbed("Ticket").setTitle("Open To Every Exchanger").setDescription(`Any exchanger can take this ticket now.${addedRoles.length?`\n${addedRoles.join("  ")}`:""}`)]});
         return;
       }
 
       if(cmd==="add"||cmd==="remove")return ticketAccessSlash(interaction,cmd);
-      if(cmd==="note"){const text=interaction.options.getString("text");await interaction.channel.send({embeds:[new EmbedBuilder().setColor(0xFFB347).setAuthor({name:`Staff Note · ${interaction.user.tag}`,iconURL:interaction.user.displayAvatarURL()}).setDescription(text).setTimestamp().setFooter({text:"Konvert Exchange  ·  Staff Note"})]});return interaction.reply({content:"Note added.",flags:64});}
-      if(cmd==="volume"){const all=Object.values(load("tickets")),done=all.filter(t=>t.status==="vouched"&&t.amountUSD&&t.method!=="adjustment"),totalVol=done.reduce((s,t)=>s+(t.amountUSD||0),0),totalFees=done.reduce((s,t)=>s+(t.feeUSD||0),0),open=all.filter(t=>t.status==="open").length,today=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<86400000);const topMethod=topOf(done,"method");return interaction.reply({embeds:[base("Konvert Volume Stats").setThumbnail(IMG.LOGO).addFields({name:"Total Exchanges",value:`**${done.length}** exchange${done.length===1?"":"s"}`,inline:true},{name:"Total Volume",value:`**${fmtUSD(totalVol)}**`,inline:true},{name:"Total Fees",value:`**${fmtUSD(totalFees)}**`,inline:true},{name:"Open Tickets",value:`**${open}**`,inline:true},{name:"Today's Volume",value:`**${fmtUSD(today.reduce((s,t)=>s+(t.amountUSD||0),0))}** (${nExchanges(today.length)})`,inline:true},{name:"Top Method",value:topMethod?`**${topMethod.name}** (${topMethod.n})`:noTop(done),inline:true}).setFooter({text:"Konvert Exchange  ·  Server Volume Statistics"})],flags:64});}
-
-      if(cmd==="snapshot"){
-        await interaction.deferReply({flags:64});
-        const guild=interaction.guild,all=Object.values(load("tickets")),done=all.filter(t=>["vouched","completed"].includes(t.status)&&t.amountUSD&&t.method!=="adjustment"),open=all.filter(t=>t.status==="open"&&t.method!=="adjustment");const today=done.filter(t=>t.completedAt&&t.completedAt>=bizDayStart(Date.now())),week=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<7*86400000),totalVol=done.reduce((s,t)=>s+(t.amountUSD||0),0);
-        const topMethod=topOf(done,"method"),topEx=[...exTable()].map(([id,e])=>[id,e.n]).sort((a,b)=>b[1]-a[1])[0];
-        await guild.members.fetch();
-        const avgDeal=done.length?fmtUSD(totalVol/done.length):"—";
-        const estNow=new Date(Date.now()-5*3600000);
-        const dateStr=estNow.toLocaleDateString("en-CA",{weekday:"short",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Server Snapshot").setDescription(`${dateStr} EST\n\u200b`).addFields(
-          {name:"Members",value:`${guild.memberCount}`,inline:true},
-          {name:"Open Tickets",value:`${open.length}`,inline:true},
-          {name:"All-Time Exchanges",value:`${done.length}`,inline:true},
-          {name:"Total Volume",value:fmtUSD(totalVol),inline:true},
-          {name:"Today",value:`${nExchanges(today.length)} · ${fmtUSD(today.reduce((s,t)=>s+(t.amountUSD||0),0))}`,inline:true},
-          {name:"This Week",value:`${nExchanges(week.length)} · ${fmtUSD(week.reduce((s,t)=>s+(t.amountUSD||0),0))}`,inline:true},
-          {name:"Avg Deal Size",value:avgDeal,inline:true},
-          {name:"Top Method",value:topMethod?`${topMethod.name} (${topMethod.n})`:noTop(done),inline:true},
-          {name:"Top Exchanger",value:topEx?`<@${topEx[0]}> · ${nExchanges(topEx[1])}`:"—",inline:true},
-        ).setFooter({text:"Konvert Exchange  ·  Owner Snapshot"}).setTimestamp()]});
-      }
-
-
+      if(cmd==="note"){const text=interaction.options.getString("text");await interaction.channel.send({embeds:[new EmbedBuilder().setColor(UI.warn).setAuthor({name:`Staff Note  ·  ${interaction.user.username}`,iconURL:interaction.user.displayAvatarURL()}).setDescription(text)]});return interaction.reply({content:"Note added.",flags:64});}
       if(cmd==="thankclient"){
         const target=interaction.options.getUser("client"),amount=interaction.options.getNumber("amount")||null;
-        const vol=getUserVolume(target.id),tradeCount=getUserDealCount(target.id),tier=getTier(vol),feePreview=amount?`Your rate on your next **${fmtUSD(amount)}** exchange: **${feeRate(amount,"send")}%**`:null;
-        try{await target.send({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Thank You for Exchanging with Us").setThumbnail(IMG.LOGO).setDescription(`Hey <@${target.id}> — your exchange has been completed successfully.\n\nWe appreciate your trust in **Konvert Exchange**. Every deal matters to us and we look forward to exchanging with you again.\n\u200b`).addFields({name:"Your Tier",value:`**${tier.label}**`,inline:true},{name:"Exchanges With Us",value:`**${tradeCount}** exchange${tradeCount===1?"":"s"}`,inline:true},{name:"Total Exchanged",value:vol>0?`**${fmtUSD(vol)}**`:"—",inline:true},{name:"Come Back Anytime",value:"Head to our exchange channel anytime.\n**Fast  \u00b7  Safe  \u00b7  Simple  \u00b7  Private**",inline:false},...(feePreview?[{name:"Your Rate Preview",value:feePreview,inline:false}]:[])).setImage(IMG.DEAL).setFooter({text:"Konvert Exchange  ·  Thank you for your business"}).setTimestamp()]});return interaction.reply({content:`Thank-you card sent to **${target.tag}**.`,flags:64});}
-        catch{return interaction.reply({content:`Could not DM **${target.tag}**. They may have DMs disabled.`,flags:64});}
+        await interaction.deferReply({flags:64});
+        const vol=getUserVolume(target.id),n=getUserDealCount(target.id),card=await cardPicture(await cardFacts(interaction.guild,target),false).catch(()=>null);
+        const e=kEmbed("Thank You","ok").setTitle("Thank You For Exchanging With Us").setDescription([vol>0?`**${fmtUSD(vol)}** in **${_exN(n)}** so far. This is your member card.`:"This is your member card.",amount?`Your rate on the next **${fmtUSD(amount)}**: **${_pctText(feeRate(amount,"send",isVipVolume(vol)))}**`:""].filter(Boolean).join("\n"));
+        try{await target.send({embeds:[card?e.setImage("attachment://konvert-card.png"):e],...(card?{files:[{attachment:card,name:"konvert-card.png"}]}:{}),components:[kRow(kStart(interaction.guild))].filter(r=>r.components.length)});return interaction.editReply({content:`Thank-you card sent to **${target.tag}**.`});}
+        catch{return interaction.editReply({content:`Could not DM **${target.tag}**. They may have DMs disabled.`});}
       }
 
-      if(cmd==="passes"){const holders=Object.entries(state.passes).filter(([,v])=>v>0);if(!holders.length)return interaction.reply({content:"No exchange passes have been won yet.",flags:64});return interaction.reply({embeds:[base("Exchange Pass Holders").setThumbnail(IMG.LOGO).setDescription(holders.map(([uid,c])=>`<@${uid}> — **${c}** pass${c!==1?"es":""}`).join("\n")).setFooter({text:"Konvert Mine  ·  Won by finding all 3 diamonds"})],flags:64});}
       if(cmd==="postinfo"){await interaction.channel.send({embeds:[infoEmbed()]});return interaction.reply({content:"Info embed posted.",flags:64});}
       if(cmd==="posttos"){await interaction.channel.send({embeds:[tosEmbed()]});return interaction.reply({content:"Terms of Service embed posted.",flags:64});}
       if(cmd==="postrules"){
@@ -18356,7 +18507,7 @@ Deleting in 10 seconds.`)
         const newVol=getUserVolume(target.id);await applyTierRole(interaction.guild,target.id,newVol);
         const tier=getTier(newVol);
         log(interaction.guild,`ADJUSTSTATS: ${interaction.user.tag} adjusted ${target.tag||target.username} by ${amount>0?"+":""}${fmtUSD(amount)} | New total: ${fmtUSD(newVol)} | Reason: ${reason}`);
-        return interaction.reply({embeds:[base("Stats Adjusted").setThumbnail(target.displayAvatarURL({size:128})).setDescription(`Stats updated for <@${target.id}>.\n\u200b`).addFields({name:"Adjustment",value:`**${amount>0?"+":""}${fmtUSD(amount)}**`,inline:true},{name:"New Volume",value:`**${fmtUSD(newVol)}**`,inline:true},{name:"New Tier",value:`**${tier.label}**`,inline:true},{name:"Reason",value:reason,inline:false}).setFooter({text:`Konvert Exchange  ·  Adjusted by ${interaction.user.tag}  ·  Konvert`})],flags:64});
+        return interaction.reply({content:`**${amount>0?"+":""}${fmtUSD(amount)}** for <@${target.id}>. New total: **${fmtUSD(newVol)}**, **${tier.label}**.\nReason: ${reason}`,flags:64,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="suspended"){
@@ -18365,7 +18516,7 @@ Deleting in 10 seconds.`)
         if(!entries.length&&!holds.length)return interaction.reply({content:"No exchangers are currently suspended or on hold.",flags:64});
         const _row=(id,s,tag)=>`<@${id}> \u00B7 ${tag}client <@${s.clientId}> \u00B7 ${s.amountUSD?fmtUSD(s.amountUSD):"—"} \u00B7 <t:${Math.floor((s.at||Date.now())/1000)}:R>\n> ${String(s.reason||"").slice(0,160)}\n> https://discord.com/channels/${interaction.guild.id}/${s.channelId}`;
         const lines=[...entries.map(([id,s])=>_row(id,s,"")),...holds.map(([id,h])=>_row(id,h,`on hold (${h.level}) \u00B7 `))].join("\n\n");
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0xef4444).setAuthor({name:"Konvert Exchange  ·  Suspended Exchangers",iconURL:IMG.LOGO}).setDescription(lines.slice(0,4000)).setFooter({text:`Konvert Exchange  ·  ${entries.length} suspended  ·  ${holds.length} on hold  ·  /reinstate to lift`}).setTimestamp()],flags:64});
+        return interaction.reply({embeds:[kEmbed("Exchangers","bad").setTitle(`${entries.length} Suspended  ·  ${holds.length} On Hold`).setDescription(`${lines.slice(0,3900)}\n\n${kNote("/reinstate lifts it")}`)],flags:64});
       }
 
       if(cmd==="reinstate"){
@@ -18432,12 +18583,7 @@ Deleting in 10 seconds.`)
         await applyTierRole(interaction.guild,toUser.id,newVol).catch(()=>{});
         const newTier=getTier(newVol);
         log(interaction.guild,`TRANSFERSTATS: ${interaction.user.tag} moved ${nExchanges(moved)} (${fmtUSD(movedVol)}) from ${fromUser.tag||fromUser.username} to ${toUser.tag||toUser.username}`);
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Stats Transfer",iconURL:IMG.LOGO}).setTitle("Transfer Complete").addFields(
-          {name:"From",value:`<@${fromUser.id}>\nNow **$0.00** \u00b7 0 exchanges`,inline:true},
-          {name:"To",value:`<@${toUser.id}>\nNow **${fmtUSD(newVol)}** \u00b7 ${nExchanges(getUserDealCount(toUser.id))}`,inline:true},
-          {name:"Moved",value:`**${moved}** exchange${moved===1?"":"s"} \u00b7 **${fmtUSD(movedVol)}** volume`,inline:false},
-          {name:"New Tier",value:`**${newTier.label}**`,inline:true},
-        ).setFooter({text:"Konvert Exchange  ·  Stats transferred"}).setTimestamp()]});
+        return interaction.editReply({content:`Moved **${nExchanges(moved)}** (**${fmtUSD(movedVol)}**) from <@${fromUser.id}> to <@${toUser.id}>, who now has **${fmtUSD(newVol)}** in **${_exN(getUserDealCount(toUser.id))}**: **${newTier.label}**.`,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="resetstats"){                                             // v65: it does what it says. It used to delete every exchange of the client (and with them the exchangers' credit); that is /wipestats
@@ -18484,11 +18630,11 @@ Deleting in 10 seconds.`)
 
 
         try{const member=await interaction.guild.members.fetch(target.id).catch(()=>null);if(member){for(const t of TIERS){if(t.role&&member.roles.cache.has(t.role))await member.roles.remove(t.role).catch(()=>{});}}}catch{}
-        try{await target.send({embeds:[new EmbedBuilder().setColor(0xef4444).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Account Reset").setDescription("Your exchange history and stats have been reset by staff.\n\nIf you believe this is a mistake, please open a support ticket.").setFooter({text:"Konvert Exchange"}).setTimestamp()]});}catch{}
+        try{await target.send({embeds:[kEmbed("Account","bad").setTitle("Your Stats Were Reset").setDescription("Staff reset your exchange history. A mistake? Open a support ticket.")]});}catch{}
         delete state.volumeAdj[target.id];
         updateStatChannel(interaction.guild).catch(()=>{});
         log(interaction.guild,`WIPESTATS: ${interaction.user.tag} wiped ALL data for ${target.tag||target.username} \u2014 ${removed} entries removed`);
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0xef4444).setAuthor({name:"Konvert Exchange  ·  Admin",iconURL:IMG.LOGO}).setTitle("User Wiped").setThumbnail(target.displayAvatarURL({size:128})).setDescription(`All data for <@${target.id}> has been permanently removed.\n\u200b`).addFields({name:"Entries Removed",value:`**${removed}**`,inline:true},{name:"Referral Points",value:"**Cleared**",inline:true},{name:"Tier Roles",value:"**Removed**",inline:true}).setFooter({text:`Konvert Exchange  ·  Wiped by ${interaction.user.tag}`}).setTimestamp()]});
+        return interaction.editReply({content:`Everything about <@${target.id}> is gone: **${removed}** ${removed===1?"record":"records"} and the tier roles. This can't be undone.`,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="complete"){
@@ -18512,9 +18658,9 @@ Deleting in 10 seconds.`)
         if(!ticket){return interaction.editReply({content:"This command can only be used inside your open ticket channel.",flags:64});}
         const [channelId,t]=ticket;
         try{await interaction.channel.permissionOverwrites.edit(interaction.user.id,{SendMessages:false});if(CONFIG.EXCHANGER_ROLE)await interaction.channel.permissionOverwrites.edit(CONFIG.EXCHANGER_ROLE,{SendMessages:false}).catch(()=>{});}catch{}
-        await interaction.channel.send({embeds:[new EmbedBuilder().setColor(0xef4444).setAuthor({name:"Konvert Exchange  ·  Dispute Filed",iconURL:IMG.LOGO}).setTitle("Dispute Filed").setDescription(`<@${interaction.user.id}> has flagged an issue with this exchange.\n\nThis ticket has been **locked** pending staff review. Only owners can unlock it.\n\u200b`).addFields({name:"Filed By",value:`<@${interaction.user.id}>`,inline:true},{name:"Time",value:`<t:${Math.floor(Date.now()/1000)}:F>`,inline:true},{name:"Status",value:"**Under Review**",inline:true}).setFooter({text:"Konvert Exchange  ·  Do not close this ticket until resolved"}).setTimestamp()]});
+        await interaction.channel.send({embeds:[kEmbed("Dispute","bad").setTitle("Dispute Opened").setDescription(`<@${interaction.user.id}> reported a problem. This ticket is **locked** until an owner has looked at it.\n${kNote("Don't send anything in the meantime.")}`)]});
         tickets[channelId].status="dispute";_mem.tickets=tickets;save("tickets",tickets);
-        for(const oid of CONFIG.OWNER_IDS){try{const owner=await client.users.fetch(oid);await owner.send({embeds:[new EmbedBuilder().setColor(0xef4444).setAuthor({name:"Konvert Exchange  ·  Dispute Alert",iconURL:IMG.LOGO}).setTitle("Dispute Filed").setDescription(`${dealHead(dealOf(t))}\nA client has filed a dispute in a ticket.`).addFields({name:"Client",value:`<@${interaction.user.id}>`,inline:true},{name:"Channel",value:`<#${channelId}>`,inline:true}).setFooter({text:"Konvert Exchange  ·  Review immediately"}).setTimestamp()]});}catch{}}
+        for(const oid of CONFIG.OWNER_IDS){try{const owner=await client.users.fetch(oid);await owner.send({embeds:[kEmbed("Dispute","bad").setTitle("Dispute Opened").setDescription(`${dealHead(dealOf(t))}\n<@${interaction.user.id}> reported a problem in <#${channelId}>. The ticket is locked.`)]});}catch{}}
         log(interaction.guild,`DISPUTE: ${interaction.user.tag} filed dispute in #${interaction.channel.name}`);
         return interaction.editReply({content:"Your dispute has been filed. Staff have been notified and will review shortly. The ticket has been locked.",flags:64});
       }
@@ -18529,56 +18675,8 @@ Deleting in 10 seconds.`)
         if(!uniqueIds.length)return interaction.editReply({content:`No clients found who exchanged in the last ${days===1?"day":`${days} days`}.`});
         await interaction.editReply({content:`Sending to **${uniqueIds.length}** client${uniqueIds.length===1?"":"s"}...`});
         let sent=0,failed=0;
-        for(const uid of uniqueIds){try{const u=await client.users.fetch(uid);await u.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Message from Konvert").setDescription(msg).setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Thank you for exchanging with us"}).setTimestamp()]});sent++;await new Promise(r=>setTimeout(r,800));}catch{failed++;}}
+        for(const uid of uniqueIds){try{const u=await client.users.fetch(uid);await u.send({embeds:[kEmbed("Message").setDescription(msg)]});sent++;await new Promise(r=>setTimeout(r,800));}catch{failed++;}}
         return interaction.followUp({content:`Broadcast complete \u2014 **${sent}** sent, **${failed}** failed (DMs closed).`,flags:64});
-      }
-
-      if(cmd==="myexchanges"){
-        await interaction.deferReply({flags:64});
-        const userId=interaction.user.id;
-        const _myTicketSrc=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
-        const allT=Object.values(_myTicketSrc);
-        const done=allT.filter(t=>
-          t.userId===userId&&
-          ["vouched","completed"].includes(t.status)&&
-          t.method!=="adjustment"&&
-          parseFloat(t.amountUSD||0)>0
-        ).sort((a,b)=>(b.completedAt||0)-(a.completedAt||0));
-        const volume=getUserVolume(userId),tier=getTier(volume),nextT=getNextTier(volume),vip=isVipVolume(volume);
-        if(!done.length){return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  My Exchanges",iconURL:IMG.LOGO}).setTitle("No Exchanges Yet").setDescription("You haven't completed any exchanges with Konvert yet.\n\nHead to the exchange channel to get started.\n\u200b").setImage(IMG.BANNER).setFooter({text:"Konvert Exchange"}).setTimestamp()]});}
-        const last5=done.slice(0,5).map((t,i)=>{return `${i+1}. **${methodLabel(t.method)}** \u00b7 ${fmtUSD(t.amountUSD)} \u00b7 <t:${Math.floor((t.completedAt||Date.now())/1000)}:d>`;}).join("\n");
-        const topM=topOf(done,"method");
-        const avg=done.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0)/done.length;
-        const refPts=0;
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  My Exchange History",iconURL:IMG.LOGO}).setTitle("My Exchanges").setThumbnail(interaction.user.displayAvatarURL({size:256})).setDescription(`**${tier.label}**${vip?"  \u00B7  VIP":""}${nextT?`  \u00b7  ${fmtUSD(Math.max(nextT.min-volume,0))} to ${nextT.label}`:"  \u00b7  Max tier reached"}\n\u200b`).addFields({name:"Total Exchanges",value:`**${done.length}**`,inline:true},{name:"Total Volume",value:`**${fmtUSD(volume)}**`,inline:true},{name:"Avg Exchange",value:`**${fmtUSD(avg)}**`,inline:true},{name:"Top Method",value:topM?`**${topM.name}** (${topM.n}x)`:noTop(done),inline:true},{name:"VIP Discount",value:vip?"Active \u2014 0.75% off":"Not yet ($7,000+ required)",inline:true},{name:"Last 5 Exchanges",value:last5,inline:false}).setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Use /stats for full tier details"}).setTimestamp()]});
-      }
-
-      if(cmd==="estimate"){
-        await interaction.deferReply({flags:64});
-        const amount=interaction.options.getNumber("amount"),methodRaw=interaction.options.getString("method").toLowerCase().trim(),coinRaw=resolveCoin(interaction.options.getString("coin")),direction=interaction.options.getString("direction");
-        const m=METHODS.find(x=>x.label.toLowerCase().includes(methodRaw)||x.value.includes(methodRaw));
-        if(!m)return interaction.editReply({content:`Method **${methodRaw}** not recognised. Try: PayPal, Interac, Zelle, Cash App etc.`});
-        if(!isKnownCoin(coinRaw))return interaction.editReply({content:`Coin **${coinRaw}** not supported. Try BTC, ETH, SOL, LTC etc.`});
-        if(!aboveMinimum(amount))return interaction.editReply({content:minAmountText()});
-        const vol=getUserVolume(interaction.user.id),vip=isVipVolume(vol);
-        const fee=calcFee(amount,direction,vip),rate=feeRate(amount,direction,vip);
-        const coinPrice=await getPrice(coinRaw),tier=getTier(vol);
-        const d=dealOf({method:m.value,direction,coin:coinRaw,amountUSD:amount,feeUSD:fee});
-        const coinAmt=(direction==="send"&&coinPrice&&d.net!=null)?(d.net/coinPrice).toFixed(6):null;
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Quote",iconURL:IMG.LOGO}).setTitle("Exchange Estimate")
-          .setDescription(`${dealHead(d,vip?["VIP rate"]:[])}\n${kLedger(dealRows(d,{rate,coinAmt}))}Live quote for your proposed exchange. Open a ticket to proceed.`)
-          .addFields({name:`${coinRaw} Price`,value:coinPrice?`**${fmtUSD(coinPrice)}**`:"Unavailable",inline:true},{name:"Your Tier",value:`**${tier.label}**`,inline:true})
-          .setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Estimate only  ·  Final rate confirmed in your ticket"}).setTimestamp()]});
-      }
-
-      if(cmd==="tierlist"){                                              // v63: the house style, the ladder as one table, and how it sits next to Konvert Swap's tiers
-        const rows=TIERS.map(t=>[t.label,`$${t.min.toLocaleString("en-US")}${t.min?"+":""}${t.min>=7000?"  VIP":"     "}`]);
-        const e=kEmbed("Client Tiers").setTitle("Client Tier Ranks")
-          .setDescription([`Every exchange counts toward your tier, and the role is given automatically after each one. **Godly Client** and above get a **0.75% VIP fee discount**.`,
-            kLedger(rows,34).trimEnd(),
-            kNote("Konvert Swap's tiers share the same ladder on the server, by amount: whichever of your tiers is bigger shows first.")].join("\n\n"))
-          .setImage(IMG.BANNER).setFooter(kFoot("Tiers are given after every exchange")).setTimestamp();
-        return interaction.reply({embeds:[e],ephemeral:false});
       }
 
       if(cmd==="claimtag"){
@@ -18605,8 +18703,7 @@ Deleting in 10 seconds.`)
 
       if(cmd==="postleaderboard"){
         await interaction.deferReply({flags:64});
-        const embed=await buildLiveLeaderboardEmbed(interaction.guild);
-        const msg=await interaction.channel.send({embeds:[embed]});
+        const _lp=await clientBoardPayload(interaction.guild,{live:true}),msg=await picSend(x=>interaction.channel.send(x),_lp,priceCanAttach(interaction.channel));_liveLbKey=_lp.key;
         state.liveLbMessageId=msg.id;
         state.liveLbChannelId=interaction.channel.id;
         saveLiveLb();
@@ -18620,26 +18717,10 @@ Deleting in 10 seconds.`)
         const nw=interaction.options.getInteger("winners")||1;
         const endsAt=Date.now()+(minutes*60000);
         const endsTs=Math.floor(endsAt/1000);
-        const _buildGiveawayEmbed=(entries)=>{
-          const msLeft=endsAt-Date.now();
-          const minsLeft=Math.max(0,Math.floor(msLeft/60000));
-          const timeStr=minsLeft>=120?`${Math.floor(minsLeft/1440)}d ${Math.floor((minsLeft%1440)/60)}h left`:minsLeft>=60?`${Math.floor(minsLeft/60)}h ${minsLeft%60}m left`:`${minsLeft}m left`;
-          return new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Giveaway",iconURL:IMG.LOGO}).setTitle("KONV Tag Giveaway!").setDescription(`**${prize}**\n\u200b`).addFields({name:"How to Enter",value:"Must have the **KONV** clan tag. Click below.",inline:false},{name:"Winners",value:`**${nw}**`,inline:true},{name:"Time Left",value:timeStr,inline:true},{name:"Entries",value:`**${entries}** ${entries===1?"person":"people"} entered`,inline:true}).setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  KONV tag required"}).setTimestamp();
-        };
-        const gr=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("btn_giveaway_enter").setLabel("Enter Giveaway").setStyle(ButtonStyle.Success));
-        const gm=await interaction.channel.send({embeds:[_buildGiveawayEmbed(0)],components:[gr]});
-        state.activeGiveaway={messageId:gm.id,channelId:interaction.channel.id,prize,endsAt,numWinners:nw,entrants:new Set(),buildEmbed:_buildGiveawayEmbed};
-        // Update embed every 60 seconds with live time + entry count
-        const _gInterval=setInterval(async()=>{
-          if(!state.activeGiveaway||state.activeGiveaway.messageId!==gm.id){clearInterval(_gInterval);return;}
-          try{
-            const _gc=interaction.guild.channels.cache.get(interaction.channel.id);
-            const _gm=_gc?await _gc.messages.fetch(gm.id).catch(()=>null):null;
-            if(_gm)await _gm.edit({embeds:[_buildGiveawayEmbed(state.activeGiveaway.entrants.size)]}).catch(()=>{});
-          }catch{}
-        },60000);
+        const gm=await picSend(x=>interaction.channel.send(x),await givePayload(prize,nw,endsAt,0),priceCanAttach(interaction.channel));      // v74: the prize is a picture; the time and the number of people are text under it
+        state.activeGiveaway={messageId:gm.id,channelId:interaction.channel.id,prize,endsAt,numWinners:nw,entrants:new Set()};
         await interaction.editReply({content:`Giveaway started! Ends <t:${endsTs}:R>`,flags:64});
-        setTimeout(async()=>{if(!state.activeGiveaway||state.activeGiveaway.messageId!==gm.id)return;clearInterval(_gInterval);await endGiveaway(interaction.guild,interaction.channel);},minutes*60000);
+        giveTimer(interaction.guild);
         return;
       }
 
@@ -18670,9 +18751,8 @@ Deleting in 10 seconds.`)
         if(!state.activeGiveaway)return interaction.reply({content:"No active giveaway running.",flags:64});
         const {prize,endsAt,numWinners,entrants}=state.activeGiveaway;
         const arr=[...entrants];
-        const endsTs=Math.floor(endsAt/1000);
         const entrantList=arr.length?arr.map((id,i)=>`${i+1}. <@${id}>`).join("\n"):"No entries yet.";
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Giveaway Stats",iconURL:IMG.LOGO}).setTitle("Active Giveaway").addFields({name:"Prize",value:prize,inline:true},{name:"Winners",value:`${numWinners}`,inline:true},{name:"Entries",value:`${arr.length}`,inline:true},{name:"Ends",value:`<t:${endsTs}:R>`,inline:true},{name:"Entrants",value:entrantList.slice(0,1000),inline:false}).setFooter({text:"Konvert Exchange  ·  Owner only"}).setTimestamp()],flags:64});
+        return interaction.reply({embeds:[kEmbed("Giveaway").setTitle(String(prize).slice(0,250)).setDescription(`${giveText(endsAt,arr.length)}  ·  **${numWinners}** ${numWinners===1?"winner":"winners"}\n\n${entrantList.slice(0,3500)}`)],flags:64});
       }
 
       if(cmd==="giveawayreroll"){
@@ -18689,7 +18769,7 @@ Deleting in 10 seconds.`)
         }
         const wMentions=winners.map(id=>`<@${id}>`).join(", ");
         const gCh=interaction.guild.channels.cache.get(gChId)||interaction.channel;
-        await gCh.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Giveaway Reroll",iconURL:IMG.LOGO}).setTitle("Giveaway Rerolled").setDescription(`**Prize:** ${prize}\n\n**New Winner${winners.length>1?"s":""}:** ${wMentions}\n\nCongratulations! Staff will reach out shortly.`).setFooter({text:"Konvert Exchange  ·  Giveaway Reroll"}).setTimestamp()]}).catch(()=>{});
+        await picSend(x=>gCh.send(x),await givenPayload(interaction.guild,prize,winners,pool.length,true),priceCanAttach(gCh)).catch(()=>{});
         return interaction.editReply({content:`Rerolled — ${wMentions}`,flags:64});
       }
 
@@ -18712,98 +18792,20 @@ Deleting in 10 seconds.`)
       if(cmd==="setfeemode"){
         const mode=interaction.options.getString("mode");
         state.feeMode=mode;
-        const isReduced=mode==="reduced";
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(isReduced?0x7C4DFF:0x7C4DFF)
-          .setAuthor({name:"Konvert Exchange  ·  Fee Settings",iconURL:IMG.LOGO})
-          .setTitle(isReduced?"Fee Mode: Reduced (5–9%)":"Fee Mode: Standard (5–10%)")
-          .setDescription(isReduced
-            ?"Fee tiers switched to **5–9%** across all transactions. Applies immediately to all new tickets.\n\u200b"
-            :"Fee tiers restored to **5–10%** (standard). Applies immediately to all new tickets.\n\u200b")
-          .addFields(
-            {name:"Fiat \u2192 Crypto",value:isReduced?"9% \u2192 8% \u2192 7% \u2192 6% \u2192 5%":"10% \u2192 9% \u2192 8% \u2192 7% \u2192 6%",inline:true},
-            {name:"Crypto \u2192 Fiat",value:"9% \u2192 8% \u2192 7% \u2192 6% \u2192 5%",inline:true},
-            {name:"Min Fee",value:"**$5** per exchange",inline:true},
-          )
-          .setFooter({text:`Konvert Exchange  ·  Set by ${interaction.user.tag}`})
-          .setTimestamp()],flags:64});
+        await interaction.deferReply({flags:64});
+        return picSend(x=>interaction.editReply({...x,content:`Fees are **${mode==="reduced"?"5% to 9%":"5% to 10%"}** from now on, on every new ticket.`}),await feesPayload(interaction.guild),picCan(interaction));
       }
 
       if(cmd==="setlivefeed"){
         const ch=interaction.options.getChannel("channel");
         state.feedChannel=ch.id;
         state.feedEnabled=true;
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Live Feed Set").setDescription(`Live exchange notifications will now post in <#${ch.id}>.`).setFooter({text:"Konvert Exchange"}).setTimestamp()],flags:64});
+        return interaction.reply({content:`New exchanges are posted in <#${ch.id}> from now on.`,flags:64});
       }
 
       if(cmd==="togglefeed"){
         state.feedEnabled=!state.feedEnabled;
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle(`Live Feed ${state.feedEnabled?"Enabled":"Disabled"}`).setDescription(state.feedEnabled&&state.feedChannel?`Live feed is now active in <#${state.feedChannel}>.`:"Live feed turned off.").setFooter({text:"Konvert Exchange"}).setTimestamp()],flags:64});
-      }
-
-      if(cmd==="serverinfo"){
-        await interaction.deferReply({flags:64});
-        const guild=interaction.guild;
-        await guild.members.fetch();
-        const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
-        const done=allT.filter(t=>["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0);
-        const open=allT.filter(t=>t.status==="open"&&t.method!=="adjustment");
-        const totalVol=done.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0);
-        const today=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<86400000);
-        const week=done.filter(t=>t.completedAt&&Date.now()-t.completedAt<7*86400000);
-        const ref={referred:{},points:{}};
-        const ms=process.uptime()*1000;const uh=Math.floor(ms/3600000);const um=Math.floor((ms%3600000)/60000);
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Server Info").setThumbnail(IMG.LOGO).addFields({name:"Members",value:`**${guild.memberCount}**`,inline:true},{name:"Open Tickets",value:`**${open.length}**`,inline:true},{name:"Total Exchanges",value:`**${done.length}**`,inline:true},{name:"Total Volume",value:`**${fmtUSD(totalVol)}**`,inline:true},{name:"Today",value:`**${today.length}** \u00b7 ${fmtUSD(today.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0))}`,inline:true},{name:"This Week",value:`**${week.length}** \u00b7 ${fmtUSD(week.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0))}`,inline:true},{name:"Referrers",value:`**${Object.keys(ref.points||{}).length}**`,inline:true},{name:"Referred Members",value:`**${Object.keys(ref.referred||{}).length}**`,inline:true},{name:"Fee Mode",value:`**${state.feeMode==="reduced"?"Reduced (5-9%)":"Standard (5-10%)"}**`,inline:true},{name:"Live Feed",value:state.feedEnabled&&state.feedChannel?`On \u2014 <#${state.feedChannel}>`:"Off",inline:true},{name:"Price Alerts",value:`**${state.alerts.length}** active`,inline:true},{name:"Uptime",value:`**${uh}h ${um}m**`,inline:true}).setFooter({text:"Konvert Exchange"}).setTimestamp()]});
-      }
-
-      if(cmd==="clientinfo"){
-        await interaction.deferReply({flags:64});
-        const target=interaction.options.getUser("user");
-        const allT=Object.values(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
-        const done=allT.filter(t=>t.userId===target.id&&["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0);
-        const open=allT.filter(t=>t.userId===target.id&&t.status==="open");
-        const volume=getUserVolume(target.id);
-        const tier=getTier(volume);
-        const vip=isVipVolume(volume);
-        const avg=done.length>0?done.reduce((s,t)=>s+(parseFloat(t.amountUSD)||0),0)/done.length:0;
-        const last=done.length>0?[...done].sort((a,b)=>(b.completedAt||0)-(a.completedAt||0))[0]:null;
-        const topM=topOf(done,"method");
-        const refBy=null;const refPts=0;
-        const bl=load("blacklist");const isBlacklisted=!!bl[target.id];
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(isBlacklisted?0xef4444:0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Client Info",iconURL:IMG.LOGO}).setTitle(target.username).setThumbnail(target.displayAvatarURL({size:256})).setDescription(`**${tier.label}**${vip?"  \u00B7  VIP":""}${isBlacklisted?"  \u00B7  BLACKLISTED":""}\n\u200b`).addFields({name:"Volume",value:`**${fmtUSD(volume)}**`,inline:true},{name:"Exchanges",value:`**${done.length}**`,inline:true},{name:"Avg Deal",value:`**${avg>0?fmtUSD(avg):"\u2014"}**`,inline:true},{name:"Open Tickets",value:`**${open.length}**`,inline:true},{name:"Top Method",value:topM?`**${topM.name}**`:noTop(done),inline:true},{name:"Last Exchange",value:last?.completedAt?`<t:${Math.floor(last.completedAt/1000)}:R>`:"\u2014",inline:true},{name:"Referred By",value:refBy?`<@${refBy}>`:"No referral",inline:true},{name:"Referral Points",value:`**${refPts} pts**`,inline:true},{name:"VIP",value:vip?"Active \u2014 0.75% off":"Not yet",inline:true}).setFooter({text:"Konvert Exchange"}).setTimestamp()]});
-      }
-
-      if(cmd==="receipt"){
-        await interaction.deferReply({flags:64});
-        const query=interaction.options.getString("query").trim();
-        const allT=Object.entries(_mem.tickets&&Object.keys(_mem.tickets).length?_mem.tickets:load("tickets"));
-        let matches=[];
-        // Search by user ID/mention
-        const userId=query.replace(/[<@!>]/g,"");
-        const userMatches=allT.filter(([,t])=>t.userId===userId&&["vouched","completed"].includes(t.status)&&t.method!=="adjustment"&&parseFloat(t.amountUSD||0)>0).sort((a,b)=>(b[1].completedAt||0)-(a[1].completedAt||0)).slice(0,5);
-        // Search by channel ID (ticket key)
-        const _kv=query.match(/^kv-?(\d{4,8})$/i);
-        const idMatches=allT.filter(([id,t])=>(id===query||(_kv&&id.slice(-_kv[1].length)===_kv[1]))&&["vouched","completed"].includes(t.status));
-        matches=[...idMatches,...userMatches];
-        if(!matches.length)return interaction.editReply({content:`No completed exchanges found for \`${query}\`.`,flags:64});
-        const fields=matches.slice(0,5).map(([id,t],i)=>{
-          const m=getMethod(t.method);
-          const tradeId=`KV-${id.slice(-6).toUpperCase()}`;
-          const dirStr=dealOf({...t,feeUSD:ticketFee(t)}).hero;
-          return {
-            name:`${i+1}. ${tradeId}  \u00b7  ${fmtUSD(t.amountUSD||0)}`,
-            value:`**Client:** <@${t.userId}>\n**Exchanger:** ${t.completedBy?`<@${t.completedBy}>`:"—"}\n**Deal:** ${dirStr}\n**Completed:** ${t.completedAt?`<t:${Math.floor(t.completedAt/1000)}:F>`:"—"}\n**Fee:** ${fmtUSD(t.feeUSD||0)}`,
-            inline:false
-          };
-        });
-        return interaction.editReply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF)
-          .setAuthor({name:"Konvert Exchange  ·  Receipt Lookup",iconURL:IMG.LOGO})
-          .setTitle(`${matches.length} Exchange${matches.length!==1?"s":""} Found`)
-          .setDescription(`Results for \`${query}\`\n\u200b`)
-          .addFields(fields)
-          .setFooter({text:"Konvert Exchange  ·  Receipt Lookup"})
-          .setTimestamp()],flags:64});
+        return interaction.reply({content:state.feedEnabled?`The live feed is **on**${state.feedChannel?` in <#${state.feedChannel}>`:". `/setlivefeed` picks its channel"}.`:"The live feed is **off**.",flags:64});
       }
 
       if(cmd==="grantowner"){
@@ -18823,16 +18825,7 @@ Deleting in 10 seconds.`)
             if(ch)await ch.permissionOverwrites.edit(target.id,{ViewChannel:true,SendMessages:true,ReadMessageHistory:true,ManageChannels:true}).catch(()=>{});
           }
         }catch{}
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-          .setTitle("Owner Access Granted")
-          .setDescription(`<@${target.id}> now has full owner access to the Konvert bot.
-
-This is active immediately and persists until revoked or the bot restarts.
-​`)
-          .addFields({name:"Granted By",value:`<@${interaction.user.id}>`,inline:true},{name:"Access Level",value:"**Full Owner**",inline:true})
-          .setFooter({text:"Konvert Exchange  ·  Use /revokeowner to remove access"})
-          .setTimestamp()],flags:64});
+        return interaction.reply({content:`<@${target.id}> has full owner access now, the middleman's money included. It ends when the bot restarts, or with \`/revokeowner\`.`,flags:64,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="revokeowner"){
@@ -18845,12 +18838,7 @@ This is active immediately and persists until revoked or the bot restarts.
       }
 
       if(cmd==="listowners"){
-        const lines=CONFIG.OWNER_IDS.map(id=>`<@${id}>`).join("\n")||"No owners configured.";
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-          .setTitle("Bot Owners")
-          .setDescription(lines)
-          .setFooter({text:"Konvert Exchange"}).setTimestamp()],flags:64});
+        return interaction.reply({content:CONFIG.OWNER_IDS.length?`Owners of the bot: ${CONFIG.OWNER_IDS.map(id=>`<@${id}>`).join(", ")}`:"No owners configured.",flags:64,allowedMentions:{parse:[]}});
       }
 
       if(cmd==="setdualpromo"){
@@ -18859,31 +18847,12 @@ This is active immediately and persists until revoked or the bot restarts.
         const expiresAt=Date.now()+(days*24*60*60*1000);
         const expiresTs=Math.floor(expiresAt/1000);
         state.dualPromo={active:true,feePercent:fee,expiresAt,createdAt:Date.now()};
-        return interaction.reply({content:`Dual-server promo set!\n**Fee:** ${fee}%\n**Expires:** <t:${expiresTs}:R> (<t:${expiresTs}:D>)\n**Requirement:** Must be in both Konvert servers.\n\nUsers in both servers will automatically get the ${fee}% rate when opening a ticket.`,flags:64});
+        return interaction.reply({content:`Everyone who is in both Konvert servers pays **${fee}%** until <t:${expiresTs}:D> (<t:${expiresTs}:R>).`,flags:64});
       }
 
       if(cmd==="dualpromooff"){
         state.dualPromo=null;
         return interaction.reply({content:"Dual-server promo turned off.",flags:64});
-      }
-
-      if(cmd==="promostatus"){
-        const lines=[];
-        // Dual promo
-        if(state.dualPromo&&state.dualPromo.active&&Date.now()<state.dualPromo.expiresAt){
-          const daysLeft=Math.ceil((state.dualPromo.expiresAt-Date.now())/(86400000));
-          lines.push(`**Dual-Server Promo** — ${state.dualPromo.feePercent}% fee\nExpires <t:${Math.floor(state.dualPromo.expiresAt/1000)}:R> · **${daysLeft} day${daysLeft!==1?"s":""} left**`);
-        } else if(state.dualPromo){
-          lines.push("**Dual-Server Promo** — Expired");
-        }
-        // Regular promos
-        const activePromos=Object.entries(state.promos||{}).filter(([,p])=>p.active&&(!p.expiresAt||Date.now()<p.expiresAt));
-        for(const [code,p] of activePromos){
-          const daysLeft=p.expiresAt?Math.ceil((p.expiresAt-Date.now())/86400000):null;
-          lines.push(`**${code}** — ${p.discount}% off · ${p.uses}/${p.maxUses||"\u221E"} uses${daysLeft?` · **${daysLeft}d left**`:" · Never expires"}`);
-        }
-        if(!lines.length)lines.push("No active promos.");
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Promo Status",iconURL:IMG.LOGO}).setTitle("Active Promotions").setDescription(lines.join("\n\n")).setTimestamp()],flags:64});
       }
 
       if(cmd==="createpromo"){
@@ -18896,18 +18865,7 @@ This is active immediately and persists until revoked or the bot restarts.
         const expiresAt=hours?Date.now()+(hours*3600000):null;
         state.promos[code]={discount,maxUses,uses:0,usedBy:[],active:true,expiresAt,createdBy:interaction.user.id,createdAt:Date.now()};
         savePromos();
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Promo Created",iconURL:IMG.LOGO})
-          .setTitle("Promo Code Created")
-          .setDescription(`Clients can now type **${code.toUpperCase()}** inside their ticket to apply the discount.\n\u200b`)
-          .addFields(
-            {name:"Code",value:`\`${code.toUpperCase()}\``,inline:true},
-            {name:"Discount",value:`**${discount}% off**`,inline:true},
-            {name:"Max Uses",value:maxUses?`**${maxUses}**`:"Unlimited",inline:true},
-            {name:"Expires",value:expiresAt?`<t:${Math.floor(expiresAt/1000)}:R>`:"Never",inline:true},
-          )
-          .setFooter({text:`Konvert Exchange  ·  Created by ${interaction.user.tag}`})
-          .setTimestamp()],flags:64});
+        return interaction.reply({content:`\`${code.toUpperCase()}\` is live: **${discount}% off the fee**, ${maxUses?`${maxUses} ${maxUses===1?"use":"uses"}`:"no limit"}, ${expiresAt?`until <t:${Math.floor(expiresAt/1000)}:f>`:"no end date"}. Clients type it in their ticket.`,flags:64});
       }
 
       if(cmd==="endpromo"){
@@ -18916,12 +18874,7 @@ This is active immediately and persists until revoked or the bot restarts.
         state.promos[code].active=false;
         savePromos();
         const p=state.promos[code];
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-          .setTitle("Promo Ended")
-          .setDescription(`**${code.toUpperCase()}** has been deactivated. Anyone who tries to use it will see an expired message.\n\u200b`)
-          .addFields({name:"Total Uses",value:`**${p.uses}**`,inline:true},{name:"Status",value:"**Expired**",inline:true})
-          .setFooter({text:"Konvert Exchange"}).setTimestamp()],flags:64});
+        return interaction.reply({content:`\`${code.toUpperCase()}\` is off. It was used **${p.uses||0}** ${p.uses===1?"time":"times"}.`,flags:64});
       }
 
       if(cmd==="editpromo"){
@@ -18968,75 +18921,7 @@ This is active immediately and persists until revoked or the bot restarts.
         if(!changes.length)return interaction.reply({content:"No changes provided. Specify at least one field to update.",flags:64});
         savePromos();
 
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Promo Updated",iconURL:IMG.LOGO})
-          .setTitle("Promo Code Updated")
-          .setDescription(`Changes applied to **${targetCode.toUpperCase()}**:\n\u200b`)
-          .addFields(
-            {name:"Changes",value:changes.map(c=>`\u2022 ${c}`).join("\n"),inline:false},
-            {name:"Current Discount",value:`**${target.discount}% off the fee**`,inline:true},
-            {name:"Uses",value:target.maxUses?`${target.uses}/${target.maxUses}`:`${target.uses} (unlimited)`,inline:true},
-            {name:"Expires",value:target.expiresAt?`<t:${Math.floor(target.expiresAt/1000)}:R>`:"Never",inline:true},
-          )
-          .setFooter({text:`Konvert Exchange  ·  Edited by ${interaction.user.tag}`})
-          .setTimestamp()],flags:64});
-      }
-
-      if(cmd==="listpromos"){
-
-        const promos=Object.entries(state.promos||{});
-        if(!promos.length)return interaction.reply({content:"No promo codes created yet. Use `/createpromo` to make one.",flags:64});
-        const lines=promos.map(([code,p])=>{
-          const status=!p.active?"Expired":p.expiresAt&&Date.now()>p.expiresAt?"Expired":"Active";
-          const uses=p.maxUses?`${p.uses}/${p.maxUses}`:p.uses;
-          return `${status} \`${code.toUpperCase()}\`  \u2014  **${p.discount}% off**  \u00b7  ${uses} uses${p.expiresAt?`  \u00b7  expires <t:${Math.floor(p.expiresAt/1000)}:R>`:""}`;
-        }).join("\n");
-        return interaction.reply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-          .setTitle("Promo Codes")
-          .setDescription(lines)
-          .setFooter({text:"Konvert Exchange"}).setTimestamp()],flags:64});
-      }
-
-      if(cmd==="rank"){
-        await interaction.deferReply();
-        const target=interaction.options.getUser("user")||interaction.user;
-        const isSelf=target.id===interaction.user.id;
-        const byUser=buildLeaderboardVolumes();
-        if(!byUser[target.id]){
-          return interaction.editReply({embeds:[new EmbedBuilder()
-            .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO})
-            .setTitle(isSelf?"Your Rank":`${target.username}'s Rank`)
-            .setThumbnail(target.displayAvatarURL({size:256}))
-            .setDescription("No completed exchanges on record yet.")
-            .setFooter({text:"Konvert Exchange"}).setTimestamp()]});
-        }
-        const ranked=Object.entries(byUser).sort((a,b)=>b[1]-a[1]);
-        const pos=ranked.findIndex(([uid])=>uid===target.id)+1;
-        const total=ranked.length;
-        const vol=byUser[target.id];
-        const tier=getTier(vol);
-        const nextTier=getNextTier(vol);
-        const above=pos>1?ranked[pos-2]:null;
-        const below=pos<total?ranked[pos]:null;
-        const pct=Math.round((1-((pos-1)/total))*100);
-        const medals=`**#${pos}**`;
-        return interaction.editReply({embeds:[new EmbedBuilder()
-          .setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Leaderboard Rank",iconURL:IMG.LOGO})
-          .setTitle(isSelf?"Your Rank":`${target.username}'s Rank`)
-          .setThumbnail(target.displayAvatarURL({size:256}))
-          .setDescription(`${medals}  \u2014  Top **${pct}%** of all clients\n\u200b`)
-          .addFields(
-            {name:"Rank",value:`**#${pos}** of ${total}`,inline:true},
-            {name:"Volume",value:`**${fmtUSD(vol)}**`,inline:true},
-            {name:"Tier",value:`**${tier.label}**`,inline:true},
-            {name:"Above You",value:above?`<@${above[0]}> \u2014 ${fmtUSD(above[1])}`:"\u2014 You're at the top!",inline:true},
-            {name:"Below You",value:below?`<@${below[0]}> \u2014 ${fmtUSD(below[1])}`:"\u2014 No one below",inline:true},
-            {name:"To Next Tier",value:nextTier?`${fmtUSD(Math.max(nextTier.min-vol,0))} away`:"Max tier reached",inline:true},
-          )
-          .setImage(IMG.BANNER)
-          .setFooter({text:"Konvert Exchange  ·  /leaderboard to see the full list"})
-          .setTimestamp()]});
+        return interaction.reply({content:`\`${targetCode.toUpperCase()}\` changed:\n${changes.map(c=>`• ${c}`).join("\n")}`,flags:64});
       }
 
       // Exchanger wallet commands
@@ -19063,18 +18948,18 @@ This is active immediately and persists until revoked or the bot restarts.
         if(!isExchanger(interaction.member))return interaction.reply({content:"This command is for exchangers only.",flags:64});
         const wallets=state.exchangerWallets[interaction.user.id]||{};
         const entries=Object.entries(wallets);
-        if(!entries.length)return interaction.reply({content:"You have no saved addresses. Use `/setwallet` to add one.",flags:64});
+        if(!entries.length)return interaction.reply({content:"You have no saved addresses. Use `/setmywallet` to add one.",flags:64});
         const lines=entries.map(([c,a])=>`**${c}**: \`${a}\``).join("\n");
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Your Wallet Addresses",iconURL:IMG.LOGO}).setDescription(lines).setFooter({text:"Konvert Exchange  ·  Only visible to you  ·  Use /setwallet to update"})],flags:64});
+        return interaction.reply({embeds:[kEmbed("Your Addresses").setDescription(lines)],flags:64});
       }
 
       if(cmd==="postwallets"){
         if(!isExchanger(interaction.member))return interaction.reply({content:"This command is for exchangers only.",flags:64});
         const wallets=state.exchangerWallets[interaction.user.id]||{};
         const entries=Object.entries(wallets);
-        if(!entries.length)return interaction.reply({content:"You have no saved addresses. Use `/setwallet` to add one first.",flags:64});
+        if(!entries.length)return interaction.reply({content:"You have no saved addresses. Use `/setmywallet` to add one first.",flags:64});
         const lines=entries.map(([c,a])=>`**${c}**\n\`${a}\``).join("\n\n");
-        await interaction.channel.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:`${interaction.user.username}  \u2022  Payment Addresses`,iconURL:interaction.user.displayAvatarURL()}).setDescription(lines).setFooter({text:"Konvert Exchange  ·  Send only to addresses confirmed inside this ticket"}).setTimestamp()]});
+        await interaction.channel.send({embeds:[new EmbedBuilder().setColor(UI.brand).setAuthor({name:`${interaction.user.username}  ·  Addresses`,iconURL:interaction.user.displayAvatarURL()}).setDescription(lines)]});
         return interaction.reply({content:"Addresses posted.",flags:64});
       }
 
@@ -19090,19 +18975,8 @@ This is active immediately and persists until revoked or the bot restarts.
         if(mine.length>=10)return interaction.editReply({content:"You already have 10 alerts. Use `/clearalerts` first."});
         const cur=await Promise.race([getPrice(coin),new Promise(r=>setTimeout(()=>r(null),9000))]).catch(()=>null);
         if(!cur&&!isKnownCoin(coin))return interaction.editReply({content:`**${coin}** is not a supported coin for alerts.`});
-        state.alerts.push({userId:interaction.user.id,coin,target,dir,createdAt:Date.now()});
-        return interaction.editReply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Price Alert",iconURL:IMG.LOGO}).setTitle("Alert Set").addFields(
-          {name:"Coin",value:coin,inline:true},
-          {name:"Trigger",value:`${dir==="above"?"Above":"Below"} $${target}`,inline:true},
-          {name:"Current",value:cur?`$${cur.toLocaleString("en-US",{maximumFractionDigits:2})}`:"—",inline:true},
-        ).setFooter({text:"Konvert Exchange  ·  You will get a DM when it triggers  ·  Alert fires once"})]});
-      }
-
-      if(cmd==="myalerts"){
-        const mine=state.alerts.filter(a=>a.userId===interaction.user.id);
-        if(!mine.length)return interaction.reply({content:"You have no active price alerts. Use `/alert` to set one.",flags:64});
-        const lines=mine.map((a,i)=>`**${i+1}.** ${a.coin} ${a.dir==="above"?"above":"below"} **$${a.target}**`).join("\n");
-        return interaction.reply({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Your Price Alerts",iconURL:IMG.LOGO}).setDescription(lines).setFooter({text:`Konvert Exchange  ·  ${mine.length} active alert${mine.length!==1?"s":""}`})],flags:64});
+        const _new={userId:interaction.user.id,coin,target,dir,createdAt:Date.now()};state.alerts.push(_new);
+        return picSend(x=>interaction.editReply(x),await alertsPayload(interaction.user.id,_new,kxTooFast(interaction.user.id)),picCan(interaction));
       }
 
       if(cmd==="clearalerts"){
@@ -19180,8 +19054,15 @@ This is active immediately and persists until revoked or the bot restarts.
         return interaction.update({embeds:[step2Embed(_solo)],components:step2Rows(_solo)});
       }
       if(interaction.customId==="btn_fee_calc"){const modal=new ModalBuilder().setCustomId("modal_fee").setTitle("Fee Calculator");modal.addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId("fee_amt").setLabel("Amount in USD").setStyle(TextInputStyle.Short).setPlaceholder("e.g. 250").setRequired(true)));return interaction.showModal(modal);}
-      if(interaction.customId==="btn_rates_quick"){await interaction.deferReply({flags:64});try{return interaction.editReply({embeds:[await buildRatesEmbed()]});}catch(e){return interaction.editReply("Could not fetch rates right now. Try again in a moment.");}}
-      if(interaction.customId==="btn_refresh_rates"){await interaction.deferUpdate();try{const _re=await buildRatesEmbed();return interaction.editReply({embeds:[_re],components:[new ActionRowBuilder().addComponents(kBtn("btn_refresh_rates","Refresh",ButtonStyle.Secondary))]});}catch(e){return interaction.editReply({content:"Could not fetch rates right now."});} return;}
+      if(interaction.customId==="btn_rates_quick"||interaction.customId==="btn_refresh_rates"){      // v74: a picture; Refresh changes it in place
+        const _again=interaction.customId==="btn_refresh_rates";
+        if(kxTooFast(interaction.user.id))return interaction.reply({content:KX_SLOW,flags:64});
+        if(_again)await interaction.deferUpdate();else await interaction.deferReply({flags:64});
+        const _rp=await _within(ratesPayload(interaction.guild),12000);
+        if(!_rp)return _again?interaction.followUp({content:"Could not fetch rates right now. Try again in a moment.",flags:64}):interaction.editReply({content:"Could not fetch rates right now. Try again in a moment."});
+        return picSend(x=>interaction.editReply(_again?{content:null,...x,attachments:[]}:x),_rp,picCan(interaction));
+      }
+
 
 
       if(interaction.customId==="btn_check_points"){
@@ -19255,14 +19136,7 @@ This is active immediately and persists until revoked or the bot restarts.
         }
         state.activeGiveaway.entrants.add(userId);
         const count=state.activeGiveaway.entrants.size;
-        // Update the giveaway embed with new entry count
-        try{
-          const gCh=interaction.guild.channels.cache.get(state.activeGiveaway.channelId);
-          if(gCh&&state.activeGiveaway.buildEmbed){
-            const gMsg=await gCh.messages.fetch(state.activeGiveaway.messageId).catch(()=>null);
-            if(gMsg)await gMsg.edit({embeds:[state.activeGiveaway.buildEmbed(count)]}).catch(()=>{});
-          }
-        }catch{}
+        giveTouch();
         return interaction.reply({content:`You are in! **${count}** ${count===1?"person has":"people have"} entered. Good luck!`,flags:64});
       }
 
@@ -19370,16 +19244,16 @@ This is active immediately and persists until revoked or the bot restarts.
         game.revealed.push(idx);game.tries++;
         const isDiamond=game.diamonds.includes(idx),isBomb=game.bombs.includes(idx);
         if(isDiamond)game.found++;
-        if(isBomb){game.over=true;delete state.mineGames[userId];const rev={...game,revealed:[...game.revealed,idx],over:true};return interaction.update({embeds:[base("Mine").setColor(0xef4444).setDescription(`**BOOM! You hit a bomb.**\n\nPasses found: **${game.found}/3**\nTry again in **3 hours**.`).setFooter({text:"Konvert Mine  ·  No pass awarded  ·  Try in 3h"})],components:buildMineGrid(userId,rev)});}
+        if(isBomb){game.over=true;delete state.mineGames[userId];const rev={...game,revealed:[...game.revealed,idx],over:true};return interaction.update({embeds:[mineCard([kHero("Boom"),`You found ${game.found} of 3. Try again in **3 hours**.`],"bad")],components:buildMineGrid(userId,rev)});}
         const triesLeft=3-game.tries;
-        if(triesLeft<=0&&game.found<3){game.over=true;delete state.mineGames[userId];const rev={...game,revealed:[...game.revealed],over:true};return interaction.update({embeds:[base("Mine").setColor(0xff9900).setDescription(`**Out of clicks.** You found **${game.found}/3** passes.\nTry again in **3 hours**.`).setFooter({text:"Konvert Mine  ·  No pass awarded  ·  Try in 3h"})],components:buildMineGrid(userId,rev)});}
+        if(triesLeft<=0&&game.found<3){game.over=true;delete state.mineGames[userId];const rev={...game,revealed:[...game.revealed],over:true};return interaction.update({embeds:[mineCard([kHero("Out of clicks"),`You found ${game.found} of 3. Try again in **3 hours**.`],"warn")],components:buildMineGrid(userId,rev)});}
         if(game.found===3){
           game.over=true;delete state.mineGames[userId];state.passes[userId]=(state.passes[userId]||0)+1;
           try{const mem=await interaction.guild.members.fetch(userId);if(CONFIG.PASS_ROLE)await mem.roles.add(CONFIG.PASS_ROLE);}catch{}
-          for(const oid of CONFIG.OWNER_IDS){try{const o=await client.users.fetch(oid);await o.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Mine Winner",iconURL:IMG.LOGO}).setTitle("Exchange Pass Won").setDescription(`<@${userId}> (${interaction.user.tag}) found all 3 diamonds and won a free exchange pass.\nTotal passes: **${state.passes[userId]}**`).setTimestamp()]});}catch{}}
-          return interaction.update({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Mine",iconURL:IMG.LOGO}).setTitle("You Found All 3 Passes!").setDescription(`A **Free Exchange Pass** has been added to your account.\nOpen a ticket and type \`free\` to redeem it.`).addFields({name:"Result",value:"Free Exchange Pass awarded",inline:true},{name:"Tries Used",value:`**${game.tries} / 3**`,inline:true}).setFooter({text:"Konvert Mine  ·  Screenshot this as proof"}).setTimestamp()],components:buildMineGrid(userId,{...game,over:true})});
+          for(const oid of CONFIG.OWNER_IDS){try{const o=await client.users.fetch(oid);await o.send({embeds:[kEmbed("Mine","ok").setTitle("Exchange Pass Won").setDescription(`<@${userId}> (${interaction.user.tag}) found all 3. They have **${state.passes[userId]}** now.`)]});}catch{}}
+          return interaction.update({embeds:[mineCard([kHero("You found all 3"),"A **free exchange pass** is on your account. Open a ticket and type `free` to use it."],"ok")],components:buildMineGrid(userId,{...game,over:true})});
         }
-        return interaction.update({embeds:[base("Mine").setColor(isDiamond?0x7C4DFF:0x5865F2).setDescription(isDiamond?`**Pass found!** ${game.found===3?"You got them all!":"Keep going."}`:`**Nothing here.** ${triesLeft} click${triesLeft!==1?"s":""} left.`).addFields({name:"Passes Found",value:`**${game.found} / 3**`,inline:true},{name:"Clicks Left",value:`**${triesLeft}**`,inline:true}).setFooter({text:`Konvert Mine`})],components:buildMineGrid(userId,game)});
+        return interaction.update({embeds:[mineCard([kHero(isDiamond?"Pass found":"Nothing here"),`${game.found} of 3 found  ·  ${triesLeft} click${triesLeft!==1?"s":""} left`])],components:buildMineGrid(userId,game)});
       }
     }
 
@@ -19428,21 +19302,19 @@ This is active immediately and persists until revoked or the bot restarts.
         {const _co=closerOverwrite(guild);if(_co)addOverwrite(_sPerms,_co);}       // v46: ticket closers see support tickets and can close them
         if(guild.roles.cache.has(OWNER_ROLE))addOverwrite(_sPerms,{id:OWNER_ROLE,allow:[...OWNER_CHANNEL_ALLOW]});
         try{ch=await guild.channels.create({name:`support-${user.username.replace(/[^a-z0-9]/gi,"").toLowerCase().slice(0,12)}`,type:ChannelType.GuildText,parent:CONFIG.TICKET_CATEGORY||null,topic:`${SUPPORT_TOPIC}${user.id}`,permissionOverwrites:_sPerms});}catch(e){console.error("[support] couldn't create the channel:",e.message);return interaction.reply({content:"Failed to create support channel.",flags:64});}
-        await ch.send({content:`<@${user.id}>`,embeds:[kEmbed("Support").setTitle(`Support Ticket`).setThumbnail(IMG.LOGO).setDescription(`Welcome, <@${user.id}>! Staff will assist you shortly — please be patient.\n\u200b`).addFields({name:"Issue",value:issue,inline:false},{name:"What You Tried",value:tried,inline:false}).setTimestamp().setFooter(kFoot("Support ticket"))],components:[new ActionRowBuilder().addComponents(closeButton())]});
+        await ch.send({content:`<@${user.id}>`,embeds:[kEmbed("Support").setTitle("Support Ticket").setDescription(`Staff will be with you shortly, <@${user.id}>.`).addFields({name:"The problem",value:issue,inline:false},...(tried&&tried!=="Not specified"?[{name:"Tried so far",value:tried,inline:false}]:[]))],components:[new ActionRowBuilder().addComponents(closeButton())]});
         if(CONFIG.STAFF_ROLE)await ch.send(`New support ticket from <@${user.id}> — <@&${CONFIG.STAFF_ROLE}>`);
         log(guild,`SUPPORT: #${ch.name} opened by ${user.tag}`);
         return interaction.reply({content:`Support ticket opened \u2192 <#${ch.id}>`,flags:64});
       }
 
-      if(interaction.customId==="modal_review"){const text=interaction.fields.getTextInputValue("review_text"),rating=Math.min(Math.max(parseInt(interaction.fields.getTextInputValue("review_rating"))||5,1),5),stars="\u2605".repeat(rating)+"\u2606".repeat(5-rating),targetCh=CONFIG.VOUCH_CHANNEL?interaction.guild.channels.cache.get(CONFIG.VOUCH_CHANNEL):interaction.channel;if(!targetCh)return interaction.reply({content:"Review channel not configured.",flags:64});await targetCh.send({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Community Review").setDescription(`*"${text}"*`).addFields({name:"From",value:`<@${interaction.user.id}>`,inline:true},{name:"Rating",value:stars,inline:true}).setTimestamp().setFooter({text:"Konvert Exchange  ·  Community Review"})]});return interaction.reply({content:"Your review has been posted. Thank you!",flags:64});}
+      if(interaction.customId==="modal_review"){const text=interaction.fields.getTextInputValue("review_text"),rating=Math.min(Math.max(parseInt(interaction.fields.getTextInputValue("review_rating"))||5,1),5),stars="\u2605".repeat(rating)+"\u2606".repeat(5-rating),targetCh=CONFIG.VOUCH_CHANNEL?interaction.guild.channels.cache.get(CONFIG.VOUCH_CHANNEL):interaction.channel;if(!targetCh)return interaction.reply({content:"Review channel not configured.",flags:64});await targetCh.send({embeds:[kEmbed("Review").setDescription(`*"${text}"*\n${stars}  ·  <@${interaction.user.id}>`)]});return interaction.reply({content:"Your review has been posted. Thank you!",flags:64});}
 
       if(interaction.customId==="modal_fee"){
         const raw=parseAmount(interaction.fields.getTextInputValue("fee_amt"));
         if(isNaN(raw)||raw<=0)return interaction.reply({content:"Please enter a valid amount, for example 250.",flags:64});
         await interaction.deferReply({flags:64});
-        const _mvip=isVipVolume(getUserVolume(interaction.user.id));   // same VIP rate as /fee
-        const [btcP,ethP,solP]=await Promise.all([getPrice("BTC"),getPrice("ETH"),getPrice("SOL")]);
-        return interaction.editReply({embeds:[feeEmbed(raw,{vip:_mvip,prices:{BTC:btcP,ETH:ethP,SOL:solP}})]});
+        return picSend(x=>interaction.editReply(x),await feeAnswer(interaction.guild,raw,interaction.user.id),picCan(interaction));      // (same VIP rate as /fee)
       }
 
       if(interaction.customId.startsWith("modal_c2c__")){
@@ -19510,7 +19382,7 @@ async function lbName(guild,uid){
 }
 async function buildLbEmbed(guild,{live=false}={}){
   const ranked=Object.entries(buildLeaderboardVolumes()).sort((a,b)=>b[1]-a[1]).slice(0,10);
-  const e=kEmbed("Leaderboard").setTitle("Top Exchange Clients").setThumbnail(IMG.LOGO)
+  const e=kEmbed("Leaderboard").setTitle("Top Exchange Clients")
     .setFooter(kFoot(live?"Ranked by exchange volume  ·  updates live":"Ranked by exchange volume"));
   if(!ranked.length)return e.setDescription([kHero("Be the first on the board"),kNote("Complete an exchange to appear here.")].join("\n"));
   const names=await Promise.all(ranked.map(([uid])=>lbName(guild,uid)));
@@ -19518,8 +19390,8 @@ async function buildLbEmbed(guild,{live=false}={}){
   const top=ranked.slice(0,3).map(line),rest=ranked.slice(3).map((r,j)=>line(r,j+3));
   return e.setDescription([kHero(`Top ${ranked.length} by volume`),kNote("Completed exchanges only."),"",...top,...(rest.length?["",...rest]:[])].join("\n"));
 }
-async function buildLiveLeaderboardEmbed(guild){return buildLbEmbed(guild,{live:true});}
 
+let _liveLbKey=null;                                                             // what the live post shows (v74: it is a picture, so it is only sent again when a place, a name or an amount changed)
 async function updateLiveLeaderboard(guild){
   if(!state.liveLbMessageId||!state.liveLbChannelId)return;
   try{
@@ -19527,7 +19399,9 @@ async function updateLiveLeaderboard(guild){
     if(!ch){state.liveLbMessageId=null;state.liveLbChannelId=null;saveLiveLb();return;}
     const msg=await ch.messages.fetch(state.liveLbMessageId).catch(()=>null);
     if(!msg){state.liveLbMessageId=null;state.liveLbChannelId=null;saveLiveLb();return;}
-    await msg.edit({embeds:[await buildLiveLeaderboardEmbed(guild)]});
+    const shown=!!(msg.attachments&&msg.attachments.size),p=await clientBoardPayload(guild,{live:true,known:shown?_liveLbKey:null});
+    if(!p)return;                                                               // nothing changed since the last picture
+    await picSend(x=>msg.edit({content:null,...x,attachments:[]}),p,priceCanAttach(ch));_liveLbKey=p.key;
     console.log("[liveLeaderboard] updated");
   }catch(e){console.log("[liveLeaderboard]",e.message);}
 }
@@ -19562,12 +19436,12 @@ async function autoRates(guild){
   }
   const ch=r.ch,meta=r.meta;
   try{
-    const embed=await buildRatesEmbed();
+    const p=await ratesPayload(guild,{live:true});if(!p)return console.log("[autoRates] no prices right now, the post stays as it is");
     let msg=null;const id=ratesMsgId||meta.msgId;
     if(id)msg=await ch.messages.fetch(id).catch(()=>null);
-    if(!msg){const recent=await ch.messages.fetch({limit:20}).catch(()=>null);if(recent)msg=[...recent.values()].find(m=>m.author&&client.user&&m.author.id===client.user.id&&m.embeds&&m.embeds[0]&&m.embeds[0].title==="Live Rates")||null;}
-    if(msg)await msg.edit({embeds:[embed]});
-    else{msg=await ch.send({embeds:[embed]});console.log("[autoRates] posted new rates message");}
+    if(!msg){const recent=await ch.messages.fetch({limit:20}).catch(()=>null);if(recent)msg=[...recent.values()].find(m=>m.author&&client.user&&m.author.id===client.user.id&&((m.embeds&&m.embeds[0]&&m.embeds[0].title==="Live Rates")||(m.attachments&&m.attachments.some&&m.attachments.some(a=>a.name==="konvert-rates.png"))))||null;}
+    if(msg)await picSend(x=>msg.edit({content:null,...x,attachments:[]}),p,priceCanAttach(ch));
+    else{msg=await picSend(x=>ch.send(x),p,priceCanAttach(ch));console.log("[autoRates] posted new rates message");}
     if(ratesMsgId!==msg.id||meta.msgId!==msg.id||meta.channelId!==ch.id){ratesMsgId=msg.id;Object.assign(meta,{msgId:msg.id,channelId:ch.id});await dbSet("konvert_rates",meta).catch(()=>{});}
   }catch(e){console.log("[autoRates]",e.message);}
 }
@@ -19579,7 +19453,10 @@ async function checkAlerts(){
     for(const alert of state.alerts){
       const q=qs[_symOf(alert.coin)],price=q&&!(q.stale&&Date.now()-q.ts>PRICE_USABLE_MS)?q.usd:null;
       if(!price||!(alert.dir==="above"?price>=alert.target:price<=alert.target))continue;
-      try{const user=await client.users.fetch(alert.userId);await user.send({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor({name:"Konvert Exchange",iconURL:IMG.LOGO}).setTitle("Price Alert Triggered").setDescription(`**${alert.coin}** is now **${alert.dir==="above"?"above":"below"}** your target of **$${alert.target.toLocaleString("en-US")}**\n\nCurrent price: **$${price.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}**\n\nHead to <#${CONFIG.EXCHANGE_CHANNEL}> to open an exchange.`).setThumbnail((await coinLogo(alert.coin))||IMG.LOGO).setTimestamp().setFooter({text:"Konvert Exchange  ·  Price Alerts"})]});}catch{}
+      try{
+        const user=await client.users.fetch(alert.userId),g=client.guilds.cache.get(CONFIG.GUILD_ID)||null,row=kRow(kStart(g));
+        await priceSend(p=>user.send({...p,content:`**${alert.coin}** is ${alert.dir==="above"?"above":"below"} **${_alertPx(alert.target)}** now.`,components:row.components.length?[row]:[]}),alert.coin,q,await coinLogo(alert.coin,q));
+      }catch{}
       fired.push(alert);
     }
     state.alerts=state.alerts.filter(a=>!fired.includes(a));
@@ -19650,8 +19527,8 @@ async function postDailyCryptoFact(guild){
     const fact=facts[Math.floor(Math.random()*facts.length)];
     const coins=["BTC","ETH","SOL","XRP","BNB","ADA","DOGE","AVAX","LTC","DOT"];
     const featuredCoin=coins[Math.floor(Math.random()*coins.length)];
-    let priceStr="";try{const p=await getPrice(featuredCoin);if(p)priceStr=` \u00b7 **${featuredCoin}: ${fmtUSD(p)}**`;}catch{}
-    await ch.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Daily Crypto Fact",iconURL:IMG.LOGO}).setTitle("Did You Know?").setThumbnail((await coinLogo(featuredCoin))||IMG.LOGO).setDescription(`${fact}\n\u200b`).addFields({name:"Live Price",value:`${featuredCoin}${priceStr||" \u2014 unavailable"}`,inline:true},{name:"Exchange Now",value:`Open a ticket in <#${CONFIG.EXCHANGE_CHANNEL}>`,inline:true}).setImage(IMG.BANNER).setFooter({text:"Konvert Exchange  ·  Daily fact \u2014 come back tomorrow for another"}).setTimestamp()]});
+    const price=await _within(getPrice(featuredCoin),9000);
+    await picSend(x=>ch.send(x),await factPayload(guild,fact,featuredCoin,price),priceCanAttach(ch));
     console.log("[dailyFact] posted");
   }catch(e){console.error("[dailyFact]",e.message);}
 }
@@ -19714,32 +19591,11 @@ async function postDailyDigest(guild){
       return;
     }
 
-    const estDate=new Date(now.getTime()-5*3600000);
-    const dateStr=estDate.toLocaleDateString("en-CA",{weekday:"long",month:"long",day:"numeric"});
-    const embed=new EmbedBuilder()
-      .setColor(0x7C4DFF)
-      .setAuthor({name:"Konvert Exchange  ·  Daily Digest",iconURL:IMG.LOGO})
-      .setTitle(dateStr+" (EST)")
-      .addFields(
-        {name:"Today — Exchanges",value:`${today.length}`,inline:true},
-        {name:"Today — Volume",value:fmtUSD(todayVol),inline:true},
-        {name:"Today — Fees",value:fmtUSD(todayFees),inline:true},
-        {name:"Last 7 Days",value:`${nExchanges(week.length)} · ${fmtUSD(weekVol)}`,inline:true},
-        {name:"All-Time",value:`${nExchanges(allDone.length)} · ${fmtUSD(allVol)}`,inline:true},
-        {name:"All-Time Fees",value:fmtUSD(allFees),inline:true},
-        {name:"Avg Deal",value:avgDeal>0?fmtUSD(avgDeal):"—",inline:true},
-        {name:"Open Tickets",value:`${open}`,inline:true},
-        {name:"Disputes",value:`${disputes}`,inline:true},
-        {name:"Top Client",value:topClient?`<@${topClient[0]}> · ${fmtUSD(topClient[1])}`:"—",inline:true},
-        {name:"Top Exchanger",value:topEx?`<@${topEx[0]}> · ${fmtUSD(topEx[1])}`:"—",inline:true},
-      )
-      .setFooter({text:"Konvert Exchange  ·  Toronto EST"})
-      .setTimestamp();
-
+    const p=await digestPayload(guild,{n:today.length,vol:todayVol,fees:todayFees,open,disputes,topClient,topEx});
     for(const oid of CONFIG.OWNER_IDS){
       try{
         const owner=await client.users.fetch(oid);
-        await owner.send({embeds:[embed]});
+        await picSend(x=>owner.send(x),p);
       }catch{}
     }
     console.log("[dailyDigest] sent to owners");
@@ -19766,21 +19622,7 @@ async function postWeeklyClientRecap(){
         const tier=getTier(allVol);
         const user=await client.users.fetch(uid).catch(()=>null);
         if(!user)continue;
-        const embed=new EmbedBuilder().setColor(0x7C4DFF)
-          .setAuthor({name:"Konvert Exchange  ·  Weekly Recap",iconURL:IMG.LOGO})
-          .setTitle("Your Weekly Summary")
-          .setDescription(`Week ending **${weekStr}** (EST)\n\u200b`)
-          .addFields(
-            {name:"This Week",value:`**${myWeek.length}** exchange${myWeek.length!==1?"s":""}`,inline:true},
-            {name:"Volume This Week",value:`**${fmtUSD(myVol)}**`,inline:true},
-            {name:"Fees This Week",value:`**${fmtUSD(myFees)}**`,inline:true},
-            {name:"All-Time Volume",value:`**${fmtUSD(allVol)}**`,inline:true},
-            {name:"All-Time Exchanges",value:`**${allTime.length}**`,inline:true},
-            {name:"Your Tier",value:`**${tier.label}**`,inline:true},
-          )
-          .setImage(IMG.BANNER)
-          .setFooter({text:"Konvert Exchange  ·  Weekly Recap"});
-        await user.send({embeds:[embed]}).catch(()=>{});
+        await picSend(x=>user.send(x),await weekPayload(client.guilds.cache.get(CONFIG.GUILD_ID)||null,user,myWeek)).catch(()=>{});
         sent++;
       }catch{}
     }
@@ -19867,6 +19709,7 @@ client.once(Events.ClientReady,async()=>{
     state.promos=pgPromos;
     console.log(`[startup] promos loaded from Postgres: ${Object.keys(pgPromos).length} codes`);
   }
+  await keepLoad(guild).catch(e=>console.log("[keep]",e.message));      // v74
   const pgLiveLb=await dbGet("konvert_live_lb");
   if(pgLiveLb&&pgLiveLb.messageId&&pgLiveLb.channelId){
     state.liveLbMessageId=pgLiveLb.messageId;
@@ -19885,7 +19728,6 @@ client.once(Events.ClientReady,async()=>{
     await cacheInvites(guild);
     await autoRates(guild).catch(e=>console.log("[autoRates startup]",e.message));
     setInterval(()=>autoRates(guild),30*60*1000);
-    setInterval(()=>checkAlerts(),5*60*1000);
     // Periodic Postgres sync every 10 min as extra safety net
     setInterval(async()=>{
       const t=_mem.tickets;const r=_mem.referrals;
@@ -19985,31 +19827,8 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>sweepSafety(guild).catch(()=>{}),20*1000);
     // Show who profit DMs go to, so a wrong ID is obvious in the logs
     for(const _pid of PROFIT_DM_IDS)client.users.fetch(_pid).then(u=>console.log(`[profit] profit DMs go to ${u.username} (${_pid})`)).catch(()=>console.log(`[profit] WARNING: can't find profit DM recipient ${_pid}`));
-    // Price alert checker — every 2 minutes
-    setInterval(async()=>{
-      if(!state.alerts.length)return;
-      const coins=[...new Set(state.alerts.map(a=>a.coin))];
-      const prices={};
-      for(const c of coins){
-        const p=await Promise.race([getPrice(c),new Promise(r=>setTimeout(()=>r(null),5000))]).catch(()=>null);
-        if(p)prices[c]=p;
-      }
-      const still=[];
-      for(const a of state.alerts){
-        const cur=prices[a.coin];
-        if(!cur){still.push(a);continue;}
-        const hit=(a.dir==="above"&&cur>=a.target)||(a.dir==="below"&&cur<=a.target);
-        if(!hit){still.push(a);continue;}
-        try{
-          const u=await client.users.fetch(a.userId);
-          await u.send({embeds:[new EmbedBuilder().setColor(0x7C4DFF).setAuthor({name:"Konvert Exchange  ·  Price Alert",iconURL:IMG.LOGO}).setTitle(`${a.coin} hit your target`).setThumbnail((await coinLogo(a.coin))||IMG.LOGO).addFields(
-            {name:"Current Price",value:`$${cur.toLocaleString("en-US",{maximumFractionDigits:2})}`,inline:true},
-            {name:"Your Target",value:`${a.dir==="above"?"Above":"Below"} $${a.target}`,inline:true},
-          ).setFooter({text:"Konvert Exchange  ·  Alert removed. Set a new one with /alert"}).setTimestamp()]});
-        }catch{}
-      }
-      state.alerts=still;
-    },2*60*1000);
+    // Price alerts: every 2 minutes
+    setInterval(()=>checkAlerts(),2*60*1000);
     // Refresh stat channel every 10 minutes automatically
     setInterval(()=>updateStatChannel(guild).catch(()=>{}),10*60*1000);
   }
