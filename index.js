@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v74";
+const BOT_VERSION="v74b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -10246,9 +10246,9 @@ function txlFind(text){
   if((m=/(?:^|[^0-9a-zA-Z])([1-9A-HJ-NP-Za-km-z]{86,88})(?![0-9a-zA-Z])/.exec(rest))&&mmParseTxid("sol",m[1]))return {txid:m[1],chains:["sol"]};
   return null;
 }
-// One transaction on one chain: {ck,txid,from,ok,conf,need,final,moves:[{coin,raw,dec,to,fake?,contract?}]} or null when this chain doesn't have it
+// One transaction on one chain: {ck,txid,from,ok,conf,need,final,at (when it was paid),moves:[{coin,raw,dec,to,fake?,contract?}]} or null when this chain doesn't have it
 async function txlRead(ck,txid){
-  const ch=MM_CHAINS[ck],o={timeoutMs:7000,nullNext:true},out={ck,txid,from:null,ok:null,conf:0,need:ch.confs,final:false,moves:[]},put=(coin,raw,dec,to,x)=>{if(raw>0n&&to)out.moves.push({coin,raw,dec,to,...(x||{})});};
+  const ch=MM_CHAINS[ck],o={timeoutMs:7000,nullNext:true},out={ck,txid,from:null,ok:null,conf:0,need:ch.confs,final:false,at:null,moves:[]},put=(coin,raw,dec,to,x)=>{if(raw>0n&&to)out.moves.push({coin,raw,dec,to,...(x||{})});};
   const tok=async(contract,raw,to)=>{
     const a=MM_ASSETS.find(x=>x.chain===ck&&x.contract===contract);
     if(a)return put(a.coin,raw,a.decimals,to,{contract});
@@ -10261,6 +10261,7 @@ async function txlRead(ck,txid){
     const rc=tx.blockNumber!=null?await mmRpc(ck,"eth_getTransactionReceipt",[txid],o):null;
     if(!rc){const inp=String(tx.input||tx.data||"");if(tx.to&&/^0xa9059cbb[0-9a-f]{128}/i.test(inp))await tok(String(tx.to).toLowerCase(),BigInt("0x"+inp.slice(74,138)),("0x"+inp.slice(34,74)).toLowerCase());return out;}
     out.ok=rc.status==="0x1";const head=BigInt(await mmRpc(ck,"eth_blockNumber",[],{timeoutMs:7000})),bn=BigInt(rc.blockNumber);out.conf=head>=bn?Number(head-bn)+1:0;out.final=out.conf>=out.need;
+    const blk=await mmRpc(ck,"eth_getBlockByNumber",[rc.blockNumber,false],o).catch(()=>null);if(blk&&blk.timestamp)out.at=Number(BigInt(blk.timestamp))*1000;
     const sums=new Map();
     for(const l of rc.logs||[]){const t=l.topics||[];if(l.removed||t.length!==3||t[0]!==MM_TRANSFER_TOPIC)continue;const k=String(l.address).toLowerCase()+"|"+("0x"+String(t[2]).slice(26)).toLowerCase();sums.set(k,(sums.get(k)||0n)+BigInt(l.data&&l.data!=="0x"?l.data:"0x0"));}
     for(const [k,raw] of [...sums].slice(0,12)){const [c,to]=k.split("|");await tok(c,raw,to);}
@@ -10270,7 +10271,7 @@ async function txlRead(ck,txid){
     const ask=c=>mmRpc("sol","getTransaction",[txid,{encoding:"jsonParsed",maxSupportedTransactionVersion:0,commitment:c}],o);
     let tx=await ask("finalized");out.final=!!tx;if(!tx)tx=await ask("confirmed");
     if(!tx||!tx.meta||!tx.transaction)return null;
-    const keys=((tx.transaction.message&&tx.transaction.message.accountKeys)||[]).map(k=>typeof k==="string"?k:(k&&k.pubkey)),me=tx.meta;out.from=keys[0]||null;out.ok=me.err==null;out.conf=out.final?1:0;
+    const keys=((tx.transaction.message&&tx.transaction.message.accountKeys)||[]).map(k=>typeof k==="string"?k:(k&&k.pubkey)),me=tx.meta;out.from=keys[0]||null;out.ok=me.err==null;out.conf=out.final?1:0;out.at=tx.blockTime?Number(tx.blockTime)*1000:null;
     const sums=new Map(),pre=me.preBalances||[],post=me.postBalances||[];
     for(const [l,sg] of [[me.postTokenBalances,1n],[me.preTokenBalances,-1n]])for(const b of Array.isArray(l)?l:[])if(b&&b.mint&&b.owner){const k=b.mint+"|"+b.owner;sums.set(k,(sums.get(k)||0n)+sg*BigInt((b.uiTokenAmount&&b.uiTokenAmount.amount)||"0"));}
     for(const [k,raw] of [...sums].slice(0,12))if(raw>0n){const [c,to]=k.split("|");await tok(c,raw,to);}
@@ -10279,17 +10280,29 @@ async function txlRead(ck,txid){
   }
   const tx=await mmApi(ck,"/tx/"+txid,{});
   if(!tx||String(tx.txid||"").toLowerCase()!==txid)return null;
-  const mine=new Set((tx.vin||[]).map(v=>v&&v.prevout&&v.prevout.scriptpubkey_address).filter(Boolean)),st=tx.status||{};out.from=[...mine][0]||null;out.ok=true;
+  const mine=new Set((tx.vin||[]).map(v=>v&&v.prevout&&v.prevout.scriptpubkey_address).filter(Boolean)),st=tx.status||{};out.from=[...mine][0]||null;out.ok=true;out.at=st.block_time?Number(st.block_time)*1000:null;
   for(const v of (tx.vout||[]).slice(0,40))if(v&&v.scriptpubkey_address&&!mine.has(v.scriptpubkey_address))put(ch.native,BigInt(v.value||0),ch.decimals,v.scriptpubkey_address);
   if(st.confirmed){const tip=Number(await mmApi(ck,"/blocks/tip/height",{text:true}));if(Number.isFinite(tip)&&tip>=st.block_height)out.conf=tip-st.block_height+1;out.final=out.conf>=out.need;}
   return out;
 }
-// What the ticket is told. r = what was read (null: nobody has it) · {title,tone,text,note,bad}
-function txlSay(r,t){
+const TXL_OLD_MS=10*60*1000;                                                // (a block's own clock can be a few minutes off)
+// The same payment shown in another exchange that is open or was finished: that ticket, or null (one that was closed without an exchange doesn't count)
+function txlUsed(txid,channelId){
+  const hit=Object.entries(_mem.tickets||{}).find(([id,x])=>id!==channelId&&x&&Array.isArray(x.txs)&&x.txs.includes(txid)&&["open","vouched","completed","dispute"].includes(x.status));
+  return hit?{id:hit[0],t:hit[1]}:null;
+}
+// What the ticket is told. r = what was read (null: nobody has it) · used = the other exchange it was shown in · {title,tone,text,note,bad}
+function txlSay(r,t,used){
   if(!r)return {tone:"warn",title:"No Such Transaction",text:"No network I can read has that transaction (yet). **It isn't paid** until it shows up.",note:"Just sent? Paste it again in a minute."};
   const net=MM_CHAINS[r.ck].name,fake=r.moves.find(m=>m.fake),link=`[transaction](${mmTxUrl(r.ck,r.txid)})`;
   if(fake)return {bad:true,tone:"bad",title:`Fake ${fake.coin}`,text:`**That is not real ${fake.coin}.** It's a worthless copy that only has the same name. Nobody was paid.`,note:`${BOSS} has been told.`,fake};
   if(r.ok===false)return {bad:true,tone:"warn",title:"That Transaction Failed",text:"It didn't go through, so nothing arrived.",link};
+  if(used){
+    const n=new Set(r.moves.map(m=>m.to)).size,where=used.t.status==="open"?`<#${used.id}>`:`KV-${used.id.slice(-6)}`;      // (more than a payment and its change: one transaction can really pay several people)
+    return n>2?{bad:true,tone:"warn",title:"Already Shown",text:`That transaction was already shown in another exchange (${where}). It pays **${n} addresses**: only count the one that is yours, and only once.`,link}
+      :{bad:true,tone:"bad",title:"Already Used",text:`That payment was already shown in another exchange (${where}). **One payment can't pay twice.**`,link,note:"Don't send anything for it."};
+  }
+  if(r.at&&t&&t.createdAt&&r.at<t.createdAt-TXL_OLD_MS)return {bad:true,tone:"warn",title:"An Old Payment",text:`It was made <t:${Math.floor(r.at/1000)}:f>, before this ticket was opened. **It doesn't pay for this exchange**, unless an earlier ticket was closed by mistake.`,link};
   const real=r.moves.filter(m=>!m.odd),l=(real.length?real:r.moves).sort((a,b)=>a.coin===b.coin?(b.raw>a.raw?1:-1):0),m=l[0];
   if(!m)return {tone:"mute",title:"No Payment In It",text:`That transaction on **${net}** doesn't send any coin.`,link};
   const own=t&&t.claimedBy?exchangerSavedWallets(t.claimedBy).some(a=>mmSameAddr(r.ck,a,m.to)):false,amt=`**${mmFmtUnits(m.raw,m.dec,m.dec>4&&!STABLE.has(m.coin)?6:2).replace(/(\.\d*?[1-9])0+$|\.0+$/,"$1")} ${m.coin}** on **${net}**`;
@@ -10306,7 +10319,8 @@ async function txlMessage(message,ticket){
   rate.push(now);mmKeep(_txlAt,ch.id,rate,500);mmKeep(_txlSeen,k,{at:now},1000);
   let down=0;const got=(await Promise.all(f.chains.map(c=>mmWithin(16000,txlRead(c,f.txid).catch(err=>{down++;return null;}),null)))).find(Boolean)||null;
   if(!got&&(f.quiet||down===f.chains.length))return null;                  // nobody could be asked, or it may be on a network the bot can't read: it says nothing rather than something wrong
-  const s=txlSay(got,ticket),other=uid===ticket.userId?ticket.claimedBy:ticket.userId;
+  const used=got?txlUsed(f.txid,ch.id):null,s=txlSay(got,ticket,used),other=uid===ticket.userId?ticket.claimedBy:ticket.userId;
+  if(got&&!s.bad)mmSaveTicket(ch.id,t=>{t.txs=[...new Set([...(t.txs||[]),f.txid])].slice(-8);});      // (v74: remembered with the ticket, so the same payment can't be shown in a second one)
   mmKeep(_txlSeen,k,{at:now,done:!!got&&(got.final||got.ok===false||!!s.fake)},1000);
   const emb=kEmbed("Ticket",s.tone).setTitle(s.title).setDescription([s.text,[s.link,s.note?kNote(s.note):null].filter(Boolean).join("  ·  ")].filter(Boolean).join("\n\n")),ping=s.bad?[...new Set([other,...(s.fake?[BOSS_ID]:[])].filter(Boolean))]:[];
   const sent=await ch.send({...(ping.length?{content:ping.map(u=>`<@${u}>`).join(" ")}:{}),embeds:[emb],allowedMentions:{users:ping}}).catch(()=>null);
