@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v71";
+const BOT_VERSION="v72";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -117,16 +117,16 @@ const oauth2Client = new google.auth.OAuth2(
 oauth2Client.setCredentials({ refresh_token: process.env.YOUTUBE_REFRESH_TOKEN });
 const youtube = google.youtube({ version: "v3", auth: oauth2Client });
 
-// The banner on every card and post ($800,000+ managed). It is a file in this repository (assets/konvert-banner-800k.png) served by GitHub, so it can't go
+// The banner on every card and post ($800,000+ managed). It is a file in this repository (assets/konvert-banner-hd.png, v72: the same design redrawn sharp, 2508 x 1412) served by GitHub, so it can't go
 // missing the way a picture on someone else's image host can. A different picture needs a new file name (Discord remembers a picture by its address).
 // KONVERT_BANNER_URL points the bot somewhere else. The older BOT_BANNER setting is ignored on purpose: it was the previous banner.
-const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-800k.png?v=1";
+const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-hd.png?v=1";
 const _bannerEnv=String(process.env.KONVERT_BANNER_URL||"").trim();
 const BANNER=/^https:\/\/\S+$/i.test(_bannerEnv)?_bannerEnv:BANNER_URL;
 // Pictures earlier versions used as the banner: a post that still shows one of them is switched to the new banner when the bot starts (see healBanners).
-// "konvert-banner.png" is the $600,000+ banner of v16-v37, "konvert-banner-700k.png" the one of v38-v65. Both files now hold the $800,000+ picture too, so a
+// "konvert-banner.png" is the $600,000+ banner of v16-v37, "konvert-banner-700k.png" the one of v38-v65, "konvert-banner-800k.png" the softer one of v66-v71. All three files now hold the sharp $800,000+ picture too, so a
 // post this bot can't edit shows the new one as soon as Discord refreshes its copy. None of these may be a part of BANNER's address, or every new post would count as old.
-const OLD_BANNERS=["i.imgur.com/EdIbiik","konvert-bot/main/assets/konvert-banner.png","konvert-bot/main/assets/konvert-banner-700k.png",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
+const OLD_BANNERS=["i.imgur.com/EdIbiik","konvert-bot/main/assets/konvert-banner.png","konvert-bot/main/assets/konvert-banner-700k.png","konvert-bot/main/assets/konvert-banner-800k.png",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
 const IMG = {
   LOGO:process.env.BOT_LOGO||"https://i.imgur.com/dXKH5Fv.png",
   BANNER,
@@ -4830,7 +4830,7 @@ const mmHero5=h=>MM_V5()?String(h).replace(/(\$[\d,]+\.\d{2}) (?=(?:SOL|ETH|BNB|
 
 // ── the coin logos: files in this repository (assets/coins), served by GitHub like the banner. USDT and USDC wear the badge of their network ──
 const MM_LOGO_BASE="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/coins/",MM_LOGO_V=1;
-const MM_VAULT=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/vault/${k}.gif?v=1`;      // v64: the vault locks (secured) and opens (released, refunded)
+const MM_VAULT=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/vault/${k}.webp?v=1`;      // the vault locks (secured) and opens (released, refunded), once. v72: a 3D film in 1280 x 720 and full colour (animated WebP), everything on the middle line. The GIFs of v64 stay in the folder: cards sent before still show them
 const MM_LOGO_SET=new Set(["btc","eth","sol","bnb","ltc","usdt-eth","usdt-bsc","usdt-sol","usdc-eth","usdc-bsc","usdc-sol"]);
 function mmLogoUrl(coin,chain){
   const c=String(coin||"").toLowerCase(),k=(c==="usdt"||c==="usdc")&&chain?`${c}-${chain}`:c;
@@ -4846,6 +4846,7 @@ const mmEmoOf=a=>MM_EMO[mmEmoKey(a)]||null;                                  // 
 const MM_EMO_MAX_BYTES=256*1024;
 const _mmEmo={at:0,busy:false,why:"",last:null};
 function mmEmoPng(k){try{return fs.readFileSync(path.join(__dirname,"assets","coins",k+".png"));}catch{return null;}}
+const coinPng=k=>{try{return fs.readFileSync(path.join(__dirname,"assets","coins","hd",k+".png"));}catch{return mmEmoPng(k);}};      // v72: the same logo at 512 px, for pictures (emojis and thumbnails keep the 256 px file)
 async function mmEmoPngOrFetch(k){
   let buf=mmEmoPng(k);
   if(!buf){try{const r=await fetch(`${MM_LOGO_BASE}${k}.png?v=${MM_LOGO_V}`);if(r&&r.ok)buf=Buffer.from(await r.arrayBuffer());}catch{}}
@@ -5885,7 +5886,7 @@ async function mmQr(text){
     if(_qrLib===undefined){try{_qrLib=require("qrcode");}catch{_qrLib=null;}}
     if(!_qrLib)return null;
     if(_mmQrCache.has(text))return _mmQrCache.get(text);
-    const buf=await _qrLib.toBuffer(String(text),{type:"png",margin:1,width:240,errorCorrectionLevel:"M"});
+    const buf=await _qrLib.toBuffer(String(text),{type:"png",margin:1,width:480,errorCorrectionLevel:"M"});
     if(_mmQrCache.size>200)_mmQrCache.clear();
     _mmQrCache.set(text,buf);
     return buf;
@@ -13589,7 +13590,7 @@ function priceIconBuf(coin){
   return null;
 }
 async function priceLogoBuf(coin,url,kind){
-  if(kind==="local"){const k=PRICE_LOCAL[coin];return k?mmEmoPng(k)||null:null;}
+  if(kind==="local"){const k=PRICE_LOCAL[coin];return k?coinPng(k)||null:null;}
   if(kind==="icon")return priceIconBuf(coin);
   if(kind!=="web"||typeof url!=="string"||!/^https:\/\//i.test(url))return null;
   const hit=_pImg.get(url);
@@ -14866,10 +14867,18 @@ async function endGiveaway(guild,channel){
 // completed (Toronto time). The four parts of the row get the same room either side, so it stays balanced for any amount, coin or name: a long name gets
 // smaller, then shortened with "…". Names keep only what the font can draw (fancy lettering becomes plain letters, emoji go). If the picture can't be made
 // or posted (no drawing library or font, no permission to attach files), the old embed (buildDealEmbed) goes out, so a completed exchange always gets its post.
-const XC={W:1672,H:941,cx:835.5,left:116,right:1555,maxPad:56,minPad:26,
-  amount:{wt:700,px:80,ls:-3,y:717,color:"#ffffff"},pair:{wt:400,px:46,ls:-0.5,y:705,color:"#ffffff"},
-  label:{wt:400,px:28,y:671,color:"#b5bfd4"},name:{wt:600,px:38,min:26,y:722,max:300},
-  client:"#9a3df0",exchanger:"#0a9cec",div:{y0:647,y1:730,w:2.6,color:"#b4bed1"},
+// v72: the design itself is redrawn sharp in 2508 x 1412 (assets/exchange-card.png), and what is written into it is drawn at that size too. The numbers below stay
+// in the design's own measures (1672 x 941); the row stands exactly in the middle of its space, left to right and top to bottom.
+const PIC_HD=1.5;
+function picSheet(lib,base,W,H){
+  const cv=lib.createCanvas(Math.round(W*PIC_HD),Math.round(H*PIC_HD)),ctx=cv.getContext("2d");
+  ctx.drawImage(base,0,0,cv.width,cv.height);ctx.scale(cv.width/W,cv.height/H);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="medium";
+  return {cv,ctx};
+}
+const XC={W:1672,H:941,cx:836,left:116,right:1556,maxPad:56,minPad:26,
+  amount:{wt:700,px:80,ls:-3,y:719.8,color:"#ffffff"},pair:{wt:400,px:46,ls:-0.5,y:707.4,color:"#ffffff"},
+  label:{wt:400,px:28,y:673,color:"#b5bfd4"},name:{wt:600,px:38,min:26,y:724,max:300},
+  client:"#9a3df0",exchanger:"#0a9cec",div:{y0:649,y1:732,w:2.6,color:"#b4bed1"},
   foot:{wt:600,px:25,ls:3.5,y:865,color:"#a6aec4",dot:"#8c2fed",r:4.5,gap:28,cx:836},ms:8000};
 let _xcBase=null;
 function xcClean(raw,fallback){
@@ -14891,8 +14900,7 @@ function xcWhen(ms){
 async function exchangeCardPng(d){
   const lib=priceLib();if(!lib)return null;
   if(!_xcBase)_xcBase=await lib.loadImage(fs.readFileSync(path.join(__dirname,"assets","exchange-card.png")));
-  const cv=lib.createCanvas(XC.W,XC.H),ctx=cv.getContext("2d");
-  ctx.drawImage(_xcBase,0,0,XC.W,XC.H);
+  const {cv,ctx}=picSheet(lib,_xcBase,XC.W,XC.H);
   ctx.textBaseline="alphabetic";ctx.textAlign="left";
   const set=(wt,px,ls)=>{ctx.font=`${wt} ${px}px KxInter${wt}`;ctx.letterSpacing=`${ls||0}px`;};
   const width=(t,wt,px,ls)=>{set(wt,px,ls);return ctx.measureText(t).width-(ls&&t.length?ls:0);};      // (the spacing after the last letter is not part of the text)
@@ -14954,9 +14962,10 @@ async function exchangeCardPng(d){
 // the frame left empty): a QR code of the deposit address, the coin's logo, the amount to send, the network and the address. Every figure on it is the
 // one the card's text says (the same functions make both), and the QR holds the address only. The text stays the place to copy from.
 // No drawing library: the card keeps its small QR code instead, as before.
-const MMP={W:1672,H:941,qr:{x:128,y:478,s:268,pad:16},div:{x:436,y0:500,y1:724,w:2.6,color:"#b4bed1"},col:{x:484,r:1540},
-  label:{wt:600,px:26,ls:3.5,y:532,color:"#b5bfd4"},amount:{wt:700,px:84,min:52,ls:-2,y:622,color:"#ffffff"},usd:{wt:400,px:44,color:"#b5bfd4"},logo:{s:72,y:562},
-  net:{wt:600,px:34,y:682,label:"#b5bfd4",value:"#ffffff"},addr:{wt:600,px:30,min:18,y:738,edge:"#ffffff",mid:"#8f98ad",label:"#b5bfd4"},
+// v72: 2508 x 1412 like the Exchange Complete card; the QR code, the line and the four rows of text are all centred in the frame's height.
+const MMP={W:1672,H:941,qr:{x:128,y:474.67,s:268,pad:16},div:{x:440,y0:497,y1:721,w:2.6,color:"#b4bed1"},col:{x:484,r:1540},
+  label:{wt:600,px:26,ls:3.5,y:512,color:"#b5bfd4"},amount:{wt:700,px:84,min:52,ls:-2,y:602,color:"#ffffff"},usd:{wt:400,px:44,color:"#b5bfd4"},logo:{s:72,y:535.5},
+  net:{wt:600,px:34,y:662,label:"#b5bfd4",value:"#ffffff"},addr:{wt:600,px:30,min:18,y:718,edge:"#ffffff",mid:"#8f98ad",label:"#b5bfd4"},
   foot:{wt:600,px:25,ls:3.5,y:865,color:"#a6aec4",dot:"#8c2fed",r:4.5,gap:28,cx:836}};
 let _mmpBase=null;const _mmpCache=new Map(),_mmpLogo=new Map();
 async function mmDepositPng(e){
@@ -14970,25 +14979,25 @@ async function mmDepositPng(e){
     const key=[e.id,e.address,amountT,usdT,netT].join("|");
     if(_mmpCache.has(key))return _mmpCache.get(key);
     if(!_mmpBase)_mmpBase=await lib.loadImage(fs.readFileSync(path.join(__dirname,"assets","mm-card.png")));
-    const cv=lib.createCanvas(MMP.W,MMP.H),ctx=cv.getContext("2d");
-    ctx.drawImage(_mmpBase,0,0,MMP.W,MMP.H);
+    const {cv,ctx}=picSheet(lib,_mmpBase,MMP.W,MMP.H);
     ctx.textBaseline="alphabetic";ctx.textAlign="left";
     const set=(wt,px,ls)=>{ctx.font=`${wt} ${px}px KxInter${wt}`;ctx.letterSpacing=`${ls||0}px`;};
     const width=(t,wt,px,ls)=>{set(wt,px,ls);return ctx.measureText(t).width-(ls&&t.length?ls:0);};
     const put=(t,wt,px,ls,x,y,color)=>{set(wt,px,ls);ctx.fillStyle=color;ctx.fillText(t,x,y);return x+width(t,wt,px,ls);};
     const round=(x,y,w,h,r)=>{ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();};
-    // the QR code: dark squares on a white tile, the address and nothing else
-    const Q=MMP.qr,qm=_qrLib.create(String(e.address),{errorCorrectionLevel:"M"}).modules,n=qm.size,cell=Math.floor((Q.s-2*Q.pad)/n),off=Math.round((Q.s-cell*n)/2);
-    ctx.fillStyle="#ffffff";round(Q.x,Q.y,Q.s,Q.s,22);ctx.fill();
+    // the QR code: dark squares on a white tile, the address and nothing else. Its squares are whole pixels, so every phone reads it at once
+    const Q=MMP.qr,qm=_qrLib.create(String(e.address),{errorCorrectionLevel:"M"}).modules,n=qm.size,k=cv.width/MMP.W,qx=Math.round(Q.x*k),qy=Math.round(Q.y*k),qs=Math.round(Q.s*k),cell=Math.floor((qs-2*Q.pad*k)/n),off=Math.round((qs-cell*n)/2);
+    ctx.save();ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle="#ffffff";round(qx,qy,qs,qs,22*k);ctx.fill();
     ctx.fillStyle="#0b0a1a";
-    for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qm.get(r,c))ctx.fillRect(Q.x+off+c*cell,Q.y+off+r*cell,cell,cell);
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qm.get(r,c))ctx.fillRect(qx+off+c*cell,qy+off+r*cell,cell,cell);
+    ctx.restore();
     ctx.lineCap="round";ctx.lineWidth=MMP.div.w;ctx.strokeStyle=MMP.div.color;ctx.beginPath();ctx.moveTo(MMP.div.x,MMP.div.y0);ctx.lineTo(MMP.div.x,MMP.div.y1);ctx.stroke();
     const X=MMP.col.x,R=MMP.col.r;
     put("SEND EXACTLY",MMP.label.wt,MMP.label.px,MMP.label.ls,X,MMP.label.y,MMP.label.color);
     // the coin's logo (the files in assets/coins; a stablecoin's carries its network), then the amount and what it is worth, smaller when long
     let ax=X;
     const lk=mmEmoKey(e);
-    if(!_mmpLogo.has(lk)){const b=mmEmoPng(lk);_mmpLogo.set(lk,b?await lib.loadImage(b).catch(()=>null):null);}
+    if(!_mmpLogo.has(lk)){const b=coinPng(lk);_mmpLogo.set(lk,b?await lib.loadImage(b).catch(()=>null):null);}
     const logo=_mmpLogo.get(lk);
     if(logo){ctx.drawImage(logo,X,MMP.logo.y,MMP.logo.s,MMP.logo.s);ax=X+MMP.logo.s+22;}
     let apx=MMP.amount.px,upx=MMP.usd.px;
@@ -15014,7 +15023,7 @@ async function mmDepositPng(e){
       if(i<bits.length-1){fx+=F.gap+F.r;ctx.beginPath();ctx.arc(fx,F.y-9,F.r,0,Math.PI*2);ctx.fillStyle=F.dot;ctx.fill();fx+=F.r+F.gap;}
     });
     const png=await cv.encode("png",PRICE_PNG);
-    if(_mmpCache.size>=60)_mmpCache.delete(_mmpCache.keys().next().value);
+    if(_mmpCache.size>=24)_mmpCache.delete(_mmpCache.keys().next().value);
     _mmpCache.set(key,png);
     return png;
   }catch(err){console.log("[mm] deposit picture could not be drawn:",String(err&&err.message||err).slice(0,160));return null;}
@@ -15364,11 +15373,11 @@ const _faces=new Map();
 async function faceBuf(who){
   try{
     if(!who||typeof who.displayAvatarURL!=="function")return null;
-    const url=who.displayAvatarURL({extension:"png",forceStatic:true,size:256}),hit=_faces.get(url);
+    const url=who.displayAvatarURL({extension:"png",forceStatic:true,size:512}),hit=_faces.get(url);
     if(hit&&Date.now()-hit.at<60*60*1000)return hit.b;
     const r=await fetch(url,{signal:AbortSignal.timeout(2500)});if(!r||!r.ok)return null;
     const b=Buffer.from(await r.arrayBuffer());if(!b.length||b.length>3e6)return null;
-    if(_faces.size>=80)_faces.delete(_faces.keys().next().value);
+    if(_faces.size>=40)_faces.delete(_faces.keys().next().value);
     _faces.set(url,{b,at:Date.now()});return b;
   }catch{return null;}
 }

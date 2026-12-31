@@ -5,6 +5,11 @@
 // Every function gives back a picture (Buffer) or throws; index.js catches that and carries on without the picture.
 const fs=require("fs"),path=require("path"),crypto=require("crypto");
 const TAU=Math.PI*2;
+// v72: everything is drawn HD times as large as it is laid out, so a 1200-wide picture comes out 1920 wide and stays sharp when it is opened or on a phone.
+// All places and sizes below are layout units. Only shadows don't follow the scale, so theirs are multiplied by HD where they are set.
+const HD=1.6;
+// The word "Konvert" from his banner, as an outline: sharp at any size
+const WORD={d:"M12.1 9.9H38.4V64.3L101.7 9.9H139.6L74.1 65.0L139.1 126.45H102.4L50 76.9L38.4 86V126.45H12.1ZM190.35 37.9C223.1515 37.9 247.1 57.1221 247.1 83.45C247.1 109.7779 223.1515 129 190.35 129C157.5485 129 133.6 109.7779 133.6 83.45C133.6 57.1221 157.5485 37.9 190.35 37.9ZM190.14999999999998 58.35C172.38939999999997 58.35 159.1 69.0821 159.1 83.425C159.1 97.7679 172.38939999999997 108.5 190.14999999999998 108.5C207.9106 108.5 221.2 97.7679 221.2 83.425C221.2 69.0821 207.9106 58.35 190.14999999999998 58.35ZM261.4 126.45V54.2C261.4 45.6 266 40.3 275 40.3H286.7V52.4C292 45.6 303.5 37.9 320.5 37.9C348 37.9 364 55.5 364 83.4V126.45H338.8V84.6C338.8 68.6 330.4 58.6 313.6 58.6C296.6 58.6 286.75 70.4 286.75 86V126.45ZM368.9 40.2H396.7L428.5 101.5L460.2 40.2H488.2L441.2 126.45H415.7ZM599.2 90.2H515.3C519.2 101.9 529.6 109.2 545.4 109.2C558.2 109.2 568.6 106 577.6 99.1L593.9 112.9C582.6 123.6 566.4 129 545 129C511.4 129 489.1 110.4 489.1 83.4C489.1 57.4 512.2 37.9 544.6 37.9C578 37.9 599.2 55.6 599.2 82.6ZM575.1 74.1C570.6 62.4 560.2 56.1 545.4 56.1C530.6 56.1 519.8 62.6 515.4 74.1ZM614.9 126.45V48.6C614.9 43.2 617.8 40.2 623.4 40.2H640.6V53.6C647.2 43.4 657 37.7 668.4 37.7C674.2 37.7 680 38.7 685.3 40.5L680.3 63.2C676.2 60.6 671.6 59.3 667 59.3C651.4 59.3 641 69.4 641 87.6V126.45ZM738.6 14.9V39.8H772L770 59.1H738.5V93.6C738.5 102.8 743.4 107.7 752 107.7C758.6 107.7 764.8 106.3 770.9 103.6L776.7 123.1C767.4 127.2 758 129 748.4 129C724.6 129 711.3 116.6 711.3 94V59.1H693.6L697.8 40.1H710.9L711.5 33.6C712 27.2 715 23.4 720.6 21.2Z",x:12.1,y:9.9,w:764.6,h:119.1};
 
 // ── The Konvert Seal ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 // An engraved rosette like the ones on banknotes, worked out from a Discord ID and nothing else. The same account always has the same seal; another
@@ -32,6 +37,15 @@ module.exports=function studio(lib,dir){
   const imgs=new Map();
   const load=async rel=>{if(rel.startsWith("cards/"))return lib.loadImage(fs.readFileSync(path.join(dir,rel)));if(!imgs.has(rel))imgs.set(rel,lib.loadImage(fs.readFileSync(path.join(dir,rel))).catch(e=>{imgs.delete(rel);throw e;}));return imgs.get(rel);};
   const png=cv=>cv.encode("png",{compressionLevel:6,filters:0x08});
+  const sheet=(w,h)=>{const cv=lib.createCanvas(Math.round(w*HD),Math.round(h*HD)),x=cv.getContext("2d");x.scale(cv.width/w,cv.height/h);x.imageSmoothingQuality="high";return {cv,x};};
+  // a picture at exactly the size it is printed, halved step by step on the way down, so its edges stay clean
+  const _small=new WeakMap();
+  function small(img,w,h,keep=true){
+    const W=Math.max(1,Math.round(w*HD)),H=Math.max(1,Math.round(h*HD)),key=W+"x"+H,had=_small.get(img);if(had&&had.has(key))return had.get(key);
+    let c=img,cw=img.width,ch=img.height;while(cw>=W*2&&ch>=H*2){const nw=Math.round(cw/2),nh=Math.round(ch/2),n=lib.createCanvas(nw,nh);n.getContext("2d").drawImage(c,0,0,nw,nh);c=n;cw=nw;ch=nh;}
+    const n=lib.createCanvas(W,H),y=n.getContext("2d");y.imageSmoothingQuality="high";y.drawImage(c,0,0,W,H);
+    if(keep){const m=had||new Map();m.set(key,n);_small.set(img,m);}return n;
+  }
 
   // ── small tools ──
   const font=(x,px,face="KxInter600",ls=0)=>{x.font=`${px}px ${face}`;x.letterSpacing=`${ls}px`;};
@@ -40,7 +54,9 @@ module.exports=function studio(lib,dir){
   const fit=(x,t,px,min,face,ls,max)=>{while(px>min&&width(x,t,px,face,ls)>max)px-=1;let s=t;if(width(x,s,px,face,ls)>max){while(s.length>1&&width(x,s.trimEnd()+"…",px,face,ls)>max)s=s.slice(0,-1);s=s.trimEnd()+"…";}return {t:s,px};};
   const rr=(x,X,Y,W,H,r)=>{x.beginPath();x.moveTo(X+r,Y);x.arcTo(X+W,Y,X+W,Y+H,r);x.arcTo(X+W,Y+H,X,Y+H,r);x.arcTo(X,Y+H,X,Y,r);x.arcTo(X,Y,X+W,Y,r);x.closePath();};
   const rgba=(hex,a)=>{const n=parseInt(hex.slice(1),16);return `rgba(${n>>16},${(n>>8)&255},${n&255},${a})`;};
-  function tinted(img,W,H,color){const c=lib.createCanvas(Math.ceil(W),Math.ceil(H)),x=c.getContext("2d");x.drawImage(img,0,0,W,H);x.globalCompositeOperation="source-in";x.fillStyle=color;x.fillRect(0,0,W,H);return c;}
+  function stamp(x,img,X,Y,W,H,color){const a=small(img,W,H),c=lib.createCanvas(a.width,a.height),y=c.getContext("2d");y.drawImage(a,0,0);y.globalCompositeOperation="source-in";y.fillStyle=color;y.fillRect(0,0,c.width,c.height);x.drawImage(c,X,Y,W,H);}      // a picture's shape in one colour
+  const wordPath=new lib.Path2D(WORD.d),wordW=h=>h*WORD.w/WORD.h;
+  function wordmark(x,X,Y,h,color){const k=h/WORD.h;x.save();x.translate(X,Y);x.scale(k,k);x.translate(-WORD.x,-WORD.y);x.fillStyle=color;x.fill(wordPath);x.restore();}
 
   // Draws a seal around (cx,cy), radius R. o.ink: one colour (engraved into a card) instead of the seal's own two · o.disc: the middle's colour, null = none · o.k: the picture of the K
   function drawSeal(x,id,cx,cy,R,o={}){
@@ -57,20 +73,20 @@ module.exports=function studio(lib,dir){
     };
     x.strokeStyle=grad(s.outer.turn);
     x.globalAlpha=0.95*A0;x.lineWidth=px*1.5;x.beginPath();x.arc(0,0,R*0.985,0,TAU);x.stroke();x.lineWidth=px;x.beginPath();x.arc(0,0,R*0.935,0,TAU);x.stroke();
-    x.fillStyle=x.strokeStyle;const beads=s.petals*8;for(let k=0;k<beads;k++){const t=TAU*k/beads;x.beginPath();x.arc(R*0.96*Math.cos(t),R*0.96*Math.sin(t),R*0.0085,0,TAU);x.fill();}
+    x.fillStyle=x.strokeStyle;const beads=o.disc===null?0:s.petals*8;for(let k=0;k<beads;k++){const t=TAU*k/beads;x.beginPath();x.arc(R*0.96*Math.cos(t),R*0.96*Math.sin(t),R*0.0085,0,TAU);x.fill();}
     ring(0.815,s.outer.amp,s.outer.n,s.outer.lines,s.outer.lobe,s.outer.turn,0,px,0.8);
     x.strokeStyle=grad(s.mid.turn);ring(0.585,s.mid.amp,s.mid.n,s.mid.lines,0.5,s.mid.turn,s.mid.skew,px,0.75);
     x.lineWidth=px*0.8;x.globalAlpha=0.42*A0;const K=s.core.pts,r2=R*0.44;
     for(let k=0;k<K;k++){const a=s.core.rot+TAU*k/K,b=s.core.rot+TAU*((k*s.core.mult)%K)/K;x.beginPath();x.moveTo(r2*Math.cos(a),r2*Math.sin(a));x.lineTo(r2*Math.cos(b),r2*Math.sin(b));x.stroke();}
     x.strokeStyle=grad(s.inner.turn);x.globalAlpha=0.95*A0;x.lineWidth=px*1.2;x.beginPath();x.arc(0,0,r2,0,TAU);x.stroke();
     if(o.disc!==null){x.globalAlpha=1;x.fillStyle=o.disc||"#0b0817";x.beginPath();x.arc(0,0,R*0.265,0,TAU);x.fill();x.globalAlpha=0.95;x.lineWidth=px*1.4;x.stroke();}
-    if(o.k){const w=R*0.31,h=w*o.k.height/o.k.width;x.globalAlpha=1;x.drawImage(o.k,-w/2,-h/2,w,h);}
+    if(o.k){const w=R*0.31,h=w*o.k.height/o.k.width;x.globalAlpha=1;x.drawImage(small(o.k,w,h),-w/2,-h/2,w,h);}
     x.restore();
     return s;
   }
   // The seal as an enamel badge: a dark glass disc with a soft edge, so its colours read on any metal
   function medal(x,id,cx,cy,R,k){
-    x.save();x.shadowColor="rgba(0,0,0,0.55)";x.shadowBlur=R*0.16;x.shadowOffsetY=R*0.05;
+    x.save();x.shadowColor="rgba(0,0,0,0.55)";x.shadowBlur=R*0.16*HD;x.shadowOffsetY=R*0.05*HD;
     const g=x.createRadialGradient(cx-R*0.3,cy-R*0.4,R*0.1,cx,cy,R*1.05);g.addColorStop(0,"#221a3d");g.addColorStop(0.55,"#0f0b1e");g.addColorStop(1,"#070510");
     x.fillStyle=g;x.beginPath();x.arc(cx,cy,R*1.045,0,TAU);x.fill();x.restore();
     const e=x.createLinearGradient(cx-R,cy-R,cx+R,cy+R);e.addColorStop(0,"rgba(255,255,255,0.75)");e.addColorStop(0.45,"rgba(255,255,255,0.10)");e.addColorStop(1,"rgba(0,0,0,0.55)");
@@ -96,7 +112,7 @@ module.exports=function studio(lib,dir){
     return text(x,t,px,face,ls,X,Y,color||F.ink,align);
   }
   async function plate(tier,id,back){
-    const F=FINISH[Math.max(0,Math.min(FINISH.length-1,tier))],cv=lib.createCanvas(CW,CH),x=cv.getContext("2d");
+    const F=FINISH[Math.max(0,Math.min(FINISH.length-1,tier))],{cv,x}=sheet(CW,CH);
     rr(x,0,0,CW,CH,CR);x.clip();
     x.drawImage(await load(`cards/${F.f}.webp`),0,0,CW,CH);
     if(back){x.fillStyle=F.dark?"rgba(255,255,255,0.18)":"rgba(4,3,10,0.38)";x.fillRect(0,0,CW,CH);}
@@ -112,9 +128,8 @@ module.exports=function studio(lib,dir){
   }
   // d: {id, name, tier (0..15), tierName, no, since}. No money on the front: it is the side people share.
   async function cardFront(d){
-    const {cv,x,F}=await plate(d.tier,d.id,false),k=await load("brand/k.png"),w=await load("brand/word.png");
-    const wh=50,ww=wh*w.width/w.height;
-    x.drawImage(tinted(w,ww,wh,F.dark?"rgba(255,255,255,0.5)":"rgba(0,0,0,0.55)"),66,68.5);x.drawImage(tinted(w,ww,wh,F.ink),64,66);
+    const {cv,x,F}=await plate(d.tier,d.id,false),k=await load("brand/k.png");
+    wordmark(x,65.4,67.8,50,F.dark?"rgba(255,255,255,0.5)":"rgba(0,0,0,0.55)");wordmark(x,64,66,50,F.ink);
     const T=fit(x,String(d.tierName).toUpperCase(),104,46,"KxWide",-1,SX-SR-64-38);
     raised(x,T.t,T.px,"KxWide",-1,62,SY+58,F);
     raised(x,"MEMBER CARD",25,"KxInter600",5,66,SY+58-T.px*0.98,F,F.sub);
@@ -134,7 +149,7 @@ module.exports=function studio(lib,dir){
     // the magnetic stripe
     x.fillStyle="#0a090d";x.fillRect(0,58,CW,118);const g=x.createLinearGradient(0,58,0,176);g.addColorStop(0,"rgba(255,255,255,0.14)");g.addColorStop(0.5,"rgba(255,255,255,0.02)");g.addColorStop(1,"rgba(0,0,0,0.4)");x.fillStyle=g;x.fillRect(0,58,CW,118);
     // the signature strip: the seal's lines run through it, the name is on it, and the seal's code sits where a card has its three digits
-    const sx=64,sy=212,sw=780,sh=92;x.save();rr(x,sx,sy,sw,sh,10);x.clip();x.fillStyle="#f4f0e6";x.fillRect(sx,sy,sw,sh);
+    const sx=64,sy=212,sw=CW-128-18-170,sh=92;x.save();rr(x,sx,sy,sw,sh,10);x.clip();x.fillStyle="#f4f0e6";x.fillRect(sx,sy,sw,sh);
     x.lineWidth=1.1;for(let j=0;j<16;j++){x.strokeStyle=j%2?s.ink[1]:s.ink[2];x.globalAlpha=0.34;x.beginPath();for(let q=0;q<=sw;q+=4){const yy=sy+sh/2+Math.sin(q/ (150/s.petals)+j*TAU/16)*sh*0.36*(0.6+0.4*Math.cos(q/110+s.outer.turn));if(q)x.lineTo(sx+q,yy);else x.moveTo(sx,yy);}x.stroke();}
     x.restore();x.globalAlpha=1;
     const hand=/^[\x20-\x7E]+$/.test(d.name),N=hand?fit(x,d.name,74,40,"KxHand",0,sw-80):fit(x,d.name,46,26,"KxInter600",0,sw-70);      // signed by hand when the hand font has every letter
@@ -159,13 +174,14 @@ module.exports=function studio(lib,dir){
   // Shown when an exchanger claims a ticket, and by /verify. d: {id, name, avatar (picture bytes or null), kind:"owner"|"exchanger"|"none"|"alert", title, facts:[[value,label]], foot}
   const BW=1200;
   const KIND={owner:{c:"#ffc857",l:"KONVERT OWNER"},exchanger:{c:"#2ee68a",l:"KONVERT EXCHANGER"},staff:{c:"#28d7ff",l:"KONVERT STAFF"},none:{c:"#9aa4b8",l:"NOT KONVERT STAFF"},alert:{c:"#ff4d5e",l:"WARNING"}};
+  const ringK=r=>Math.max(0.45,Math.min(1,r/70)),faceR=r=>r+12*ringK(r);      // (faceR: how far a face reaches with its ring)
   async function face(x,buf,name,cx,cy,r,ring){
     x.save();x.beginPath();x.arc(cx,cy,r,0,TAU);x.clip();
     let im=null;if(buf)im=await lib.loadImage(buf).catch(()=>null);
-    if(im)x.drawImage(im,cx-r,cy-r,2*r,2*r);
+    if(im)x.drawImage(small(im,2*r,2*r,false),cx-r,cy-r,2*r,2*r);
     else{const g=x.createLinearGradient(cx-r,cy-r,cx+r,cy+r);g.addColorStop(0,"#7c4dff");g.addColorStop(1,"#2b1a66");x.fillStyle=g;x.fillRect(cx-r,cy-r,2*r,2*r);text(x,(String(name).match(/[\p{L}\p{N}]/u)||["K"])[0].toUpperCase(),r*1.05,"KxInter700",0,cx,cy+r*0.37,"#ffffff","center");}
     x.restore();
-    x.lineWidth=7;x.strokeStyle="#0b0817";x.beginPath();x.arc(cx,cy,r+3,0,TAU);x.stroke();x.lineWidth=6;x.strokeStyle=ring;x.beginPath();x.arc(cx,cy,r+9,0,TAU);x.stroke();
+    const q=ringK(r);x.lineWidth=7*q;x.strokeStyle="#0b0817";x.beginPath();x.arc(cx,cy,r+3*q,0,TAU);x.stroke();x.lineWidth=6*q;x.strokeStyle=ring;x.beginPath();x.arc(cx,cy,r+9*q,0,TAU);x.stroke();
   }
   const angled=(x,cx,cy,a,b)=>{const g=x.createConicGradient(0.6,cx,cy);g.addColorStop(0,a);g.addColorStop(0.25,b);g.addColorStop(0.5,a);g.addColorStop(0.75,b);g.addColorStop(1,a);return g;};
   // The dark plate behind badges and recap pages: the person's own two inks glow in it, and their seal is engraved right across it
@@ -176,19 +192,19 @@ module.exports=function studio(lib,dir){
     return s;
   }
   function tick(x,cx,cy,r,c,kind){
-    x.save();x.shadowColor=rgba(c,0.7);x.shadowBlur=r*0.7;x.fillStyle=c;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.restore();
+    x.save();x.shadowColor=rgba(c,0.7);x.shadowBlur=r*0.7*HD;x.fillStyle=c;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.restore();
     x.strokeStyle="#0b0817";x.lineWidth=r*0.24;x.lineCap="round";x.lineJoin="round";x.beginPath();
     if(kind==="ok"){x.moveTo(cx-r*0.42,cy+r*0.04);x.lineTo(cx-r*0.10,cy+r*0.36);x.lineTo(cx+r*0.46,cy-r*0.32);}
     else{x.moveTo(cx-r*0.32,cy-r*0.32);x.lineTo(cx+r*0.32,cy+r*0.32);x.moveTo(cx+r*0.32,cy-r*0.32);x.lineTo(cx-r*0.32,cy+r*0.32);}
     x.stroke();
   }
   async function badge(d){
-    const K=KIND[d.kind]||KIND.none,good=d.kind==="owner"||d.kind==="exchanger"||d.kind==="staff",facts=(d.facts||[]).slice(0,2),BH=facts.length?500:408,cv=lib.createCanvas(BW,BH),x=cv.getContext("2d"),k=await load("brand/k.png");
+    const K=KIND[d.kind]||KIND.none,good=d.kind==="owner"||d.kind==="exchanger"||d.kind==="staff",facts=(d.facts||[]).slice(0,2),BH=facts.length?500:408,{cv,x}=sheet(BW,BH),k=await load("brand/k.png");
     rr(x,0,0,BW,BH,40);x.clip();
-    const sx=1006,sr=facts.length?160:124,sy=facts.length?206:166,s=good?night(x,BW,BH,d.id,sx,sy):(()=>{x.fillStyle="#0b0810";x.fillRect(0,0,BW,BH);const g=x.createRadialGradient(150,150,0,150,150,760);g.addColorStop(0,rgba(K.c,0.34));g.addColorStop(1,rgba(K.c,0));x.fillStyle=g;x.fillRect(0,0,BW,BH);return sealSpec(d.id);})();
-    await face(x,d.avatar,d.name,160,170,92,good?angled(x,160,170,s.ink[1],s.ink[2]):K.c);
-    tick(x,228,240,27,K.c,good?"ok":"no");
-    const L=302,max=sx-sr-L-30;
+    const sr=facts.length?154:124,so=sr*1.045,sx=BW-(facts.length?56:64)-so,sy=(BH-(so+sr+56))/2+so,s=good?night(x,BW,BH,d.id,sx,sy):(()=>{x.fillStyle="#0b0810";x.fillRect(0,0,BW,BH);const g=x.createRadialGradient(150,150,0,150,150,760);g.addColorStop(0,rgba(K.c,0.34));g.addColorStop(1,rgba(K.c,0));x.fillStyle=g;x.fillRect(0,0,BW,BH);return sealSpec(d.id);})();
+    await face(x,d.avatar,d.name,168,170,92,good?angled(x,168,170,s.ink[1],s.ink[2]):K.c);
+    tick(x,236,240,27,K.c,good?"ok":"no");
+    const L=306,max=sx-so-L-26;
     const T=fit(x,d.title||K.l,27,20,"KxInter700",4,max);text(x,T.t,T.px,"KxInter700",4,L,112,K.c);
     const N=fit(x,d.name,64,34,"KxInter700",-1,max);text(x,N.t,N.px,"KxInter700",-1,L-2,184,"#ffffff");
     if(d.line){const Q=fit(x,d.line,30,22,"KxInter600",0,max);text(x,Q.t,Q.px,"KxInter600",0,L,238,"#c4cbdd");}
@@ -196,7 +212,7 @@ module.exports=function studio(lib,dir){
     medal(x,d.id,sx,sy,sr,k);
     text(x,`SEAL ${s.code}`,26,"KxInter700",5,sx,sy+sr+56,good?"#ffffff":"#aab4ca","center");
     x.fillStyle="rgba(255,255,255,0.12)";x.fillRect(64,BH-72,sx-sr-64-40,1.5);
-    const F=fit(x,d.foot||"Same account, same seal, even if the name changes.",26,18,"KxInter600",0,sx-sr-64-30);text(x,F.t,F.px,"KxInter600",0,64,BH-31,"#b4bdd2");
+    const F=fit(x,d.foot||"Same account, same seal, even if the name changes.",26,18,"KxInter600",0,sx-sr-64-30);text(x,F.t,F.px,"KxInter600",0,64,BH-36+F.px*0.36,"#b4bdd2");
     x.strokeStyle=good?angled(x,BW/2,BH/2,rgba(s.ink[1],0.8),rgba(s.ink[2],0.35)):rgba(K.c,0.75);x.lineWidth=4;rr(x,2,2,BW-4,BH-4,38);x.stroke();
     return png(cv);
   }
@@ -204,23 +220,22 @@ module.exports=function studio(lib,dir){
   // ── The year in pictures (/recap) ────────────────────────────────────────────────────────────────────────────────────────────
   // Pages 1200x750, then a till receipt (1080x1350) people can save and share. Every figure comes from index.js.
   const PW=1200,PH=750,INK="#0b0817";
-  const page=()=>{const cv=lib.createCanvas(PW,PH);return {cv,x:cv.getContext("2d")};};
+  const page=()=>sheet(PW,PH);
   function vivid(x,W,H,id,o={}){ // the person's two inks at full strength, with their seal engraved across them
     const s=sealSpec(id),g=x.createLinearGradient(0,0,W,H);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);x.fillStyle=g;x.fillRect(0,0,W,H);
     const l=x.createRadialGradient(W*0.1,0,0,W*0.1,0,W*0.9);l.addColorStop(0,"rgba(255,255,255,0.35)");l.addColorStop(1,"rgba(255,255,255,0)");x.fillStyle=l;x.fillRect(0,0,W,H);
     drawSeal(x,id,o.sx===undefined?W*0.8:o.sx,o.sy===undefined?H*0.4:o.sy,o.big||H*1.1,{ink:INK,disc:null,line:1.4,alpha:o.lines||0.20});
     return s;
   }
-  async function wordmark(x,X,Y,h,color){const w=await load("brand/word.png");x.drawImage(tinted(w,h*w.width/w.height,h,color),X,Y);}
   const foot=(x,t,color)=>text(x,t,24,"KxInter600",4,64,PH-48,color);
   // letters filled with a drawing: the drawing is made on its own sheet and kept only where the letters are
   function filled(x,t,px,face,ls,X,Y,paint){
-    const c=lib.createCanvas(PW,PH),y=c.getContext("2d");paint(y);y.globalCompositeOperation="destination-in";text(y,t,px,face,ls,X,Y,"#000");x.drawImage(c,0,0);
+    const {cv:c,x:y}=sheet(PW,PH);paint(y);y.globalCompositeOperation="destination-in";text(y,t,px,face,ls,X,Y,"#000");x.drawImage(c,0,0,PW,PH);
   }
   // 1. d: {id, name, year, no}
   async function recapCover(d){
     const {cv,x}=page(),s=night(x,PW,PH,d.id,PW*0.74,PH*0.44,{glow:0.5,lines:0.07}),y=String(d.year);
-    await wordmark(x,64,60,42,"#ffffff");text(x,"YOUR YEAR",26,"KxInter700",6,PW-64,94,"#c4cbdd","right");
+    wordmark(x,64,60,42,"#ffffff");text(x,"YOUR YEAR",26,"KxInter700",6,PW-64,94,"#c4cbdd","right");
     const px=fit(x,y,330,120,"KxWide",-10,PW-110).px;
     filled(x,y,px,"KxWide",-10,56,480,z=>{const g=z.createLinearGradient(60,200,PW-60,500);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);z.fillStyle=g;z.fillRect(0,0,PW,PH);drawSeal(z,d.id,PW*0.5,360,600,{ink:INK,disc:null,line:1.7,alpha:0.62});});
     const N=fit(x,d.name,62,34,"KxInter700",-1,PW-128);text(x,N.t,N.px,"KxInter700",-1,64,602,"#ffffff");
@@ -232,22 +247,22 @@ module.exports=function studio(lib,dir){
     const {cv,x}=page(),s=night(x,PW,PH,d.id,PW*1.02,PH*0.12,{glow:0.5,lines:0.06});
     text(x,"YOU MOVED",30,"KxInter700",6,66,122,"#c4cbdd");
     const px=fit(x,d.amount,170,60,"KxWide",-5,PW-128).px,g=x.createLinearGradient(64,0,PW-64,0);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);
-    x.save();x.shadowColor=rgba(s.ink[1],0.45);x.shadowBlur=40;text(x,d.amount,px,"KxWide",-5,60,152+px*0.74,g);x.restore();
+    x.save();x.shadowColor=rgba(s.ink[1],0.45);x.shadowBlur=40*HD;text(x,d.amount,px,"KxWide",-5,60,152+px*0.74,g);x.restore();
     const y0=152+px*0.74+78;const L=fit(x,d.line,44,26,"KxInter700",-0.5,PW-128);text(x,L.t,L.px,"KxInter700",-0.5,64,y0,"#ffffff");
     // the skyline: one bar per client, smallest to biggest, theirs lit up
     const n=d.crowd.length,bx=64,bw=PW-128,base=PH-112,top=Math.min(250,base-y0-70),lo=Math.log(Math.max(1,d.crowd[0])),hi=Math.log(Math.max(2,d.crowd[n-1])),h=v=>10+(top-10)*Math.pow(Math.max(0,Math.min(1,(Math.log(Math.max(1,v))-lo)/Math.max(0.01,hi-lo))),1.25);
     for(let i=0;i<n;i++){const w=bw/n,H=h(d.crowd[i]);x.fillStyle="rgba(255,255,255,0.20)";x.fillRect(bx+i*w,base-H,Math.max(0.8,w*0.72),H);}
-    if(d.me>=0){const w=bw/n,H=h(d.crowd[d.me]),W=Math.max(9,w),X=Math.max(bx,Math.min(bx+bw-W,bx+d.me*w+w/2-W/2));x.save();x.shadowColor=s.ink[2];x.shadowBlur=26;x.fillStyle=g;rr(x,X,base-H,W,H,Math.min(4,W/2));x.fill();x.restore();
+    if(d.me>=0){const w=bw/n,H=h(d.crowd[d.me]),W=Math.max(9,w),X=Math.max(bx,Math.min(bx+bw-W,bx+d.me*w+w/2-W/2));x.save();x.shadowColor=s.ink[2];x.shadowBlur=26*HD;x.fillStyle=g;rr(x,X,base-H,W,H,Math.min(4,W/2));x.fill();x.restore();
       const lx=Math.max(bx+34,Math.min(bx+bw-34,X+W/2));x.fillStyle="#ffffff";rr(x,lx-36,base-H-54,72,36,18);x.fill();text(x,"YOU",20,"KxInter700",1.5,lx+1,base-H-29,INK,"center");}
     foot(x,`EVERY BAR IS A KONVERT CLIENT. ${n} OF THEM.`,"#aab4ca");
     return png(cv);
   }
   const COIN_FILE={BTC:"btc",ETH:"eth",SOL:"sol",BNB:"bnb",LTC:"ltc"};
   async function disc(x,coin,cx,cy,r){ // a coin: its own logo, or its letters on a dark disc
-    x.save();x.shadowColor="rgba(0,0,0,0.45)";x.shadowBlur=r*0.3;x.shadowOffsetY=r*0.1;x.fillStyle=INK;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.restore();
-    const f=COIN_FILE[coin],im=await load(f?`coins/${f}.png`:/^[A-Z0-9]{2,10}$/.test(coin)?`icons/${coin}.svg`:"-").catch(()=>null);
+    x.save();x.shadowColor="rgba(0,0,0,0.45)";x.shadowBlur=r*0.3*HD;x.shadowOffsetY=r*0.1*HD;x.fillStyle=INK;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.restore();
+    const f=COIN_FILE[coin],im=await load(f?`coins/hd/${f}.png`:/^[A-Z0-9]{2,10}$/.test(coin)?`icons/${coin}.svg`:"-").catch(()=>null);
     x.save();x.beginPath();x.arc(cx,cy,r,0,TAU);x.clip();
-    if(im)x.drawImage(im,cx-r,cy-r,2*r,2*r);
+    if(im)x.drawImage(im.width>=16*r?small(im,2*r,2*r):im,cx-r,cy-r,2*r,2*r);
     else{const T=fit(x,coin,r*0.62,12,"KxInter700",0,r*1.6);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.35,"#ffffff","center");}
     x.restore();
   }
@@ -270,7 +285,7 @@ module.exports=function studio(lib,dir){
     for(let h=0;h<24;h++){
       const a=TAU*h/24-Math.PI/2,v=d.hours[h]/mx,L=10+(r1-r0-10)*Math.sqrt(v),on=d.hours[h]>0,t=h/24;
       x.save();x.translate(cx,cy);x.rotate(a);x.lineCap="round";x.lineWidth=22;x.strokeStyle=on?(h===d.peak?"#ffffff":(()=>{const g=x.createLinearGradient(r0,0,r1,0);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);return g;})()):"rgba(255,255,255,0.10)";
-      if(h===d.peak){x.shadowColor=s.ink[2];x.shadowBlur=26;}
+      if(h===d.peak){x.shadowColor=s.ink[2];x.shadowBlur=26*HD;}
       x.beginPath();x.moveTo(r0+11,0);x.lineTo(r0+Math.max(11.5,L),0);x.stroke();x.restore();
     }
     for(const [h,l] of [[0,"12 AM"],[6,"6 AM"],[12,"12 PM"],[18,"6 PM"]]){const a=TAU*h/24-Math.PI/2;text(x,l,21,"KxInter700",0,cx+Math.cos(a)*78,cy+Math.sin(a)*78+8,"#c4cbdd","center");}
@@ -285,8 +300,8 @@ module.exports=function studio(lib,dir){
   }
   // 5. d: {id, name, avatar, other:{id,name,avatar}, n, count, line}
   async function recapPartner(d){
-    const {cv,x}=page(),s=vivid(x,PW,PH,d.id,{sx:PW/2,sy:290,big:520,lines:0.15}),o=sealSpec(d.other.id),cy=290,ax=262,bx=PW-262;
-    text(x,"YOUR GO-TO EXCHANGER",30,"KxInter700",6,PW/2,96,INK,"center");
+    const {cv,x}=page(),s=vivid(x,PW,PH,d.id,{sx:PW/2,sy:329,big:520,lines:0.15}),o=sealSpec(d.other.id),cy=329,ax=262,bx=PW-262;
+    text(x,"YOUR GO-TO EXCHANGER",30,"KxInter700",6,PW/2,135,INK,"center");
     // one bead for every exchange together (up to 24), hung between the two of them
     const n=Math.min(24,d.n);for(let i=0;i<n;i++){const t=(i+0.5)/n,X=ax+168+(bx-ax-336)*t,Y=cy+Math.sin(t*Math.PI)*46;x.fillStyle=INK;x.beginPath();x.arc(X,Y,Math.min(15,(bx-ax-336)/n*0.36),0,TAU);x.fill();}
     await face(x,d.avatar,d.name,ax,cy,128,INK);await face(x,d.other.avatar,d.other.name,bx,cy,128,INK);
@@ -297,14 +312,14 @@ module.exports=function studio(lib,dir){
   }
   // 6. The receipt. d: {id, rows:[[label,value]|null], total:[label,value], head:[lines], tail:[lines], stampId, seedCode}
   async function receipt(d){
-    const W=1080,H=1350,cv=lib.createCanvas(W,H),x=cv.getContext("2d"),s=vivid(x,W,H,d.id,{sx:W*0.5,sy:H*0.45,big:H*0.78,lines:0.17}),k=await load("brand/k.png");
-    const pw=760,rows=d.rows,rh=49,headH=250+(d.head||[]).length*38+14,ph=headH+rows.reduce((a,r)=>a+(r?rh:34),0)+154+(d.tail||[]).length*40+178,pc=lib.createCanvas(pw,ph+8),y=pc.getContext("2d"),M=54,F="KxMono";
+    const W=1080,H=1350,{cv,x}=sheet(W,H),s=vivid(x,W,H,d.id,{sx:W*0.5,sy:H*0.45,big:H*0.78,lines:0.17}),k=await load("brand/k.png");
+    const pw=760,rows=d.rows,rh=49,headH=250+(d.head||[]).length*38+14,ph=headH+rows.reduce((a,r)=>a+(r?rh:34),0)+154+(d.tail||[]).length*40+178,{cv:pc,x:y}=sheet(pw,ph+8),M=54,F="KxMono";
     // the paper: cut in a zigzag top and bottom, a little shaded, a little rough
     const z=14;y.beginPath();y.moveTo(0,z);for(let i=0;i<=pw/z;i++)y.lineTo(i*z,i%2?0:z);y.lineTo(pw,ph-z);for(let i=Math.ceil(pw/z);i>=0;i--)y.lineTo(i*z,i%2?ph:ph-z);y.closePath();y.save();y.clip();
     const g=y.createLinearGradient(0,0,pw,0);g.addColorStop(0,"#ece7da");g.addColorStop(0.06,"#fbf8f0");g.addColorStop(0.5,"#fffdf7");g.addColorStop(0.94,"#f8f4ea");g.addColorStop(1,"#e7e1d2");y.fillStyle=g;y.fillRect(0,0,pw,ph);
     for(const fy of [ph*0.36,ph*0.70]){const q=y.createLinearGradient(0,fy-26,0,fy+26);q.addColorStop(0,"rgba(90,80,60,0)");q.addColorStop(0.48,"rgba(90,80,60,0.07)");q.addColorStop(0.52,"rgba(255,255,255,0.55)");q.addColorStop(1,"rgba(255,255,255,0)");y.fillStyle=q;y.fillRect(0,fy-26,pw,52);}
     const T="#17131f",dash=Y=>{y.strokeStyle="rgba(23,19,31,0.55)";y.lineWidth=2.4;y.setLineDash([9,8]);y.beginPath();y.moveTo(M,Y);y.lineTo(pw-M,Y);y.stroke();y.setLineDash([]);};
-    const w=await load("brand/word.png"),wh=58,ww=wh*w.width/w.height;y.drawImage(tinted(k,96,96*k.height/k.width,T),pw/2-48,58);y.drawImage(tinted(w,ww,wh,T),pw/2-ww/2,150);
+    const kh=96*k.height/k.width;stamp(y,k,pw/2-48,58,96,kh,T);wordmark(y,pw/2-wordW(58)/2,150,58,T);
     let Y=248;for(const l of d.head||[]){text(y,l,27,F,1,pw/2,Y,T,"center");Y+=38;}
     Y=headH;dash(Y);Y+=20;
     for(const r of rows){if(!r){Y+=17;dash(Y);Y+=17;continue;}Y+=rh;const v=fit(y,String(r[1]),31,19,F,0,430);text(y,r[0],31,F,0,M,Y-13,T);text(y,v.t,v.px,F,0,pw-M,Y-13,T,"right");}
@@ -314,7 +329,7 @@ module.exports=function studio(lib,dir){
     const h=crypto.createHash("sha256").update("konvert-bars:"+String(d.stampId||d.id)).digest();Y+=34;let X=M+20,b=0;y.fillStyle=T;while(X<pw-M-20){const v=h[b%32]>>((b*3)%6),bw=2+(v&3)*2,gap=3+((v>>2)&3)*2;if(X+bw<pw-M-20)y.fillRect(X,Y,bw,70);X+=bw+gap;b++;}
     text(y,d.code||"",24,F,6,pw/2,Y+102,T,"center");
     y.restore();
-    const sc=Math.min(1,(H-96)/ph);x.save();x.translate(W/2,H/2);x.rotate(-0.030);x.scale(sc,sc);x.shadowColor="rgba(10,5,30,0.50)";x.shadowBlur=60;x.shadowOffsetY=26;x.drawImage(pc,-pw/2,-ph/2);x.restore();
+    const sc=Math.min(1,(H-96)/ph);x.save();x.translate(W/2,H/2);x.rotate(-0.030);x.scale(sc,sc);x.shadowColor="rgba(10,5,30,0.50)";x.shadowBlur=60*HD;x.shadowOffsetY=26*HD;x.drawImage(pc,-pw/2,-ph/2,pw,ph+8);x.restore();
     // the seal, pressed on as a stamp
     x.save();x.translate(W/2+pw*sc*0.425,H/2-ph*sc*0.432);x.rotate(0.22);medal(x,d.stampId||d.id,0,0,118,k);x.restore();
     return png(cv);
@@ -324,10 +339,11 @@ module.exports=function studio(lib,dir){
   // An airport board with split-flap letters: the latest finished exchanges, no names. When it changes, the letters that change flip over, once.
   // d: {rows:[{when,paid,got,amount}], foot:[[value,label],...]} · prev: the d it showed before (null = everything flips in) → {gif, still}
   const FW=1080,FC={bg:"#09090d",tile:"#1c1c23",top:"#23232b",line:"#000000",text:"#f5f1e4",amber:"#ffc933",head:"#7c4dff",dim:"#8d8da0",ok:"#36e28c"};
-  const COLS=[["when",6,"WHEN","#f5f1e4"],["paid",9,"PAID","#f5f1e4"],["got",9,"GOT","#f5f1e4"],["amount",8,"AMOUNT","#ffc933"]],BR=7,TW=26,TH=42,TG=3,GAP=20,LX=46,TOPY=150,RH=55;
+  const COLS=[["when",6,"WHEN","#f5f1e4"],["paid",9,"PAID","#f5f1e4"],["got",9,"GOT","#f5f1e4"],["amount",8,"AMOUNT","#ffc933"]],BR=7,TW=26,TH=44,TG=3,GAP=21,LX=46,TOPY=150,RH=56;
+  const BS=1.5,at=v=>Math.round(v*BS),TWd=TW*BS,THd=TH*BS;      // the board is drawn 1.5 times as large (1620 wide), its letters always on whole pixels
   const FLIP=" ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$.,:";
   const flapText=(v,n,right)=>{const t=String(v==null?"":v).toUpperCase().replace(/[^A-Z0-9$.,:&\/ -]/g," ").slice(0,n);return right?t.padStart(n):t.padEnd(n);};
-  const footText=v=>flapText(v,7,true);
+  const footText=v=>{const t=flapText(v,7).trim();return t.padStart(t.length+Math.floor((7-t.length)/2)).padEnd(7);};      // in the middle of its seven letters
   function boardCells(d){ // every letter on the board, with its place
     const out=[];
     for(let r=0;r<BR;r++){const row=(d&&d.rows&&d.rows[r])||{};let X=LX;for(const [k,n,,col] of COLS){const t=flapText(row[k],n,k==="amount");for(let i=0;i<n;i++)out.push({x:X+i*(TW+TG),y:TOPY+r*RH,c:t[i],col});X+=n*(TW+TG)+GAP;}}
@@ -336,90 +352,93 @@ module.exports=function studio(lib,dir){
   }
   const FH=TOPY+BR*RH+36+TH+58,FS=Math.floor((FW-2*LX-7*(TW+TG)+TG)/2);
   async function boardBase(d){
-    const cv=lib.createCanvas(FW,FH),x=cv.getContext("2d");x.fillStyle=FC.bg;x.fillRect(0,0,FW,FH);x.fillStyle=FC.head;x.fillRect(0,0,FW,82);
-    await wordmark(x,LX,25,32,"#ffffff");text(x,"LATEST EXCHANGES",27,"KxInter700",4,FW-LX,51,"#ffffff","right");
+    const cv=lib.createCanvas(FW*BS,FH*BS),x=cv.getContext("2d");x.scale(BS,BS);x.fillStyle=FC.bg;x.fillRect(0,0,FW,FH);x.fillStyle=FC.head;x.fillRect(0,0,FW,82);
+    wordmark(x,LX,25,32,"#ffffff");text(x,"LATEST EXCHANGES",27,"KxInter700",4,FW-LX,50.8,"#ffffff","right");
     let X=LX;for(const [,n,l] of COLS){text(x,l,20,"KxInter700",3,X,TOPY-20,FC.dim);X+=n*(TW+TG)+GAP;}
     const fy=TOPY+BR*RH+36;x.fillStyle="#2a2a34";x.fillRect(LX,fy-24,FW-2*LX,2);
-    ((d&&d.foot)||[]).slice(0,3).forEach((f,j)=>text(x,f[1],20,"KxInter700",2,LX+j*FS+7*(TW+TG)-TG,fy+TH+32,FC.dim,"right"));
-    return {cv,x};
+    ((d&&d.foot)||[]).slice(0,3).forEach((f,j)=>text(x,f[1],20,"KxInter700",2,LX+j*FS+(7*(TW+TG)-TG)/2,fy+TH+32,FC.dim,"center"));
+    x.setTransform(1,0,0,1,0,0);return {cv,x};
   }
   const glyphs=new Map();
   function flap(c,col){ // one still tile
     const key=c+col;if(glyphs.has(key))return glyphs.get(key);
-    const g=lib.createCanvas(TW,TH),y=g.getContext("2d");y.fillStyle=FC.tile;rr(y,0,0,TW,TH,4);y.fill();y.save();rr(y,0,0,TW,TH,4);y.clip();y.fillStyle=FC.top;y.fillRect(0,0,TW,TH/2);y.restore();
-    if(c!==" ")text(y,c,32,"KxInter600",0,TW/2,TH/2+11.4,col,"center");
+    const g=lib.createCanvas(TWd,THd),y=g.getContext("2d");y.scale(BS,BS);y.fillStyle=FC.tile;rr(y,0,0,TW,TH,4);y.fill();y.save();rr(y,0,0,TW,TH,4);y.clip();y.fillStyle=FC.top;y.fillRect(0,0,TW,TH/2);y.fillStyle="rgba(255,255,255,0.07)";y.fillRect(0,0,TW,1);y.restore();
+    if(c!==" ")text(y,c,33,"KxInter600",0,TW/2,TH/2+12,col,"center");
     y.fillStyle=FC.line;y.fillRect(0,TH/2-1,TW,2);glyphs.set(key,g);return g;
   }
-  function flapping(x,X,Y,a,b,col,t){ // a falling into b; t 0..1
-    const A=flap(a,col),B=flap(b,col),h=TH/2;
-    x.drawImage(B,0,0,TW,h,X,Y,TW,h);x.drawImage(A,0,h,TW,h,X,Y+h,TW,h);
-    if(t<0.5){const k=1-t*2;if(k>0.02){x.drawImage(A,0,0,TW,h,X,Y+h*(1-k),TW,h*k);x.fillStyle=`rgba(0,0,0,${0.45*(1-k)})`;x.fillRect(X,Y+h*(1-k),TW,h*k);}}
-    else{const k=(t-0.5)*2;if(k>0.02){x.drawImage(B,0,h,TW,h,X,Y+h,TW,h*k);x.fillStyle=`rgba(255,255,255,${0.10*(1-k)})`;x.fillRect(X,Y+h,TW,h*k);}}
+  const put=(x,g,j)=>x.drawImage(g,at(j.x),at(j.y));
+  function flapping(x,j,a,b,t){ // a falling into b; t 0..1
+    const A=flap(a,j.col),B=flap(b,j.col),X=at(j.x),Y=at(j.y),h=THd/2;
+    x.drawImage(B,0,0,TWd,h,X,Y,TWd,h);x.drawImage(A,0,h,TWd,h,X,Y+h,TWd,h);
+    if(t<0.5){const k=Math.round(h*(1-t*2));if(k>0){x.drawImage(A,0,0,TWd,h,X,Y+h-k,TWd,k);x.fillStyle=`rgba(0,0,0,${0.45*(1-k/h)})`;x.fillRect(X,Y+h-k,TWd,k);}}
+    else{const k=Math.round(h*(t-0.5)*2);if(k>0){x.drawImage(B,0,h,TWd,h,X,Y+h,TWd,k);x.fillStyle=`rgba(255,255,255,${0.10*(1-k/h)})`;x.fillRect(X,Y+h,TWd,k);}}
   }
   async function board(d,prev){
     const now=boardCells(d),was=prev?boardCells(prev):now.map(c=>({...c,c:" "})),{cv,x}=await boardBase(d);
     // each changing letter turns over a few times before it lands, a little later the further right and down it is
     const jobs=[];now.forEach((c,i)=>{if(c.c===was[i].c)return;const n=3+((i*7)%4),seq=[was[i].c];for(let k=1;k<n;k++)seq.push(FLIP[(i*13+k*11+c.c.charCodeAt(0))%FLIP.length]);seq.push(c.c);jobs.push({...c,seq,at:Math.min(9,Math.floor((c.x-LX)/115)+Math.floor((c.y-TOPY)/RH)*0.45)});});
-    now.forEach((c,i)=>{if(c.c===was[i].c)x.drawImage(flap(c.c,c.col),c.x,c.y);else x.drawImage(flap(was[i].c,c.col),c.x,c.y);});
+    now.forEach((c,i)=>put(x,flap(was[i].c,c.col),c));
     let gif=null;
     if(jobs.length&&lib.GifEncoder){
-      const enc=new lib.GifEncoder(FW,FH,{repeat:d.loops||1,quality:d.quality||20}),STEP=0.62,last=Math.ceil(Math.max(...jobs.map(j=>j.at+(j.seq.length-1)/STEP)));
+      const w=cv.width,h=cv.height,enc=new lib.GifEncoder(w,h,{repeat:d.loops||1,quality:d.quality||20}),STEP=0.62,last=Math.ceil(Math.max(...jobs.map(j=>j.at+(j.seq.length-1)/STEP)));
       for(let f=0;f<=last;f++){
-        for(const j of jobs){const t=(f-j.at)*STEP;if(t<0)continue;const k=Math.floor(t),m=j.seq.length-1;if(k>=m)x.drawImage(flap(j.seq[m],j.col),j.x,j.y);else flapping(x,j.x,j.y,j.seq[k],j.seq[k+1],j.col,t-k);}
-        const px=x.getImageData(0,0,FW,FH).data;enc.addFrame(new Uint8Array(px.buffer,px.byteOffset,px.byteLength),FW,FH,{delay:f===last?8000:f?60:200});
+        for(const j of jobs){const t=(f-j.at)*STEP;if(t<0)continue;const k=Math.floor(t),m=j.seq.length-1;if(k>=m)put(x,flap(j.seq[m],j.col),j);else flapping(x,j,j.seq[k],j.seq[k+1],t-k);}
+        const px=x.getImageData(0,0,w,h).data;enc.addFrame(new Uint8Array(px.buffer,px.byteOffset,px.byteLength),w,h,{delay:f===last?8000:f?60:200});
       }
       gif=enc.finish();
       const at=gif.indexOf("NETSCAPE2.0",0,"latin1");if(at>3&&!d.loops)gif=Buffer.concat([gif.subarray(0,at-3),gif.subarray(at+16)]);      // (without this block a GIF plays once and stays on its last picture)
     }
-    for(const j of jobs)x.drawImage(flap(j.c,j.col),j.x,j.y);
+    for(const j of jobs)put(x,flap(j.c,j.col),j);
     return {gif,still:await png(cv),frames:jobs.length};
   }
 
   // ── Exchanger stats and the exchanger leaderboard ────────────────────────────────────────────────────────────────────────────
   // d: {id,name,avatar,kind,since,total,rank,of,cells:[[label,value] x8],months:[[letter,amount] x12]}
   async function exStats(d){
-    const W=1200,H=840,cv=lib.createCanvas(W,H),x=cv.getContext("2d"),K=KIND[d.kind]||{c:"#aab4ca",l:"PAST EXCHANGER"},k=await load("brand/k.png");
-    const s=night(x,W,H,d.id,1040,150,{glow:0.46,lines:0.07}),g=x.createLinearGradient(64,0,W-64,0);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);
-    await face(x,d.avatar,d.name,142,142,76,angled(x,142,142,s.ink[1],s.ink[2]));if(KIND[d.kind]&&d.kind!=="none")tick(x,200,200,23,K.c,"ok");
-    const L=258,max=1040-116-L-30;text(x,K.l,27,"KxInter700",4,L,104,K.c);const N=fit(x,d.name,60,32,"KxInter700",-1,max);text(x,N.t,N.px,"KxInter700",-1,L-2,168,"#ffffff");if(d.since)text(x,KIND[d.kind]?`Exchanging here since ${d.since}`:`First exchange in ${d.since}`,28,"KxInter600",0,L,212,"#c4cbdd");
-    medal(x,d.id,1040,146,106,k);
+    const W=1200,H=864,{cv,x}=sheet(W,H),K=KIND[d.kind]||{c:"#aab4ca",l:"PAST EXCHANGER"},k=await load("brand/k.png");
+    const mr=100,mx0=W-64-mr*1.045,hy=144,s=night(x,W,H,d.id,mx0,hy,{glow:0.46,lines:0.07}),g=x.createLinearGradient(64,0,W-64,0);g.addColorStop(0,s.ink[1]);g.addColorStop(1,s.ink[2]);
+    await face(x,d.avatar,d.name,152,hy,76,angled(x,152,hy,s.ink[1],s.ink[2]));if(KIND[d.kind]&&d.kind!=="none")tick(x,210,hy+58,23,K.c,"ok");
+    const L=270,max=mx0-mr*1.045-L-30,hd=d.since?0:22;text(x,K.l,27,"KxInter700",4,L,98+hd,K.c);const N=fit(x,d.name,60,32,"KxInter700",-1,max);text(x,N.t,N.px,"KxInter700",-1,L-2,162+hd,"#ffffff");if(d.since)text(x,KIND[d.kind]?`Exchanging here since ${d.since}`:`First exchange in ${d.since}`,28,"KxInter600",0,L,206,"#c4cbdd");
+    medal(x,d.id,mx0,hy,mr,k);
     // the total, and the place it takes
     text(x,"EXCHANGED",28,"KxInter700",5,66,318,"#c4cbdd");if(d.rank)text(x,"RANK",28,"KxInter700",5,W-64,318,"#c4cbdd","right");
     const R=d.rank?`#${d.rank}`:"",rw=R?width(x,R,104,"KxWide",-4):0,T=fit(x,d.total,112,54,"KxWide",-4,W-128-rw-70);
-    x.save();x.shadowColor=rgba(s.ink[1],0.42);x.shadowBlur=34;text(x,T.t,T.px,"KxWide",-4,60,426,g);x.restore();if(R)text(x,R,104,"KxWide",-4,W-62,426,"#ffffff","right");if(R)text(x,`of ${d.of}`,28,"KxInter600",0,W-64,466,"#aab4ca","right");
+    x.save();x.shadowColor=rgba(s.ink[1],0.42);x.shadowBlur=34*HD;text(x,T.t,T.px,"KxWide",-4,60,426,g);x.restore();if(R)text(x,R,104,"KxWide",-4,W-62,426,"#ffffff","right");if(R)text(x,`of ${d.of}`,28,"KxInter600",0,W-64,466,"#aab4ca","right");
     d.cells.slice(0,8).forEach(([l,v],i)=>{const X=64+(i%4)*276,Y=528+Math.floor(i/4)*102;text(x,l,25,"KxInter700",2.5,X,Y,"#aab4ca");const V=fit(x,v,42,24,"KxInter700",-0.5,258);text(x,V.t,V.px,"KxInter700",-0.5,X-1,Y+46,"#ffffff");});
     // one bar a month
-    const mx=Math.max(1,...d.months.map(m=>m[1])),bx=64,bw=(W-128)/d.months.length,by=H-44;d.months.forEach(([l,v],i)=>{const h=v>0?Math.max(6,64*Math.sqrt(v/mx)):3,X=bx+i*bw;x.fillStyle=v>0?(i===d.months.length-1?"#ffffff":g):"rgba(255,255,255,0.14)";rr(x,X,by-h,bw-14,h,Math.min(5,h/2));x.fill();text(x,l,21,"KxInter700",1,X+(bw-14)/2,by+27,i===d.months.length-1?"#ffffff":"#8f98ad","center");});
+    const mx=Math.max(1,...d.months.map(m=>m[1])),bx=64,bw=(W-128+14)/d.months.length,by=H-68;d.months.forEach(([l,v],i)=>{const h=v>0?Math.max(6,64*Math.sqrt(v/mx)):3,X=bx+i*bw;x.fillStyle=v>0?(i===d.months.length-1?"#ffffff":g):"rgba(255,255,255,0.14)";rr(x,X,by-h,bw-14,h,Math.min(5,h/2));x.fill();text(x,l,21,"KxInter700",1,X+(bw-14)/2,by+29,i===d.months.length-1?"#ffffff":"#8f98ad","center");});
     return png(cv);
   }
   const MEDAL=["#ffd15c","#cfd8e6","#e09a62"];
   // d: {period, note, rows:[{id,name,avatar,total,count,owner}] (up to 10), more:"+4 more"}
   async function exBoard(d){
-    const W=1200,R=d.rows,slots=R.length>3?R.length-2:0,per=Math.ceil(slots/2),H=slots?488+per*78:484,cv=lib.createCanvas(W,H),x=cv.getContext("2d");x.fillStyle="#0a0815";x.fillRect(0,0,W,H);
+    // the first three stand in the middle, 4th to 10th in two columns under them; how many there are goes in the free place, or right across when there is none
+    const W=1200,R=d.rows,n=Math.max(0,Math.min(10,R.length)-3),per=Math.ceil(n/2),wide=n>0&&n%2===0,FOOT=440,Y0=FOOT+24,end=n?Y0+(per+(wide?1:0))*78-12:FOOT,H=R.length?end+62:484,{cv,x}=sheet(W,H);x.fillStyle="#0a0815";x.fillRect(0,0,W,H);
     for(const [cx,cy,r,c,a] of [[W*0.5,250,620,"#7c4dff",0.40],[W,0,560,"#28d7ff",0.20],[0,H,520,"#ff4fd8",0.12]]){const g=x.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,rgba(c,a));g.addColorStop(1,rgba(c,0));x.fillStyle=g;x.fillRect(0,0,W,H);}
     drawSeal(x,"konvert-server-93",W/2,262,880,{ink:"#ffffff",disc:null,line:1.1,alpha:0.06});
-    text(x,"TOP EXCHANGERS",46,"KxWide",-1.5,44,82,"#ffffff");const pw=width(x,d.period,26,"KxInter700",3)+44;x.fillStyle="#7c4dff";rr(x,W-44-pw,42,pw,52,26);x.fill();text(x,d.period,26,"KxInter700",3,W-44-pw/2+1,78,"#ffffff","center");
-    if(!R.length){text(x,"Nobody yet. The first one takes the gold.",40,"KxInter700",0,W/2,H/2,"#ffffff","center");return png(cv);}
-    const tag=(X,Y,al)=>{const w=94;x.fillStyle="rgba(255,200,87,0.18)";rr(x,al==="center"?X-w/2:X,Y-22,w,30,15);x.fill();text(x,"OWNER",17,"KxInter700",2,(al==="center"?X:X+w/2)+1,Y-1,"#ffc857","center");};
-    for(const [i,X,w,Y,h] of [[1,44,344,162,262],[2,W-44-344,344,162,262],[0,W/2-196,392,128,296]]){
-      const r=R[i];if(!r)continue;const c=MEDAL[i],cx=X+w/2,big=i===0;
-      x.save();x.shadowColor="rgba(0,0,0,0.5)";x.shadowBlur=30;x.fillStyle="#141026";rr(x,X,Y,w,h,26);x.fill();x.restore();const g=x.createLinearGradient(0,Y,0,Y+h);g.addColorStop(0,rgba(c,0.30));g.addColorStop(0.6,rgba(c,0.03));x.fillStyle=g;rr(x,X,Y,w,h,26);x.fill();x.strokeStyle=rgba(c,0.85);x.lineWidth=3;rr(x,X+1.5,Y+1.5,w-3,h-3,25);x.stroke();
-      const ar=big?56:46,ay=Y+22+ar+8;await face(x,r.avatar,r.name,cx,ay,ar,c);
-      x.fillStyle=c;x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,big?23:20,0,TAU);x.fill();text(x,String(i+1),big?27:23,"KxInter700",0,cx+ar*0.86,ay+ar*0.70+(big?9.5:8),"#0b0817","center");
-      const N=fit(x,r.name,big?34:30,19,"KxInter700",-0.3,w-36);text(x,N.t,N.px,"KxInter700",-0.3,cx,Y+(big?186:156),"#ffffff","center");
-      const A=fit(x,r.total,big?48:39,22,"KxWide",-1.5,w-40);text(x,A.t,A.px,"KxWide",-1.5,cx,Y+(big?240:202),c,"center");text(x,r.count,24,"KxInter600",0,cx,Y+(big?275:238),"#b9c1d4","center");if(r.owner)tag(X+14,Y+38);
+    text(x,"TOP EXCHANGERS",46,"KxWide",-1.5,44,84,"#ffffff");const pw=width(x,d.period,26,"KxInter700",3)+44;x.fillStyle="#7c4dff";rr(x,W-44-pw,42,pw,52,26);x.fill();text(x,d.period,26,"KxInter700",3,W-44-pw/2,77.4,"#ffffff","center");
+    if(!R.length){text(x,"Nobody yet. The first one takes the gold.",40,"KxInter700",0,W/2,H/2+34,"#ffffff","center");return png(cv);}
+    const tag=(X,Y,al)=>{const w=94;x.fillStyle="rgba(255,200,87,0.18)";rr(x,al==="center"?X-w/2:X,Y-22,w,30,15);x.fill();text(x,"OWNER",17,"KxInter700",2,al==="center"?X:X+w/2,Y-0.8,"#ffc857","center");};
+    const G=392,S=344,two=(W-S-20-G)/2,at=R.length===2?[two+S+20,two]:[(W-G)/2,44,W-44-S];      // (two of them: the pair stands in the middle)
+    for(const [i,w,h] of [[1,S,276],[2,S,276],[0,G,312]]){
+      const r=R[i];if(!r)continue;const c=MEDAL[i],X=at[i],Y=FOOT-h,cx=X+w/2,big=i===0;
+      x.save();x.shadowColor="rgba(0,0,0,0.5)";x.shadowBlur=30*HD;x.fillStyle="#141026";rr(x,X,Y,w,h,26);x.fill();x.restore();const g=x.createLinearGradient(0,Y,0,Y+h);g.addColorStop(0,rgba(c,0.30));g.addColorStop(0.6,rgba(c,0.03));x.fillStyle=g;rr(x,X,Y,w,h,26);x.fill();x.strokeStyle=rgba(c,0.85);x.lineWidth=3;rr(x,X+1.5,Y+1.5,w-3,h-3,25);x.stroke();
+      const ar=big?56:46,ay=Y+24+faceR(ar);await face(x,r.avatar,r.name,cx,ay,ar,c);
+      const dr=big?22:19;x.fillStyle="#141026";x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,dr+4,0,TAU);x.fill();x.fillStyle=c;x.beginPath();x.arc(cx+ar*0.86,ay+ar*0.70,dr,0,TAU);x.fill();text(x,String(i+1),big?26:22,"KxInter700",0,cx+ar*0.86,ay+ar*0.70+(big?9.4:8),"#0b0817","center");
+      const N=fit(x,r.name,big?34:30,19,"KxInter700",-0.3,w-36);text(x,N.t,N.px,"KxInter700",-0.3,cx,Y+(big?195:169),"#ffffff","center");
+      const A=fit(x,r.total,big?48:39,22,"KxWide",-1.5,w-40);text(x,A.t,A.px,"KxWide",-1.5,cx,Y+(big?251:217),c,"center");text(x,r.count,24,"KxInter600",0,cx,Y+(big?287:251),"#b9c1d4","center");if(r.owner)tag(X+14,Y+38);
     }
-    for(let i=3;i<Math.min(10,R.length);i++){
-      const r=R[i],q=i-3,X=q<per?44:612,Y=452+(q%per)*78,w=544;x.fillStyle="rgba(255,255,255,0.065)";rr(x,X,Y,w,66,18);x.fill();
-      text(x,String(i+1),27,"KxInter700",0,X+34,Y+42,"#aab4ca","center");await face(x,r.avatar,r.name,X+88,Y+33,22,"rgba(255,255,255,0.35)");
-      const aw=width(x,r.total,29,"KxInter700",-0.3);text(x,r.total,29,"KxInter700",-0.3,X+w-20,Y+33,"#ffffff","right");text(x,r.count,20,"KxInter600",0,X+w-20,Y+56,"#aab4ca","right");
-      const room=w-128-Math.max(aw,120)-34-(r.owner?104:0),N=fit(x,r.name,28,18,"KxInter600",0,room),nw=text(x,N.t,N.px,"KxInter600",0,X+128,Y+42,"#ffffff");if(r.owner)tag(X+128+nw+10,Y+40);
+    for(let i=3;i<n+3;i++){
+      const r=R[i],q=i-3,X=q<per?44:612,Y=Y0+(q%per)*78,w=544;x.fillStyle="rgba(255,255,255,0.065)";rr(x,X,Y,w,66,18);x.fill();
+      text(x,String(i+1),27,"KxInter700",0,X+34,Y+42.8,"#aab4ca","center");await face(x,r.avatar,r.name,X+88,Y+33,20,"rgba(255,255,255,0.35)");
+      const aw=width(x,r.total,29,"KxInter700",-0.3);text(x,r.total,29,"KxInter700",-0.3,X+w-20,Y+32,"#ffffff","right");text(x,r.count,20,"KxInter600",0,X+w-20,Y+54,"#aab4ca","right");
+      const room=w-128-Math.max(aw,120)-34-(r.owner?104:0),N=fit(x,r.name,28,18,"KxInter600",0,room),nw=text(x,N.t,N.px,"KxInter600",0,X+128,Y+33+N.px*0.36,"#ffffff");if(r.owner)tag(X+128+nw+10,Y+40);
     }
-    if(slots){const q=slots-1,X=q<per?44:612,Y=452+(q%per)*78,w=544;const g=x.createLinearGradient(X,0,X+w,0);g.addColorStop(0,"rgba(124,77,255,0.55)");g.addColorStop(1,"rgba(40,215,255,0.30)");x.fillStyle=g;rr(x,X,Y,w,66,18);x.fill();const V=fit(x,d.more,31,20,"KxWide",-1,250);text(x,V.t,V.px,"KxWide",-1,X+24,Y+44,"#ffffff");text(x,"Your place: My Stats",22,"KxInter600",0,X+w-20,Y+41,"#e3defc","right");}
-    text(x,d.note,20,"KxInter600",0,W/2,H-16,"#8f98ad","center");
+    if(n){const X=wide?44:612,Y=Y0+(wide?per:per-1)*78,w=wide?W-88:544;const g=x.createLinearGradient(X,0,X+w,0);g.addColorStop(0,"rgba(124,77,255,0.55)");g.addColorStop(1,"rgba(40,215,255,0.30)");x.fillStyle=g;rr(x,X,Y,w,66,18);x.fill();const V=fit(x,d.more,31,20,"KxWide",-1,250);text(x,V.t,V.px,"KxWide",-1,X+24,Y+33+V.px*0.35,"#ffffff");text(x,"Your place: My Stats",22,"KxInter600",0,X+w-20,Y+41,"#e3defc","right");}
+    text(x,d.note,20,"KxInter600",0,W/2,(end+H)/2+7.2,"#8f98ad","center");
     return png(cv);
   }
-  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,tinted,png,font}};
+  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,stamp,wordmark,small,png,font}};
 };
 module.exports.sealSpec=sealSpec;
 
