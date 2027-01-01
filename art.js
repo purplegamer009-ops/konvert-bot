@@ -604,7 +604,82 @@ module.exports=function studio(lib,dir){
     return png(cv);
   }
 
-  return {sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,panel,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,stamp,wordmark,small,png,font}};
+  // ── The ticket's first card (v75): one slim strip ────────────────────────────────────────────────────────────────────────────
+  // What goes in and what comes out, and under it where the ticket stands: a red light until somebody claims it, then who that is, with their seal.
+  //   d = {a, b: {mark, value, name, sub} (b can be missing), la, lb: the words above them, state: "open"|"claimed"|"hold"|"done"|"closed", say, right, who: {id, name, face, kind, line, pill}}
+  const LAMP={go:["#1fce7c","#0f7a49"],stop:["#ff5468","#8e1d33"],wait:["#f5b53d","#8a5a10"],ok:["#8f7bff","#4b2fb0"],off:["#8f98ad","#3a4155"]};
+  // The ground of every strip, and a light: go (an arrow), stop and wait (two bars), ok (a tick)
+  function ground(x,W,H){
+    x.fillStyle="#0c0918";x.fillRect(0,0,W,H);
+    for(const [cx,cy,r,c,a] of [[W*0.7,-40,620,"#7c4dff",0.36],[W,H,430,"#28d7ff",0.13],[0,H,420,"#ff4fd8",0.08]]){const g=x.createRadialGradient(cx,cy,0,cx,cy,r);g.addColorStop(0,rgba(c,a));g.addColorStop(1,rgba(c,0));x.fillStyle=g;x.fillRect(0,0,W,H);}
+    drawSeal(x,"konvert-server-93",W*0.72,H*0.5,640,{ink:"#ffffff",disc:null,line:1.1,alpha:0.05});
+  }
+  function lamp(x,kind,cx,cy,r,o={}){
+    const c=LAMP[kind]||LAMP.off,glow=o.glow===undefined?0.5:o.glow,dx=(o.dx||0)*r;
+    const g=x.createRadialGradient(cx,cy,r*0.5,cx,cy,r*2.1);g.addColorStop(0,rgba(c[0],glow));g.addColorStop(1,rgba(c[0],0));x.fillStyle=g;x.beginPath();x.arc(cx,cy,r*2.1,0,TAU);x.fill();
+    const q=x.createLinearGradient(cx-r,cy-r,cx+r,cy+r);q.addColorStop(0,c[0]);q.addColorStop(1,c[1]);x.fillStyle=q;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();
+    x.save();x.beginPath();x.arc(cx,cy,r,0,TAU);x.clip();x.globalAlpha=o.ink===undefined?1:o.ink;x.strokeStyle=WHITE;x.lineWidth=r*0.2;x.lineCap="round";x.lineJoin="round";x.beginPath();
+    if(kind==="go"){x.moveTo(cx+dx-r*0.42,cy);x.lineTo(cx+dx+r*0.42,cy);x.moveTo(cx+dx+r*0.08,cy-r*0.36);x.lineTo(cx+dx+r*0.44,cy);x.lineTo(cx+dx+r*0.08,cy+r*0.36);}
+    else if(kind==="ok"){x.moveTo(cx-r*0.42,cy+r*0.04);x.lineTo(cx-r*0.1,cy+r*0.36);x.lineTo(cx+r*0.46,cy-r*0.32);}
+    else{x.moveTo(cx-r*0.2,cy-r*0.34);x.lineTo(cx-r*0.2,cy+r*0.34);x.moveTo(cx+r*0.2,cy-r*0.34);x.lineTo(cx+r*0.2,cy+r*0.34);}
+    x.stroke();x.restore();
+  }
+  const tile=(x,X,Y,w,h,c,r=24)=>{x.fillStyle=rgba(c,0.13);rr(x,X,Y,w,h,r);x.fill();x.strokeStyle=rgba(c,0.55);x.lineWidth=2.5;rr(x,X+1.25,Y+1.25,w-2.5,h-2.5,r-1);x.stroke();};
+  async function ticket(d){
+    const TM=40,IW=PNW-2*TM,who=d.state==="claimed"?d.who:null,sub=!!((d.a&&d.a.sub)||(d.b&&d.b.sub)),top=sub?170:146,H=top+(who?144:98),{cv,x}=sheet(PNW,H);ground(x,PNW,H);
+    const g=x.createLinearGradient(TM,0,PNW-TM,0);g.addColorStop(0,"#9a6bff");g.addColorStop(1,"#38d0ff");
+    const side=async(s,X,w,label)=>{
+      const r=38,cy=80,L=X+2*r+20,max=w-2*r-20;await mark(x,s.mark,X+r,cy,r);
+      if(label)text(x,label,21,"KxInter700",2.6,L+1,54,"#b7bfd4");
+      const nm=s.name?fit(x,s.name,30,18,"KxInter700",0,max*(s.value?0.44:1)):null,nw=nm?width(x,nm.t,nm.px,"KxInter700",0)+(s.value?12:0):0;let vx=L-2;
+      if(s.value){const V=fit(x,s.value,50,24,"KxWide",-1.8,max-nw);vx+=text(x,V.t,V.px,"KxWide",-V.px*0.036,L-2,106,WHITE)+12;}
+      if(nm)text(x,nm.t,nm.px,"KxInter700",0,s.value?vx:L,s.value?106:104,s.value?"#c9d0e2":WHITE);
+      if(s.sub){const S=fit(x,s.sub,23,15,"KxInter600",0,max);text(x,S.t,S.px,"KxInter600",0,L+1,139,"#98a2b8");}
+    };
+    if(d.b){
+      const w=(IW-84)/2,cx=PNW/2,cy=80;await side(d.a,TM,w,d.la);await side(d.b,TM+w+84,w,d.lb);
+      x.fillStyle=g;x.beginPath();x.arc(cx,cy,25,0,TAU);x.fill();x.strokeStyle=INK;x.lineWidth=4.6;x.lineCap="round";x.lineJoin="round";x.beginPath();x.moveTo(cx-10,cy);x.lineTo(cx+10,cy);x.moveTo(cx+2,cy-8);x.lineTo(cx+10,cy);x.lineTo(cx+2,cy+8);x.stroke();
+    }else await side(d.a,TM,IW,d.la);
+    const Y=top,h=H-Y-22,cy=Y+h/2;
+    if(who){
+      const K=KIND[who.kind]||KIND.exchanger,r=36,fx=TM+22+faceR(r),sr=40,sx=PNW-TM-20-sr*1.045;tile(x,TM,Y,IW,h,K.c,26);
+      await face(x,who.face||null,who.name,fx,cy,r,K.c);
+      const L=fx+faceR(r)+20,S=sealSpec(who.id),code=`SEAL ${S.code}`,cw=width(x,code,18,"KxInter700",2.2),max=sx-sr*1.045-20-cw-18-L;
+      const pw=who.pill?pillW(who.pill,17)+14:0,N=fit(x,who.name,35,20,"KxInter700",-0.4,max-44-pw),nw=text(x,N.t,N.px,"KxInter700",-0.4,L,cy-5,WHITE);
+      tick(x,L+nw+25,cy-17,13,K.c,"ok");
+      if(who.pill)await pill(x,who.pill,L+nw+50,cy-32,{px:17,fill:"rgba(255,255,255,0.13)",ink:"#dfe4f2"});
+      const Q=fit(x,who.line,25,15,"KxInter600",0,max);text(x,Q.t,Q.px,"KxInter600",0,L,cy+30,"#aab4ca");
+      medal(x,who.id,sx,cy,sr,await load("brand/k.png"));text(x,code,18,"KxInter700",2.2,sx-sr*1.045-16,cy+6.5,"#aab4ca","right");
+    }else{
+      const k=d.state==="done"?"ok":d.state==="closed"?"off":d.state==="claimed"?"go":d.state==="review"?"wait":"stop",c=d.state==="done"?"#1fce7c":LAMP[k][0];tile(x,TM,Y,IW,h,c);
+      if(d.state==="done")tick(x,TM+44,cy,22,"#1fce7c","ok");else lamp(x,k,TM+44,cy,22);
+      const rw=d.right?width(x,d.right,25,"KxInter600",0)+30:0,T=fit(x,d.say||"",32,18,"KxInter700",-0.4,IW-86-26-rw);text(x,T.t,T.px,"KxInter700",-0.4,TM+86,cy+T.px*0.36,WHITE);
+      if(d.right)text(x,d.right,25,"KxInter600",0,PNW-TM-26,cy+9,"#c4cbdd","right");
+    }
+    return cv.encode("webp",92);
+  }
+  // ── The address to pay, to point a phone at (v75): square, the coin in the middle. d = {n, bits: n*n characters 0 or 1, coin, file} ──
+  async function qr(d){
+    const q=3,n=Number(d.n);if(!(n>=21&&n<=177)||String(d.bits).length!==n*n)throw new Error("no code to draw");
+    const u=Math.max(4,Math.round(660/(n+2*q))),S=u*(n+2*q),cv=lib.createCanvas(S,S),x=cv.getContext("2d");x.imageSmoothingQuality="high";      // every square is a whole number of pixels, so no lines show between them
+    x.fillStyle="#ffffff";x.fillRect(0,0,S,S);x.fillStyle="#120b24";
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(d.bits[r*n+c]==="1")x.fillRect((q+c)*u,(q+r)*u,u,u);
+    const R=S*0.108;x.fillStyle="#ffffff";x.beginPath();x.arc(S/2,S/2,R*1.2,0,TAU);x.fill();
+    const im=d.file?await load(`coins/hd/${d.file}.png`).catch(()=>null):null;
+    if(im){x.save();x.beginPath();x.arc(S/2,S/2,R,0,TAU);x.clip();x.drawImage(small(im,2*R,2*R),S/2-R,S/2-R,2*R,2*R);x.restore();}else await disc(x,d.coin||"?",S/2,S/2,R);
+    return png(cv);
+  }
+
+  // ── A profile picture as a fingerprint (v75): 8 bytes of outline (is the next block darker?), 16 colours, and the contrast ──
+  async function look(d){
+    const im=await lib.loadImage(Buffer.from(d.img)),cv=lib.createCanvas(72,64),x=cv.getContext("2d");x.fillStyle="#36393f";x.fillRect(0,0,72,64);x.imageSmoothingQuality="high";x.drawImage(small(im,72,64),0,0,72,64);
+    const p=x.getImageData(0,0,72,64).data,L=new Float64Array(72),C=new Float64Array(48),out=Buffer.alloc(57);let sum=0,sq=0;
+    for(let y=0;y<64;y++)for(let X=0;X<72;X++){const i=(y*72+X)*4,l=0.299*p[i]+0.587*p[i+1]+0.114*p[i+2],c=((y>>4)*4+Math.min(3,Math.floor(X/18)))*3;L[(y>>3)*9+(X>>3)]+=l/64;for(let k=0;k<3;k++)C[c+k]+=p[i+k]/288;sum+=l;sq+=l*l;}
+    for(let r=0;r<8;r++)for(let c=0;c<8;c++)if(L[r*9+c]>L[r*9+c+1]+0.8)out[r]|=1<<c;
+    for(let i=0;i<48;i++)out[8+i]=Math.max(0,Math.min(255,Math.round(C[i])));
+    const n=72*64;out[56]=Math.min(255,Math.round(Math.sqrt(Math.max(0,sq/n-(sum/n)**2))));return out;
+  }
+  return {look,sealSpec,drawSeal,medal,cardFront,cardBack,badge,exStats,exBoard,panel,ticket,qr,board,recapCover,recapMoney,recapTaste,recapClock,recapPartner,receipt,_t:{load,text,width,fit,rr,rgba,stamp,wordmark,small,png,font,ground,lamp,tile,LAMP,HD}};
 };
 module.exports.sealSpec=sealSpec;
 
@@ -615,7 +690,7 @@ module.exports.sealSpec=sealSpec;
   const wt=require("worker_threads");
   if(!wt.isMainThread&&wt.workerData&&wt.workerData.kxArt){
     let st=null,line=Promise.resolve();
-    const JOBS=new Set(["cardFront","cardBack","badge","exStats","exBoard","panel","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
+    const JOBS=new Set(["cardFront","cardBack","badge","exStats","exBoard","panel","ticket","qr","look","board","recapCover","recapMoney","recapTaste","recapClock","recapPartner","receipt"]);
     wt.parentPort.on("message",m=>{line=line.then(async()=>{
       try{
         if(!JOBS.has(m.fn))throw new Error("no such picture");

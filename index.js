@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v74b";
+const BOT_VERSION="v75";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -175,6 +175,7 @@ function kBtn(id,label,style,emoji){const b=new ButtonBuilder().setCustomId(id).
 function kLink(label,url){return new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link).setURL(url);}
 const kHero=text=>`## ${text}`;                    // the one big line of a card
 const kNote=text=>`*${text}*`;                     // the quiet line under it
+const kSmall=text=>`-# ${text}`;                   // v75: the small print of a card (one line)
 // Label / value rows in a code block: reads like a receipt, lines up on every screen and stays inside a phone's width
 function kLedger(rows,minWidth){
   const r=(rows||[]).filter(x=>x&&x[1]!=null&&String(x[1])!=="").map(x=>[String(x[0]),String(x[1]).replace(/`/g,"'")]);
@@ -695,6 +696,7 @@ const DEAL_SMALL=CONFIG.MIN_AMOUNT-CONFIG.MIN_FEE;     // below this much left a
 function meetsMinimum(n){return Number.isFinite(n)&&n>=CONFIG.MIN_AMOUNT;}
 const aboveMinimum=meetsMinimum;     // (the name older code and tests use)
 const minAmountText=()=>`The minimum amount is **${fmtUSD(CONFIG.MIN_AMOUNT)}**. Every exchange pays a minimum fee of **${fmtUSD(CONFIG.MIN_FEE)}**, so a smaller amount leaves nothing to exchange. Enter ${fmtUSD(CONFIG.MIN_AMOUNT)} or more.`;
+const minShort=()=>`From ${fmtUSD(CONFIG.MIN_AMOUNT).replace(/\.00$/,"")} up  \u00B7  minimum fee ${fmtUSD(CONFIG.MIN_FEE).replace(/\.00$/,"")}`;
 const minFeeText=()=>`Minimum amount ${fmtUSD(CONFIG.MIN_AMOUNT)}  ·  Minimum fee ${fmtUSD(CONFIG.MIN_FEE)} per exchange`;
 function dealOf(t){
   t=t||{};
@@ -2978,6 +2980,7 @@ function mmLgRaw(p){
     const bot=!!(d.author&&d.author.id===client.user.id);
     const app=!bot&&!!(d.author&&(d.author.bot||d.webhook_id)),extra=app?mmLgAppInfo(d):null;        // another app or a webhook (a look-alike of this bot would be one)
     if(!bot&&!app&&(t==="MESSAGE_CREATE"||typeof d.content==="string"))tgRaw(d);                     // v48: people (the guard above is for apps)
+    if(!bot&&!app&&t==="MESSAGE_UPDATE")trickEdit(d);                                               // v75: another address in an old message
     if(t==="MESSAGE_CREATE"){
       const full=mmLgFlat(mmLgRawO(d)),at=Date.parse(d.timestamp)||Date.now();
       if(bot)mmLgCreate(cid,d.id,"bot",at,null,full);
@@ -3366,6 +3369,7 @@ function tgTrusted(uid,roleIds){
   const r=roleIds||[];
   return r.includes(OWNER_ROLE)||(!!CONFIG.STAFF_ROLE&&r.includes(CONFIG.STAFF_ROLE));
 }
+const imFold=n=>n.replace(/i/g,"l");
 // What a name imitates ("J", "Konvert staff", "the Konvert bot", "the middleman"), or null. Short owner names must match exactly ("3uce" is not "deuce").
 function tgLooks(names){
   const me=mmGdNorm((client.user&&client.user.username)||"Konvert Bot"),brand=me.replace(/bot$/,"")||"konvert",owners=tgOwnerNames();
@@ -3373,7 +3377,7 @@ function tgLooks(names){
     const n=mmGdNorm(raw);if(n.length<3)continue;
     if(n===me||(brand.length>=4&&[brand,brand+"bot",brand+"mm",brand+"middleman",brand+"exchange"].includes(n)))return "the Konvert bot";
     if(brand.length>=4&&n.includes(brand)&&TG_STAFFW.test(n))return "Konvert staff";
-    for(const o of owners)if(n===o.n||(o.n.length>=6&&n.includes(o.n)))return o.who;
+    for(const o of owners)if(n===o.n||imFold(n)===imFold(o.n)||(o.n.length>=6&&imFold(n).includes(imFold(o.n))))return o.who;      // (v75: a capital I for an l, "jsbaIIing")
     if(/^(?:the)?(?:middleman|mmbot|escrow)(?:bot|service|official|support|team)?$/.test(n))return "the middleman";
   }
   return null;
@@ -3469,24 +3473,89 @@ function tgRaw(d){
     if(v)tgAct(o,t,v).catch(err=>console.error("[guard]",err&&err.message));
   }catch(err){console.error("[guard]",err&&err.message);}
 }
-// Someone joined, or changed their name, to look like the bot, J or staff: J hears about it once per name
+// ── v75: impersonators ── everybody who works here is protected: J, the other owner, the bot, staff and every exchanger, by name AND by profile picture.
+// Checked when somebody joins and when a name or a picture changes. What the owners get is one message with [Ban] and [It's Fine]:
+//   · a name made to look like J, an owner, the bot or staff                     · the profile picture of anybody who works here
+//   · a go-first limit ("Up To $500") in the name of somebody who is no exchanger · an exchanger's name on a new account
+// The same name AND the same picture as one person: muted for a day as well, until an owner decided. An exchanger's name alone is only written in the log: two people may share a name.
+const IM={prints:new Map(),people:{at:0,list:[]},q:[],busy:false};
+const IM_LIMIT=/\bup\s*to\s*\$?\s*\d|\buse\s*mm\b|\bmm\s*always\b/i;
+// A picture as a small fingerprint (57 bytes: its outline, its colours, how much contrast it has), or null (no picture of their own, or it can't be loaded)
+async function imPrint(who){
+  const u=who&&who.user?who.user:who,own=(who&&who.user&&who.avatar)||(u&&u.avatar);if(!own||typeof who.displayAvatarURL!=="function")return null;
+  const key=`${u.id}:${own}`,hit=IM.prints.get(key);if(hit!==undefined)return hit;
+  let b=null;
+  try{const r=await fetch(who.displayAvatarURL({extension:"png",forceStatic:true,size:128}),{signal:AbortSignal.timeout(4000)});if(r&&r.ok){const img=Buffer.from(await r.arrayBuffer());b=img.length&&img.length<2e6?await art("look",{img},{ms:4000}):null;}}catch{}
+  if(b&&b.length===57)v2Put(IM.prints,key,b,900);
+  return b&&b.length===57?b:null;
+}
+// The same picture (also cropped a little, recoloured a little or saved again)? A picture with almost nothing in it has to match almost exactly.
+function imSame(a,b){
+  if(!a||!b)return false;let d=0,c=0,on=0;for(let i=0;i<8;i++){let x=a[i]^b[i];while(x){d++;x&=x-1;}x=a[i];while(x){on++;x&=x-1;}}
+  for(let i=8;i<56;i++)c+=Math.abs(a[i]-b[i]);c/=48;
+  return Math.min(a[56],b[56])<14||on<10||on>54?d<=3&&c<=7:d<=9&&c<=26;
+}
+function imPeople(guild){
+  if(Date.now()-IM.people.at<10*60*1000&&IM.people.list.length)return IM.people.list;
+  const list=[],me=guild&&guild.members&&guild.members.me;
+  if(client.user)list.push({id:client.user.id,kind:"bot",who:"the Konvert bot",m:me&&typeof me.displayAvatarURL==="function"?me:client.user,names:[]});
+  for(const m of guild&&guild.members&&guild.members.cache?guild.members.cache.values():[]){
+    if(!m||!m.user||m.user.bot)continue;const kind=staffKind(m);if(!kind)continue;
+    list.push({id:m.id,kind,who:m.id===BOSS_ID?BOSS:kind==="owner"?"a Konvert owner":`${kind==="staff"?"staff member":"your exchanger"} ${shortName(m.nickname||m.user.globalName||m.user.username)}`,m,names:[m.user.username,m.user.globalName,m.nickname].filter(Boolean).map(n=>imFold(mmGdNorm(shortName(n)))).filter(n=>n.length>=4)});
+  }
+  IM.people={at:Date.now(),list};return list;
+}
+// Who does this account look like? null, or {who, name, pic, limit, p (the person), twin (name and picture of one person)}
+async function imLook(member){
+  const u=member.user||member,names=[u.username,u.globalName,member.nickname].filter(Boolean),P=imPeople(member.guild).filter(p=>p.id!==u.id),keys=names.map(n=>imFold(mmGdNorm(shortName(n)))).filter(n=>n.length>=4);
+  const look=tgLooks(names),byName=P.find(p=>p.names.some(n=>keys.includes(n)))||null,limit=names.some(n=>IM_LIMIT.test(n)),mine=await imPrint(member);let byPic=null;
+  if(mine)for(const p of [...P].sort((a,b)=>(b===byName)-(a===byName)||["bot","owner","staff","exchanger"].indexOf(a.kind)-["bot","owner","staff","exchanger"].indexOf(b.kind))){if(imSame(mine,await imPrint(p.m))){byPic=p;break;}}
+  if(!look&&!byName&&!byPic&&!limit)return null;
+  return {who:byPic?byPic.who:look||(byName&&byName.who)||"a Konvert exchanger",look,name:byName,pic:byPic,limit,twin:!!(byPic&&((byName&&byName.id===byPic.id)||(look&&byPic.kind!=="exchanger")))};
+}
+const imMade=id=>{try{return Number((BigInt(id)>>22n)+1420070400000n);}catch{return 0;}};
 async function tgMemberCheck(member,how){
   try{
-    if(!member||!member.user||member.user.bot)return;
+    if(!member||!member.user||(client.user&&member.id===client.user.id))return;
     if(member.guild&&CONFIG.GUILD_ID&&member.guild.id!==CONFIG.GUILD_ID)return;
-    const roles=member.roles&&member.roles.cache?[...member.roles.cache.keys()]:[];
-    if(tgTrusted(member.id,roles))return;
-    const names=[member.user.username,member.user.globalName,member.nickname].filter(Boolean),look=tgLooks(names);
-    if(!look)return;
-    const sig=names.join("|").toLowerCase(),key="imp:"+member.id,had=await MMDB.get(key).catch(()=>null);
-    if(had&&had.sig===sig)return;
-    await MMDB.set(key,{at:Date.now(),sig,look}).catch(()=>{});
-    mmAlertOwners({embeds:[kEmbed("Security","warn").setTitle("Possible Impersonator").setDescription([`<@${member.id}> (\`${member.id}\`) ${how}.`,
-      `Names: ${names.map(n=>`\`${String(n).replace(/`/g,"'").slice(0,40)}\``).join(", ")}`,`It looks like **${look}**.`,
-      "If it is not one of yours, ban them before they DM anyone. In tickets, their messages are flagged by themselves."].join("\n")).setTimestamp()]});
-    console.log(`[guard] possible impersonator ${member.id} (${names.join(" / ")}) ${how}: looks like ${look}`);
-    if(member.guild)log(member.guild,`IMPERSONATOR?: <@${member.id}> ${how} | ${names.join(" / ")} | looks like ${look}`);
+    const roles=member.roles&&member.roles.cache?[...member.roles.cache.keys()]:[],kind=staffKind(member);
+    if(tgTrusted(member.id,roles)||kind==="owner"||kind==="staff")return;
+    const names=[member.user.username,member.user.globalName,member.nickname].filter(Boolean),L=member.user.bot?(tgLooks(names)?{who:tgLooks(names),look:tgLooks(names)}:null):await imLook(member);
+    if(!L)return;
+    if(kind==="exchanger"&&!L.look&&!(L.pic&&L.pic.kind!=="exchanger"))return;                    // (one of ours: only looking like J, the bot or staff is a question)
+    const sig=[...names,(member.avatar||member.user.avatar)||""].join("|").toLowerCase(),key="imp:"+member.id,had=await MMDB.get(key).catch(()=>null),fresh=Date.now()-imMade(member.id)<30*86400000;
+    if(had&&(had.ok||had.sig===sig))return;                                                         // (said once for this name and picture · an owner said it's fine)
+    const why=L.twin?"same name and same picture":L.pic?"same picture":L.look?"the name":L.limit?"a go-first limit in the name, but no exchanger":"same name, on a new account",loud=!!(L.look||L.pic||L.limit||(L.name&&fresh));
+    log(member.guild,`IMPERSONATOR?: <@${member.id}> ${how} | ${names.join(" / ")} | looks like ${L.who} (${why})${loud?"":" | name only, owners not called"}`);
+    console.log(`[guard] possible impersonator ${member.id} (${names.join(" / ")}) ${how}: looks like ${L.who} (${why})`);
+    if(!loud)return;
+    let muted=false;if(L.twin&&!kind&&typeof member.timeout==="function"&&member.moderatable!==false)muted=await member.timeout(24*60*60*1000,`Looks exactly like ${L.who}: an owner decides`).then(()=>true).catch(()=>false);
+    await MMDB.set(key,{at:Date.now(),sig,look:L.who,...(muted?{muted:true}:{})}).catch(()=>{});
+    const made=imMade(member.id),t=x=>`<t:${Math.floor(x/1000)}:R>`,emb=kEmbed("Security",L.twin?"bad":"warn").setTitle("Possible Impersonator").setDescription([
+      `<@${member.id}> (\`${member.id}\`) ${how}.`,`It looks like **${L.who}**: ${why}.`,`Names: ${names.map(n=>`\`${String(n).replace(/`/g,"'").slice(0,40)}\``).join(", ")}`,
+      kSmall([made?`Account made ${t(made)}`:"",member.joinedTimestamp?`joined ${t(member.joinedTimestamp)}`:"",muted?"**muted for a day, until you decide**":""].filter(Boolean).join("  ·  ")),
+      member.user.bot?"It is a bot. If you didn't add it, remove it now, and look at who can add bots.":"If it isn't one of yours, ban them before they DM anyone."].filter(Boolean).join("\n")).setTimestamp();
+    if(typeof member.displayAvatarURL==="function")try{emb.setThumbnail(member.displayAvatarURL({extension:"png",size:128}));}catch{}
+    mmAlertOwners({embeds:[emb],components:[new ActionRowBuilder().addComponents(kBtn(`btn_imp__ban__${member.id}`,"Ban",ButtonStyle.Danger),kBtn(`btn_imp__ok__${member.id}`,"It's Fine",ButtonStyle.Secondary))]});
   }catch(err){console.error("[guard] member:",err&&err.message);}
+}
+// The owners' two buttons
+async function impButton(interaction){
+  const [,act,uid]=String(interaction.customId).split("__"),guild=client.guilds.cache.get(CONFIG.GUILD_ID)||interaction.guild||client.guilds.cache.first(),me=guild?await guild.members.fetch(interaction.user.id).catch(()=>null):null;
+  if(!guild||!isOwner(interaction.user.id,me))return interaction.reply({content:"Owners only.",flags:64});
+  await interaction.deferUpdate().catch(()=>{});
+  const who=interaction.user.username||interaction.user.id,key="imp:"+uid,had=await MMDB.get(key).catch(()=>null)||{},end=(title,text,tone)=>interaction.editReply({embeds:[kEmbed("Security",tone||"mute").setTitle(title).setDescription(text)],components:[]}).catch(()=>{});
+  const m=await guild.members.fetch(uid).catch(()=>null);
+  if(act==="ok"){
+    await MMDB.set(key,{...had,ok:true,by:interaction.user.id,okAt:Date.now()}).catch(()=>{});
+    if(had.muted&&m&&typeof m.timeout==="function")await m.timeout(null,`${who}: it's fine`).catch(()=>{});
+    log(guild,`IMPERSONATOR: <@${uid}> is fine, says ${who}`);return end("It's Fine",`<@${uid}> is left alone${had.muted?" and can talk again":""}. Decided by ${who}.`);
+  }
+  if(m&&staffKind(m))return end("Nothing Done",`<@${uid}> works here now, so I didn't ban them.`);
+  const ok=await guild.members.ban(uid,{deleteMessageSeconds:86400,reason:`Impersonator (${who})`}).then(()=>true).catch(err=>{console.error("[guard] ban:",err&&err.message);return false;});
+  if(!ok){await interaction.followUp({content:"I couldn't ban them. I need the **Ban Members** permission, and my role has to be above theirs.",flags:64}).catch(()=>{});return;}
+  await MMDB.set(key,{...had,banned:true,by:interaction.user.id,banAt:Date.now()}).catch(()=>{});
+  log(guild,`IMPERSONATOR BANNED: <@${uid}> (looked like ${had.look||"?"}) by ${who}`);return end("Banned",`<@${uid}> (\`${uid}\`) is banned. Done by ${who}.`,"ok");
 }
 // "$mm secure" (owners): can a member still run an app they installed on their own account in a ticket? Read-only: it changes nothing.
 async function mmSecureReport(){
@@ -3849,13 +3918,13 @@ async function mmOwnerFallback(channel,ticket,why,detail,opts){
   const saved=mmSaveTicket(channel.id,t=>{t.mmOwner=why;t.mmStage="owner";if(!quiet)t.mmOwnerPingAt=now;});
   if(saved)refreshTicketCard(channel,saved).catch(()=>{});          // the ticket card's status row follows
   const owners=[...new Set(CONFIG.OWNER_IDS)];                      // (v29: an id twice in a mention list gets the whole message refused by Discord, which is how this notice used to go missing)
-  const embed=mmKE("warn").setTitle("J Is The Middleman")
-    .setDescription(`${kHero(dealOf(ticket).hero)}\n**Don't send anything until ${BOSS} tells you to.**\n\n${kNote(text.replace(/\*\*/g,""))}`)
-    .setFooter(kFoot("Built-in server middleman bot")).setTimestamp();
+  const _ps=payTicketSafe(ticket),embed=strip(mmKE("warn").setTitle("J Is The Middleman")
+    .setDescription([`**Don't send anything until ${BOSS} tells you to.** He holds the crypto here.`,_ps?`Paid by ${_ps.name}? Only as **Friends and Family**, from the **balance**, with a **screenshot** here.`:"",kSmall(text.replace(/\*\*/g,""))].filter(Boolean).join("\n")),"hold");
   // v29: the notice is the one thing that must reach the ticket, so a failed post is logged and tried again as plain text, the whole of it is cut off after MM_NOTICE_MS (a channel
   // that never answers can't hold the owners' DM back), and the owners are told by DM whatever the ten-minute limit says when it did not get through
   const post=async()=>{
-    let ok=!!(await channel.send({content:quiet?undefined:bossPing(),embeds:[embed],allowedMentions:{users:quiet?[]:[BOSS_ID]}}).catch(err=>{console.error(`[mm] owner notice in #${channel.name} could not be posted: ${err&&err.message}`);return null;}));
+    const note=await channel.send({content:quiet?undefined:bossPing(),embeds:[embed],components:ticket.claimedBy?[new ActionRowBuilder().addComponents(doneButton())]:[],allowedMentions:{users:quiet?[]:[BOSS_ID]}}).catch(err=>{console.error(`[mm] owner notice in #${channel.name} could not be posted: ${err&&err.message}`);return null;});
+    let ok=!!note;if(note)await liveSet(channel,note,"owner");
     if(!ok)ok=!!(await channel.send({content:`J is the middleman here. ${String(text).replace(/\*\*/g,"")} Don't send anything until J tells you to.`,allowedMentions:{parse:[]}}).catch(err=>{console.error(`[mm] owner notice (plain text) in #${channel.name} could not be posted: ${err&&err.message}`);return null;}));
     return ok;
   };
@@ -4076,7 +4145,6 @@ async function mmSetCoin(id,coinRaw,by){
 // coin → roles → deal amount → "protect yourself" → the deal. One card per step, in the ticket. A step that is done stays in the channel as a short summary and
 // the next one is posted below it. Everything a step needs is kept on the ticket (ticket.mmFlow), so a restart loses nothing: the buttons read it from there.
 let MM_FLOW_ON=process.env.MM_FLOW!=="0",      // MM_FLOW=0 goes back to the v18 start (the network menu on the card)
-    MM_PICK_V2=false,                          // v32: off. The coin picker is one short card (mmPickCard); true brings back the v21 to v31 tall card with a Start button on every row
     MM_FLOW_IDLE_MS=24*60*60*1000,MM_CANCEL_ASK_MS=10*60*1000,MM_RELEASE_WAIT_MS=5*1000;
 let MM_FLOW_VER=5;
 const MM_NET_NAME={eth:"Ethereum (ERC20)",bsc:"BSC (BEP20)",base:"Base",arb:"Arbitrum",op:"Optimism",pol:"Polygon",avax:"Avalanche",sol:"Solana",btc:"Bitcoin",ltc:"Litecoin"};
@@ -4144,24 +4212,10 @@ function mmPickCard(ticket,given){
   mmEmoEnsure();                                                       // (the logos: made again in the background when the start-up run could not)
   if(btns.length)rows.push(new ActionRowBuilder().addComponents(...btns.map(a=>kBtn(`mm_pick__${a.coin}__${a.chain}`,mmPickBtnName(a).slice(0,80),a.mine?ButtonStyle.Primary:ButtonStyle.Secondary,mmEmoOf(a)))));
   if(rest.length||gone)rows.push(new ActionRowBuilder().addComponents(mmPickSelect(rest,!!gone,rest.length?"More coins and networks":"Need something else?")));
-  const emb=mmK("brand",mmJourney(1)).setTitle("Choose The Coin")          // v33: one line (the deal is on the ticket card; the network is on the buttons and the confirm card)
-    .setDescription(["Pick the one you both agreed on.",note].filter(Boolean).join("\n\n"));
+  const why=ticket.mmRequired&&ticket.mmReason?String(ticket.mmReason).replace(/\*\*/g,""):"";
+  const emb=strip(mmK("brand",mmJourney(1)).setTitle("Choose The Coin")          // v75: why there is a middleman, in one line, and what to do
+    .setDescription([ticket.mmFlow&&ticket.mmFlow.note?String(ticket.mmFlow.note).slice(0,400):"",`**Nobody goes first:** the middleman bot holds the crypto. Pick the coin you both agreed on.`,note,why?kSmall(why):""].filter(Boolean).join("\n")),"coin");
   return {embeds:[emb],components:rows};
-}
-// The coin picker as one card: a Start button on every row (Components V2: raw JSON, so it works with any discord.js that can pass it on)
-function mmPickV2(ticket,given){
-  const list=given||mmPickList(ticket),card=[...list.filter(a=>a.mine)];
-  for(const k of MM_PICK_CARD){const a=list.find(x=>x.key===k);if(a&&!card.includes(a))card.push(a);}
-  const rows=card.slice(0,MM_PICK_ROWS);
-  const sect=a=>({type:9,components:[{type:10,content:`${MM_V5()?mmEmoText(a):""}**${mmPickName(a)}**${a.mine?"  ·  This ticket":""}${mmAutoOf(a)?"":"  ·  manual payout"}`}],accessory:{type:2,style:a.mine?1:2,label:"Start",custom_id:`mm_pick__${a.coin}__${a.chain}`}});
-  const coins=rows.filter(a=>!a.contract),stables=rows.filter(a=>!!a.contract);
-  const secCoins=coins.length?[{type:14,divider:true,spacing:1},{type:10,content:"**Coins**"},...coins.map(sect)]:[];
-  const secStable=stables.length?[{type:14,divider:true,spacing:1},{type:10,content:"**Stablecoins**\nDouble check the network you pick"},...stables.map(sect)]:[];
-  const gone=mmNamedGone(ticket,list),note=mmPickNote(gone);
-  const comps=[{type:10,content:(MM_V5()?"## Choose The Coin\nPick the coin and network you both agreed on. Double check the network.":"## Konvert Middleman  ·  Secure Escrow\nFree automated middleman for your exchange.")+(note?`\n${note}`:"")},
-    ...(rows.some(a=>a.mine&&a.contract)?[...secStable,...secCoins]:[...secCoins,...secStable])];          // (the part that holds the ticket's coin comes first)
-  comps.push({type:14,divider:true,spacing:1},{type:1,components:[mmPickSelect(list,!!gone).toJSON()]});if(MM_V5())comps.push({type:10,content:"-# Konvert"});
-  return {flags:32768,components:[{type:17,accent_color:UI.brand,components:comps}]};
 }
 // The same choice as a plain card with the dropdown (for a Discord that refuses the card above)
 function mmPickMenu(ticket,given){
@@ -4170,22 +4224,10 @@ function mmPickMenu(ticket,given){
     .setDescription(`Free automated middleman for your exchange.\nPick the coin and the network you both agreed on. Double check the network.${note?`\n${note}`:""}`).setFooter(kFoot("Built-in server middleman bot"));
   return {embeds:[emb],components:[new ActionRowBuilder().addComponents(mmPickSelect(list,!!gone))]};      // v29: the menu offers the same coins as the card (it used to offer every coin, funded or not)
 }
-// What the picker turns into once a coin is chosen (no buttons left on it)
-function mmPickDone(t,v2){
-  const f=t.mmFlow||{},a=f.coin&&f.chain?mmAsset(f.coin,f.chain):null,line=a?`**${mmPickName(a)}** selected${f.pickedBy?` by <@${f.pickedBy}>`:""}.`:"The coin picker was closed.";
-  if(v2)return {flags:32768,components:[{type:17,accent_color:UI.brand,components:[{type:10,content:MM_V5()?`## Coin Selected\n${line}\n-# Konvert`:`## Konvert Middleman  ·  Secure Escrow\n${line}`}]}]};
-  if(MM_V5())return {content:null,embeds:[mmK("ok",mmJourney(1)).setTitle("Coin Selected").setDescription(line)],components:[]};
-  return {content:null,embeds:[mmKE("brand").setTitle("Konvert Middleman  ·  Secure Escrow").setDescription(line).setFooter(kFoot("Built-in server middleman bot"))],components:[]};
-}
-async function mmPickPost(ch,t,given){
-  let msg=null,v2=false;
-  const list=given||(MM_V5()?await mmFundedList(t):mmPickList(t));
-  if(MM_PICK_V2){                                                    // (the old tall picker, off since v32)
-    try{msg=await ch.send({...mmPickV2(t,list),allowedMentions:{parse:[]}});v2=!!msg;}
-    catch(err){console.warn("[mm] the coin card was refused, using the menu:",err.message);msg=null;}
-  }
-  if(!msg)msg=await mmSend(ch,{...(MM_V5()?mmPickCard(t,list):mmPickMenu(t,list)),allowedMentions:{parse:[]}},"coin picker");
-  return {msg,v2};
+async function mmPickPost(ch,t,given,ping){
+  const list=given||(MM_V5()?await mmFundedList(t):mmPickList(t)),who=[...new Set((ping||[]).filter(Boolean))];
+  const msg=await mmSend(ch,{...(who.length?{content:who.map(u=>`<@${u}>`).join(" ")}:{}),...(MM_V5()?mmPickCard(t,list):mmPickMenu(t,list)),allowedMentions:{users:who}},"coin picker");
+  return {msg,v2:false};
 }
 // v29: posts a message, and tries once more a moment later (Discord answers an odd 5xx or a rate limit now and then). null = it really could not be posted; every failure is logged.
 let MM_SEND_RETRY_MS=1200;
@@ -4247,7 +4289,7 @@ async function mmFlowTidy(ch,opts){
   }
   if(removed)console.log(`[mm] #${ch.name||ch.id}: ${removed} extra setup card${removed>1?"s":""} removed${keep?"":" (none belongs to this ticket any more)"}`);
   if(keep&&f&&f.msgId!==keep.m.id){
-    mmSaveTicket(ch.id,x=>{if(x.mmFlow&&x.mmFlow.step===step){x.mmFlow.msgId=keep.m.id;if(step==="pick")x.mmFlow.pickV2=!!keep.v2;}});
+    mmSaveTicket(ch.id,x=>{if(x.mmFlow&&x.mmFlow.step===step){x.mmFlow.msgId=keep.m.id;}});
     console.log(`[mm] #${ch.name||ch.id}: the ${step} card was linked again (it was not the one the ticket remembered)`);
   }
   return {card:keep?keep.m:null,removed,unknown:false};
@@ -4257,7 +4299,7 @@ async function mmFlowTidy(ch,opts){
 const mmTicketOf=chId=>{const all=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");return all[chId]||null;};
 const mmFlowLock=(chId,fn)=>MMDB.lock("flow:"+chId,fn);
 function mmFlowEmb(f,tone,label){
-  if(MM_V5()){const emb=mmK(tone||"brand",mmJourney(MM_FLOW_STEPN[f.step]||2)).setTitle(label),lg=f.coin?mmLogoUrl(f.coin,f.chain):null;if(lg)emb.setThumbnail(lg);return emb;}
+  if(MM_V5())return strip(mmK(tone||"brand",mmJourney(MM_FLOW_STEPN[f.step]||2)).setTitle(label),f.step==="pick"?"coin":"confirm");      // v75: the lights instead of a logo
   const emb=mmKE(tone||"brand").setTitle(f.coin&&f.chain&&mmAsset(f.coin,f.chain)?`${f.coin}  ·  ${mmNetLabel(mmAsset(f.coin,f.chain))}  ·  ${label}`:label);
   const logo=f.coin&&COIN_LOGO[f.coin];
   if(logo)emb.setThumbnail(logo);
@@ -4271,8 +4313,8 @@ const MM_SWAP_ASK_MS=10*60*1000;
 const mmSwapOpen=f=>f&&f.swapAsk&&Date.now()-f.swapAsk.at<MM_SWAP_ASK_MS?f.swapAsk:null;
 function mmSwapPayload(t,f,ask){                                       // v73: only what it would be AFTER the swap (the deal as it is now is what everybody just read), and no second card
   const usd=f.usd>0?f.usd:0,c2c=!!dealOf(t).c2c,other=ask.by===f.sender?f.receiver:f.sender,pays=c2c?`**${f.pays||"the other coin"}**`:mmPayWords(f.pays,f.fiat,false);
-  const d=[usd?kHero(mmCoinAbout(f.coin||"",usd,f.price)):"",`<@${ask.by}> wants to swap roles. After that:\n<@${f.receiver}> sends the crypto to the bot first.\n<@${f.sender}> then sends ${pays}.`,kNote(`<@${other}>, accept only if you agree.`)].filter(Boolean);
-  return {embeds:[mmFlowEmb(f,"warn","Swap Roles?").setDescription(d.join("\n\n"))],
+  const d=[usd?kHero(mmCoinAbout(f.coin||"",usd,f.price)):"",`<@${ask.by}> wants to swap roles. After that:\n1. <@${f.receiver}> sends the crypto to the bot.\n2. <@${f.sender}> sends ${pays}.`,`**<@${other}>, only accept if you agree.**`].filter(Boolean);
+  return {embeds:[mmFlowEmb(f,"warn","Swap Roles?").setDescription(d.join("\n"))],
     components:[new ActionRowBuilder().addComponents(kBtn(`mm_fk__swapyes__${ask.n}`,"Accept Swap",ButtonStyle.Success),kBtn(`mm_fk__swapno__${ask.n}`,"Decline",ButtonStyle.Secondary))]};
 }
 // The card of a step. frozen = the step is done: a short summary with no buttons.
@@ -4284,12 +4326,11 @@ function mmFlowPayload(t,step,frozen){
     if(frozen)return {embeds:[mmFlowEmb(f,"ok","Deal Confirmed").setDescription(`${S} and ${R} confirmed.`)],components:[]};
     {const ask=mmSwapOpen(f);if(ask)return mmSwapPayload(t,f,ask);}
     if(MM_V5()){
+      const pay5=c2c?`**${f.pays||"the other coin"}**`:mmPayWords(f.pays,f.fiat,false);
       const L5=[usd?kHero(mmCoinAbout(f.coin||"",usd,f.price)):"**The amount is missing.** Type it here, or press **Enter Amount**.",
-        [`${S}${tag(f.sender)} sends this to the bot.`,
-          c2c?`${R}${tag(f.receiver)} then sends **${f.pays||"the other coin"}** to ${S}.`:`${R}${tag(f.receiver)} then sends ${mmPayWords(f.pays,f.fiat,false)} to ${S}.`].join("\n"),
-        kNote(`${mmWaitNote(ok,[f.sender,f.receiver])}  ·  only the bot gives you the address`)];
-      if(f.note)L5.push(kNote(String(f.note).slice(0,300)));
-      return {embeds:[mmFlowEmb(f,"brand","Confirm Deal").setDescription(L5.join("\n\n"))],
+        `1. ${S} sends it to the bot.\n2. ${R} sends ${pay5} to ${S}.\n3. ${S} checks it, and the bot pays ${R} the ${coin}.`,
+        ...(f.note?[String(f.note).slice(0,300)]:[]),kSmall(`${mmWaitNote(ok,[f.sender,f.receiver])}  ·  Only pay the address this card shows next.`)];
+      return {embeds:[mmFlowEmb(f,"brand","Confirm Deal").setDescription(L5.join("\n"))],
         components:[row(usd?kBtn(`mm_fk__yes__${f.rev||0}`,"Confirm",OK):kBtn("mm_fk__amt","Enter Amount",OK),kBtn("mm_fk__edit","Edit Deal",G))]};      // v48: two buttons; Edit Deal holds amount, roles and coin
     }
     const L=[`${S}${tag(f.sender)} sends **${usd?`${fmtUSD(usd)} of ${coin}`:coin}** to the middleman.`,
@@ -4347,32 +4388,20 @@ function mmFlowPayload(t,step,frozen){
 }
 
 // ── moving between the steps ──
-// The live card of a step that is done becomes its summary
-async function mmFlowFreeze(ch,step,msgId){
-  const t=mmTicketOf(ch.id);if(!t||!t.mmFlow||!msgId)return;
-  const msg=await ch.messages.fetch(msgId).catch(()=>null);if(!msg)return;
-  if(step==="pick"){
-    const v2=!!t.mmFlow.pickV2,ok=await msg.edit(mmPickDone(t,v2)).then(()=>true).catch(()=>false);
-    if(!ok)await msg.delete().catch(()=>{});
-    else await mmTrackMsg(ch.id,msg.id,MM_TMP_MS).catch(()=>{});
-    return;
-  }
-  const ok2=await msg.edit({content:null,...mmFlowPayload(t,step,true)}).then(()=>true).catch(()=>false);
-  if(ok2)await mmTrackMsg(ch.id,msg.id,MM_TMP_MS).catch(()=>{});
-}
 // Posts the live card of a step as a new message (pinging when asked) and remembers it
 async function mmFlowPost(ch,step,opts){
   opts=opts||{};
   const t=mmTicketOf(ch.id);if(!t||!t.mmFlow)return null;
   let sent=null;
   const gone=()=>!!opts.tok&&mmStartAbandoned(opts.tok);                  // (an attempt that was given up writes nothing to the ticket: its caller removes the message)
-  if(step==="pick"){const r=await mmPickPost(ch,t,opts.list);sent=r.msg;if(sent&&!gone())mmSaveTicket(ch.id,x=>{if(x.mmFlow)x.mmFlow.pickV2=r.v2;});}
+  if(step==="pick"){const r=await mmPickPost(ch,t,opts.list,opts.ping);sent=r.msg;}
   else{
     const ping=opts.ping&&opts.ping.length?[...new Set(opts.ping)]:null;
     sent=await mmSend(ch,{...mmFlowPayload(t,step,false),...(ping?{content:ping.map(u=>`<@${u}>`).join(" "),allowedMentions:{users:ping}}:{allowedMentions:{parse:[]}})},"flow card");
   }
   if(sent&&!gone()){
     mmSaveTicket(ch.id,x=>{if(x.mmFlow){x.mmFlow.msgId=sent.id;x.mmFlow.step=step;}});
+    await liveSet(ch,sent,"flow");                                                                                  // v75: it is the ticket's live card
     await mmFlowTidy(ch,{keep:sent}).catch(err=>console.error(`[mm] tidy failed: ${err&&err.message}`));          // v32: this is the one live setup card, any other one in the ticket goes
     const t2=mmTicketOf(ch.id);if(t2)refreshTicketCard(ch,t2).catch(()=>{});                                       // v32: the ticket's own card says which step the setup is on
   }
@@ -4381,13 +4410,11 @@ async function mmFlowPost(ch,step,opts){
 // Forward: the step that is done is frozen, the next one is posted below it
 async function mmFlowGo(ch,to,opts){
   const t0=mmTicketOf(ch.id),f0=t0&&t0.mmFlow;if(!f0)return null;
-  const from=f0.step,oldId=f0.msgId;
+  const oldId=f0.msgId;
   mmSaveTicket(ch.id,x=>{if(x.mmFlow){x.mmFlow.step=to;x.mmFlow.at=Date.now();}});             // the step is written down first: a restart in between rebuilds the card
-  if(oldId){
-    if(opts&&opts.drop){const m=await ch.messages.fetch(oldId).catch(()=>null);if(m)await m.delete().catch(()=>{});}
-    else await mmFlowFreeze(ch,from,oldId);
-  }
-  return mmFlowPost(ch,to,opts);
+  const sent=await mmFlowPost(ch,to,opts);                                                       // v75: the next card first, then the one before it goes (liveSet): there is always exactly one
+  if(oldId&&(!sent||sent.id!==oldId)){const t1=mmTicketOf(ch.id);if(!(t1&&t1.live&&t1.live.id===oldId)){const m=await ch.messages.fetch(oldId).catch(()=>null);if(m)await m.delete().catch(()=>{});}}
+  return sent;
 }
 // Same step (or back to an earlier one): the live card is edited in place
 async function mmFlowEdit(ch,step){
@@ -4417,24 +4444,29 @@ async function mmFlowShow(ch,t,opts){
   if(sent){if(old)await old.delete().catch(()=>{});return {kind:"shown",card:sent};}
   return old?{kind:"shown",card:old,stale:true}:{kind:"failed",why:"the middleman card could not be posted"};
 }
-// The setup stops: its live card says so, and the ticket forgets it
-async function mmFlowEnd(ch,title,text,tone){
+// The setup is over because J takes it, or the ticket ends: its card goes (what comes next has a card of its own)
+async function mmFlowEnd(ch){
   const t=mmTicketOf(ch.id),f=t&&t.mmFlow;if(!f)return;
-  const msg=f.msgId?await ch.messages.fetch(f.msgId).catch(()=>null):null;
-  mmSaveTicket(ch.id,x=>{delete x.mmFlow;x.mmStopped={at:Date.now()};if(x.mmStage==="flow")x.mmStage=null;});          // (mmStopped: the people ended it on purpose, so the watchdog must not start it again)
-  const p={content:null,embeds:[mmKE(tone||"mute").setTitle(title).setDescription(text).setFooter(kFoot("Built-in server middleman bot"))],components:[]};
-  let done=false;
-  if(msg){
-    if(f.step==="pick"&&f.pickV2)await msg.delete().catch(()=>{});                  // (a card made of components can't turn into an embed: it is replaced)
-    else done=await msg.edit(p).then(()=>true).catch(()=>false);
-  }
-  if(done)await mmTrackMsg(ch.id,msg.id,MM_TMP_LONG_MS).catch(()=>{});
-  else await mmSayTemp(ch,{tmp:MM_TMP_LONG_MS,embeds:p.embeds,allowedMentions:{parse:[]}});          // the live card is gone: the answer is posted as a new message
-  await mmFlowTidy(ch,{none:true}).catch(err=>console.error(`[mm] tidy failed: ${err&&err.message}`));      // v32: no setup card with working buttons stays behind in a ticket whose setup is over
+  mmSaveTicket(ch.id,x=>{delete x.mmFlow;x.mmStopped={at:Date.now()};if(x.mmStage==="flow")x.mmStage=null;});
+  await mmFlowTidy(ch,{none:true}).catch(err=>console.error(`[mm] tidy failed: ${err&&err.message}`));
   const t2=mmTicketOf(ch.id);if(t2)refreshTicketCard(ch,t2).catch(()=>{});
 }
+// v75: the live card says what now: who sends first (the middleman was only an offer), or that this exchange still needs it
 async function mmFlowCancel(ch,uid){
-  await mmFlowEnd(ch,"Middleman Cancelled",`<@${uid}> stopped it. Nothing was sent. Type \`$mm\` to start again.`);
+  await mmFlowOver(ch,`<@${uid}> stopped the middleman. Nothing was sent.`);
+}
+async function mmFlowOver(ch,text){
+  mmSaveTicket(ch.id,x=>{delete x.mmFlow;x.mmStopped={at:Date.now()};if(x.mmStage==="flow")x.mmStage=null;});          // (mmStopped: the people ended it on purpose, so the watchdog must not start it again)
+  const t=mmTicketOf(ch.id);if(!t)return null;
+  let sent=null;
+  if(turnWanted(t))sent=await turnPost(ch,{note:text});
+  else if(t.status==="open"&&t.claimedBy&&t.mmRequired){
+    sent=await mmSend(ch,{embeds:[strip(mmK("warn").setTitle("Middleman Stopped").setDescription(`${text}\n**This exchange needs the middleman, so nobody sends anything.**`),"off")],components:[new ActionRowBuilder().addComponents(kBtn("mm_start","Start Again",ButtonStyle.Success))],allowedMentions:{parse:[]}},"stopped card");
+    if(sent)await liveSet(ch,sent,"stopped");
+  }
+  await mmFlowTidy(ch,{none:true}).catch(err=>console.error(`[mm] tidy failed: ${err&&err.message}`));      // v32: no setup card with working buttons stays behind in a ticket whose setup is over
+  refreshTicketCard(ch,t).catch(()=>{});
+  return sent;
 }
 
 // ── starting ──
@@ -4480,7 +4512,7 @@ async function mmFlowStart(ch,ticket,by,tok){
   {const gone=MM_V5()?mmNamedGone(ticket,list):null;if(gone&&gone.paused&&!gone.alive)return mmNamedHandoff(ch,ticket,gone);}          // v31: the coin this ticket is for can't be offered right now: an owner takes it (never another coin in its place)
   mmSaveTicket(ch.id,t=>{t.mmFlow={v:1,step:"pick",at:Date.now(),by:by||null,cl:t.userId,ex:t.claimedBy,picks:{},rok:{},aok:{},wok:{}};t.mmStage="flow";delete t.mmOwner;delete t.mmAsk;delete t.mmStopped;});
   await afterRetire(ch).catch(()=>{});                                // v48: a new setup: the "Deal Called Off" choice is over
-  const sent=await mmFlowPost(ch,"pick",{list,tok});
+  const sent=await mmFlowPost(ch,"pick",{list,tok,ping:by===null?[]:[ticket.claimedBy,ticket.userId]});
   if(tok&&mmStartAbandoned(tok)){                                                     // this attempt was given up while it was posting (the owners were told and have the ticket): it leaves nothing behind
     if(sent)await sent.delete().catch(()=>{});
     mmSaveTicket(ch.id,t=>{if(t.mmFlow&&!t.mmFlow.msgId)delete t.mmFlow;});            // (the setup it saved has no card, so nobody could use it; a setup with a card belongs to a newer attempt and stays)
@@ -4748,15 +4780,11 @@ async function mmFlowFinish(ch){
   }catch(err){
     const text=err instanceof MmError?err.message:"That network could not be prepared right now. Nothing was sent.";
     if(!(err instanceof MmError))console.error("[mm] open failed:",err.message);
-    const msg=f.msgId?await ch.messages.fetch(f.msgId).catch(()=>null):null;
-    if(msg)await msg.edit({content:null,embeds:[mmFlowEmb(f,"warn","Could Not Start").setDescription(`${text}\nChoose the coin again.`)],components:[]}).catch(()=>{});
-    mmSaveTicket(ch.id,t=>{t.mmFlow={v:1,step:"pick",at:Date.now(),by:f.by||null,cl:t.userId,ex:t.claimedBy,picks:{},rok:{},aok:{},wok:{}};});
+    mmSaveTicket(ch.id,t=>{t.mmFlow={v:1,step:"pick",at:Date.now(),by:f.by||null,cl:t.userId,ex:t.claimedBy,picks:{},rok:{},aok:{},wok:{},note:`**That didn't start.** ${text} Choose the coin again.`};});
     await mmFlowPost(ch,"pick");
     return null;
   }
-  const v4=e.flow>=4;
-  if(v4&&f.step==="confirm"){const m0=f.msgId?await ch.messages.fetch(f.msgId).catch(()=>null):null;if(m0)await m0.delete().catch(()=>{});}      // v20: the confirm card goes away, the payment card is the one card
-  else await mmFlowFreeze(ch,f.step==="confirm"?"confirm":"warn",f.msgId);
+  const v4=e.flow>=4;                                                 // (v75: the payment card takes the place of the confirm card)
   mmSaveTicket(ch.id,t=>{t.mmId=e.id;t.mmStage="net";delete t.mmFlow;delete t.mmOwner;delete t.mmAsk;});
   if(!v4)await ch.send({embeds:[mmSummaryEmbed(e)],allowedMentions:{parse:[]}}).catch(()=>{});
   await mmPostCard(ch,e,{fresh:true,ping:v4?[e.depositorId]:null});
@@ -4787,7 +4815,7 @@ async function mmFlowSweep(){
   for(const [id,t] of Object.entries(all)){
     if(!t||!t.mmFlow||now-(t.mmFlow.at||0)<MM_FLOW_IDLE_MS)continue;
     const ch=g.channels.cache.get(id);
-    if(ch)await mmFlowEnd(ch,"Middleman Setup Closed","Nobody finished the setup within a day, so it was closed. Nothing was held. Type `$mm` to start again.").catch(()=>{});
+    if(ch)await mmFlowOver(ch,"Nobody finished the middleman setup within a day, so it was closed. Nothing was held.").catch(()=>{});
     else mmSaveTicket(id,x=>{delete x.mmFlow;x.mmStopped={at:Date.now()};if(x.mmStage==="flow")x.mmStage=null;});
   }
 }
@@ -4957,7 +4985,7 @@ const mmHero5=h=>MM_V5()?String(h).replace(/(\$[\d,]+\.\d{2}) (?=(?:SOL|ETH|BNB|
 
 // ── the coin logos: files in this repository (assets/coins), served by GitHub like the banner. USDT and USDC wear the badge of their network ──
 const MM_LOGO_BASE="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/coins/",MM_LOGO_V=1;
-const MM_VAULT=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/vault/${k}.webp?v=1`;      // the vault locks (secured) and opens (released, refunded), once. v72: a 3D film in 1280 x 720 and full colour (animated WebP), everything on the middle line. The GIFs of v64 stay in the folder: cards sent before still show them
+const MM_VAULT=(k,side)=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/vault/${k==="secured"?`secured-${side||"c"}`:`${k}-slim`}.webp?v=1`;      // the vault locks (secured) and opens (released, refunded), once. v72: a 3D film in 1280 x 720 and full colour (animated WebP), everything on the middle line. v75: a slim film, 1280 wide, the vault at the left and the words at the right; while the funds are held it also wears the two lights (secured-c: the client put the crypto in, secured-e: the exchanger did). The older files stay in the folder: cards sent before still show them
 const MM_LOGO_SET=new Set(["btc","eth","sol","bnb","ltc","usdt-eth","usdt-bsc","usdt-sol","usdc-eth","usdc-bsc","usdc-sol"]);
 function mmLogoUrl(coin,chain){
   const c=String(coin||"").toLowerCase(),k=(c==="usdt"||c==="usdc")&&chain?`${c}-${chain}`:c;
@@ -5089,45 +5117,62 @@ function mmBadAddress(e,addr){
 
 // ── the card of a deal (every state) ──
 // v73: every card says one thing: the amount, who does what next, and at most one small line. What people never read is gone; what keeps their money safe stayed.
+// v75: on top of it the strip says where the deal is and gives each person a light (green: go, red: don't). While the funds are held, and when they went out, the vault film stands there.
 const MM_SLOW={btc:"  ·  about 10 minutes each",ltc:"  ·  about 3 minutes each"};
+const mmSide=e=>e.depositorId&&e.depositorId===e.exchangerId?"e":"c";      // who put the crypto in: the exchanger, or the client
+function mmStripOf(e){
+  const s=e.state,x=mmSide(e);
+  if(s==="cancelled")return "off";
+  if(MM_TERMINAL.has(s))return null;
+  if(e.dispute||mmFrozenFor(e)||s==="review"||s==="stuck"||s==="payout")return "hold";
+  if(s==="await")return `deposit-${x}`;
+  if(s==="confirming")return `coming-${x}`;
+  if(s==="short")return `short-${x}`;
+  if(s==="sending")return "sending";
+  if(s!=="funded")return "confirm";
+  if(e.rel)return e.payout&&e.payoutOk===mmAddrTag(e.payout)?"sending":`address-${x}`;
+  if(e.ref)return e.refundTo&&e.refundOk===mmAddrTag(e.refundTo)?"sending":`refund-${x}`;
+  return mmParked(e)?"parked":e.fiatSent?`check-${x}`:null;
+}
+const mmSplitUsd=m=>{const x=/^(.*) \((\$[^)]*)\)$/.exec(m);return x?[x[1],x[2]]:[m,""];};      // "3.4435 SOL ($500.00)" -> the coin, the dollars
 function mmCardV21(e,note,qr){
-  const D=`<@${e.depositorId}>`,R=`<@${e.recipientId}>`,Rx=mmP(e,e.recipientId),terminal=MM_TERMINAL.has(e.state),o=e.out||{},B=[];
+  const D=`<@${e.depositorId}>`,R=e.recipientId?`<@${e.recipientId}>`:"the next exchanger",terminal=MM_TERMINAL.has(e.state),o=e.out||{},B=[];
   const held=mmMoney(e,e.gotRaw||e.needRaw||"0"),deciding=e.state==="funded"&&!!(e.rel||e.ref);
   let emb;
   if(e.state==="await"){
+    const [amt,usd]=mmSplitUsd(mmMoney(e,e.needRaw)),ex=mmExactLine(e);
     emb=mmEmb(e,"brand","Waiting For Payment");
-    if(qr)emb.setThumbnail("attachment://qr.png");
-    B.push(`${D}, send exactly this:`,kHero(mmMoney(e,e.needRaw)),"```"+e.address+"```",`Only **${e.coin}** on **${MM_NET_NAME[e.chain]||MM_CHAINS[e.chain].name}** counts.`);
-    const ex=mmExactLine(e);if(ex)B.push(ex);
-    B.push(kNote("Only this address is real. Anyone who gives you another one is scamming you. I spot the payment by myself."));
-    if((e.watch||[]).length)B.push(kNote(`Looking for ${e.watch.map(w=>`\`${mmShort(w.txid)}\``).join("  ")}. The network can't see it yet.`));
+    B.push(`${D}, send exactly this:`,kHero(ex?`${mmFmtUnits(e.needRaw,e.decimals,e.dp)} ${e.coin}`:amt),kSmall(`${usd?`${usd}  \u00B7  `:""}only **${e.coin}** on **${MM_NET_NAME[e.chain]||MM_CHAINS[e.chain].name}** counts`),V2_SPLIT,"```"+e.address+"```",`**${R}, don't pay yet.** Wait until this card says **Funds Secured**.`);
+    if(ex)B.push(ex);
+    B.push(kSmall("Any other address is a scam, whoever posts it. I spot the payment by myself."));
+    if((e.watch||[]).length)B.push(kSmall(`Looking for ${e.watch.map(w=>`\`${mmShort(w.txid)}\``).join("  ")}. The network can't see it yet.`));
   }else if(e.state==="confirming"){
     const v=mmVerdict(e),N=mmConfs(e),tx=(e.txs||[]).find(t=>!t.final)||(e.txs||[])[0]||{};
     emb=mmEmb(e,"brand","Confirming Payment");
-    B.push(kHero(mmMoney(e,v.got)),`**${Math.min(tx.conf||0,N)}/${N}** confirmed${MM_SLOW[e.chain]||""}${tx.txid?`  ·  ${mmTxLink(e,tx.txid)}`:""}`,
-      e.ref?"This deal was called off. The refund goes out as soon as this is final.":`${R}, **don't pay yet.** Wait for **Funds Secured**.`);
+    B.push(kHero(mmMoney(e,v.got)),`**${Math.min(tx.conf||0,N)}/${N}** confirmed${MM_SLOW[e.chain]||""}${tx.txid?`  \u00B7  ${mmTxLink(e,tx.txid)}`:""}`,
+      e.ref?"This deal was called off. The refund goes out as soon as this is final.":`**${R}, don't pay yet.** Wait for **Funds Secured**.`);
     const dl=mmDiffLine(e);if(dl)B.push(dl);
     if(mmAloneLine(e))B.push(mmAloneLine(e));
   }else if(e.state==="short"){
     const v=mmVerdict(e),gone=mmMoney(e,v.diff,mmUsdTrue(e,v.diff));
     emb=mmEmb(e,"warn","Deposit Is Short");
-    B.push(kHero(mmMoney(e,v.got,mmUsdTrue(e,v.got))),`**${gone}** is missing.`,`${R}, press **Continue** only if that's fine. You still send ${mmPayLine(e)}.`,`${D}, or send the rest here:\n\`\`\`${e.address}\`\`\``);
+    B.push(kHero(mmMoney(e,v.got,mmUsdTrue(e,v.got))),`**${gone}** is missing. ${D}, send the rest to the same address:`,"```"+e.address+"```",kSmall(`${R}, press Continue only if you take less. You still send ${mmPayLine(e).replace(/\*\*/g,"")}.`));
   }else if(e.state==="review"){
     emb=mmEmb(e,"warn","J Is Checking");
-    B.push(kHero(mmMoney(e,e.gotRaw||"0")),"J is checking this deposit. Nobody has to do anything.",kNote(MM_REVIEW_TEXT[(e.review||{}).reason]||"It needs a second look."));
+    B.push(kHero(mmMoney(e,e.gotRaw||"0")),"J is checking this deposit. Nobody has to do anything.",kSmall(MM_REVIEW_TEXT[(e.review||{}).reason]||"It needs a second look."));
   }else if(deciding){
     const rel=!!e.rel,who=rel?e.recipientId:e.depositorId,W=`<@${who}>`,to=rel?e.payout:e.refundTo,okTag=rel?e.payoutOk:e.refundOk;
     if(!to){
       if(rel){
         emb=mmEmb(e,"ok","Enter Wallet Address");
-        B.push(`${W}, paste your **${e.coin}** address${e.contract?` (${mmNetName(e)})`:""} here.`,kNote(e.contract?`You get ${held}.`:`You get ${held}, minus the network fee.`));
+        B.push(`${W}, paste your **${e.coin}** address${e.contract?` (${mmNetName(e)})`:""} here.`,kSmall(e.contract?`You get ${held}.`:`You get ${held}, minus the network fee.`));
       }else{
         emb=mmEmb(e,"ok","Refund");
-        B.push(`${W}, where should **${held}** go?`,`**Refund To Sender** sends it back to the wallet it came from${e.sender?` (\`${mmShort(e.sender)}\`)`:""}.`,kNote("Sent it from an exchange? Press **Other Address** and paste your own wallet."));
+        B.push(`${W}, where should **${held}** go?`,`**Refund To Sender**: back to the wallet it came from${e.sender?` (\`${mmShort(e.sender)}\`)`:""}.`,kSmall("Sent it from an exchange? Press Other Address and paste your own wallet."));
       }
     }else if(okTag!==mmAddrTag(to)){
       emb=mmEmb(e,"warn","Confirm Address");
-      B.push(`Send **${held}** to ${W} here?`,"```"+to+"```",kNote("Check it. This can't be undone."));
+      B.push(`Send **${held}** to ${W} here?`,"```"+to+"```","**Check every letter.** This can't be undone.");
     }else{
       emb=mmEmb(e,"brand","Sending");
       B.push(kHero(held),`Going to ${W}.`);
@@ -5136,21 +5181,20 @@ function mmCardV21(e,note,qr){
     emb=mmEmb(e,e.dispute?"bad":"warn",e.dispute?"In Dispute":"Paused By J");
     B.push(kHero(`${held} held`),`The crypto is locked until ${BOSS} decides. **Don't send anything.**`,e.dispute?`> ${String(e.dispute.reason||"").slice(0,300)}`:null);
   }else if(e.state==="funded"){
+    const p=mmPaySafe(e);
     if(mmParked(e)){                                                 // v60: $handoff: the exchanger was taken off, the crypto stays here for the next one
       emb=mmEmb(e,"warn","Waiting For An Exchanger");
-      B.push(kHero(`${held} held`),`<@${e.parked.from}> stepped away. The crypto stays here until a new exchanger claims this ticket.`,kNote(`${D}, changed your mind? Press **Help**, then **Cancel Deal**.`));
+      B.push(kHero(`${held} held`),`<@${e.parked.from}> stepped away. The crypto stays here until a new exchanger claims this ticket.`,kSmall(`${D}, changed your mind? Press Help, then Cancel Deal.`));
     }else if(e.fiatSent){
-      const p=mmPaySafe(e);
       emb=mmEmb(e,p?"warn":"brand","Check Your Payment");
-      B.push(`${Rx} sent ${mmPayLine(e)}.`,...(p?[`${D}, is it in your **${p.name}**? Then check:\n${paySafeSteps(p,R,payShotUrl(e))}`,`All good? Press **Release Funds**. ${PAY_SAFE_WARN}`]
-        :[`${D}, is it in your ${mmCheckWhere(e)}? Then press **Release Funds**.`]),kNote(`${held} is held.`));      // v71: PayPal and Venmo can be taken back
+      B.push(`${R} says ${mmPayLine(e)} is sent.`,...(p?[`${D}, open **your own ${p.name}** and check:`,paySafeSteps(p,R,payShotUrl(e),false,e.depositorId===e.exchangerId?R:null),`**All true? Press Release Funds.** If you don't check, it's your liability.`]
+        :[`${D}, open **your own ${mmCheckWhere(e)}**. Is it really there?`,"**It's there? Press Release Funds.** It can't be undone."]),kSmall(PAY_FAKE));      // v71: PayPal and Venmo can be taken back
     }else{
-      const p=mmPaySafe(e);
       emb=mmEmb(e,"ok","Funds Secured");
-      emb.setImage(MM_VAULT("secured"));
-      B.push(kHero(`${held} held`),`${Rx}, send ${mmPayLine(e)} to ${D}, then press **I Sent The Payment**.`,p?`${p.how}, from your **balance**, and post a **screenshot** here.`:null);
+      B.push(kHero(`${held} held`),...(p?[`${R}, pay now:`,`1. Send ${mmPayLine(e)} to ${D}\n2. **Friends and Family**, from your **balance**${p===PAY_SAFE.venmo?" (**Turn on for purchases** off)":""}\n3. Post a **screenshot**, then press the button`]
+        :[`${R}, send ${mmPayLine(e)} to ${D} now. Then press **I Sent The Payment**.`]),`**${D}, don't release anything yet.** You get the button when it's sent.`);
     }
-    if(e.accepted)B.push(kNote(`<@${e.accepted.by}> took it with **${mmMoney(e,mmVerdict(e).diff,mmUsdTrue(e,mmVerdict(e).diff))}** missing.`));
+    if(e.accepted)B.push(kSmall(`<@${e.accepted.by}> took it with **${mmMoney(e,mmVerdict(e).diff,mmUsdTrue(e,mmVerdict(e).diff))}** missing.`));
     const dl=mmDiffLine(e);if(dl)B.push(dl);
     {const pl=mmProofLine(e);if(pl)B.push(pl);}                      // v70: how many separate servers show the money, and where to look for yourself
   }else if(e.state==="sending"||e.state==="payout"||e.state==="stuck"){
@@ -5158,9 +5202,9 @@ function mmCardV21(e,note,qr){
     if(e.state==="sending"){
       const on=!last||mmAcked(o);                                       // (v69: "on its way" only when a server of the network has it)
       emb=mmEmb(e,"brand",on?"Sending":"Sending Again");
-      B.push(kHero(amt),on?`On its way to <@${to}>.${last?`  ·  ${mmTxLink(e,last.txid)}`:""}`:`For <@${to}>. The network hasn't taken it yet, so I keep sending it.`);
-      if(!on)B.push(kNote("Your funds are safe. Nobody has to do anything."));
-      if(o.lastError&&!last)B.push(kNote("The last try didn't go through. I try again in a few seconds. Your funds are safe."));
+      B.push(kHero(amt),on?`On its way to <@${to}>.${last?`  \u00B7  ${mmTxLink(e,last.txid)}`:""}`:`For <@${to}>. The network hasn't taken it yet, so I keep sending it.`);
+      if(!on)B.push(kSmall("Your funds are safe. Nobody has to do anything."));
+      if(o.lastError&&!last)B.push(kSmall("The last try didn't go through. I try again in a few seconds. Your funds are safe."));
     }else if(e.state==="payout"){
       emb=mmEmb(e,"brand","J Is Sending");
       B.push(kHero(amt),`J sends this to <@${to}> by hand.`);
@@ -5170,22 +5214,25 @@ function mmCardV21(e,note,qr){
     }
   }else if(e.state==="released"||e.state==="refunded"){
     const refund=e.state==="refunded";
-    emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released").setImage(MM_VAULT(refund?"refunded":"released"));
-    B.push(kHero(`${mmMoney(e,o.sentRaw||o.amountRaw||e.gotRaw||"0")} ${refund?"refunded":"released"}`),`${mmDestText(e,refund)}${o.txid?`  ·  ${mmTxLink(e,o.txid)}`:""}`);
+    emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released");
+    B.push(kHero(`${mmMoney(e,o.sentRaw||o.amountRaw||e.gotRaw||"0")} ${refund?"refunded":"released"}`),`${mmDestText(e,refund)}${o.txid?`  \u00B7  ${mmTxLink(e,o.txid)}`:""}`);
   }else if(e.state==="cancelled"){
     emb=mmEmb(e,"mute","Deal Cancelled");
-    B.push("Nothing was held, so nothing was lost.",kNote("Type `$mm` to start again."));
+    B.push("Nothing was held, so nothing was lost.",kSmall("Type `$mm` to start again."));
   }else{
     emb=mmEmb(e,"brand","Setting Up");
     B.push("Getting the address ready.");
   }
-  if(e.netSlow&&!terminal)B.push(kNote("The network is slow. Your funds are safe."));
+  const st=mmStripOf(e);
+  if(st)strip(emb,st);else{emb.setImage(e.state==="funded"?MM_VAULT("secured",mmSide(e)):MM_VAULT(e.state)).setThumbnail(null);emb.data.kx={alt:e.state==="funded"?`Funds secured. ${mmSide(e)==="c"?"Client: don't release yet. Exchanger: pay now.":"Client: pay now. Exchanger: don't release yet."}`:emb.data.title};}
+  if(qr)emb.setThumbnail("attachment://qr.png");
+  if(e.netSlow&&!terminal)B.push(kSmall("The network is slow. Your funds are safe."));
   if(e.state!=="funded"||deciding){
     if(e.dispute&&!terminal){emb.setColor(UI.bad);B.push(`**In dispute.** Locked until J decides.\n> ${String(e.dispute.reason||"").slice(0,300)}`);}
-    if(mmFrozenFor(e)&&!terminal)B.push(kNote("Paused by J. Your funds are safe."));
+    if(mmFrozenFor(e)&&!terminal)B.push(kSmall("Paused by J. Your funds are safe."));
   }
-  if(note)B.push(kNote(String(note).slice(0,500)));
-  return emb.setDescription(B.filter(Boolean).join("\n\n").slice(0,4000));
+  if(note)B.push(kSmall(String(note).replace(/\s*\n+\s*/g," ").slice(0,500)));
+  return emb.setDescription(B.filter(Boolean).join("\n").slice(0,4000));
 }
 function mmCardRowsV21(e){
   const G=ButtonStyle.Secondary,row=(...b)=>new ActionRowBuilder().addComponents(...b),help=kBtn("mm_menu","Help",G);
@@ -5201,7 +5248,7 @@ function mmCardRowsV21(e){
       return [row(help)];
     }
     if(mmParked(e))return [row(help)];                                // v60: waiting for a new exchanger
-    if(!e.fiatSent)return [row(kBtn("mm_sent","I Sent The Payment",ButtonStyle.Success),kBtn("mm_release","Release Funds",G),help)];      // v48: three buttons at most; Cancel Deal is in Help
+    if(!e.fiatSent)return [row(kBtn("mm_sent","I Sent The Payment",ButtonStyle.Success),help)];      // v75: Release Funds comes when the payment is marked as sent ("release first, then it clears" is the oldest trick); until then it is in Help, for a payment that arrived without the button
     return [row(kBtn("mm_release","Release Funds",ButtonStyle.Success),...(mmPaySafe(e)?[kBtn("mm_shot",e.payShot?"Ask Again":"Ask For Screenshot",G)]:[]),help)];
   }
   return [row(help)];
@@ -5215,18 +5262,20 @@ const mmDestText=(e,refund)=>{
 // The short receipt after a release (a Get Help button until the ticket is marked complete). A refund has its own wording and never the release one.
 function mmReceiptV5(e,state){
   const o=e.out||{},sent=o.sentRaw||o.amountRaw||e.gotRaw||"0",refund=e.state==="refunded"||(e.state!=="released"&&o.kind==="refund");
-  const emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released").setDescription([kHero(`${mmMoney(e,sent)} ${refund?"refunded":"released"}`),`${mmDestText(e,refund)}${o.txid?`  ·  ${mmTxLink(e,o.txid)}`:""}`,
-    state==="dm"||refund?"":kNote(state==="done"?"Marked complete.":state==="help"?"J was asked to look, so it isn't marked complete by itself.":"Marked complete in 10 minutes. Problem? Press **Get Help**.")].filter(Boolean).join("\n\n"));
-  return {embeds:[emb],components:state||refund?[]:[new ActionRowBuilder().addComponents(kBtn("mm_rhelp","Get Help",ButtonStyle.Secondary))]};
+  const emb=mmEmb(e,refund?"mute":"ok",refund?"Funds Refunded":"Funds Released").setDescription([kHero(`${mmMoney(e,sent)} ${refund?"refunded":"released"}`),`${mmDestText(e,refund)}${o.txid?`  \u00B7  ${mmTxLink(e,o.txid)}`:""}`,
+    state==="dm"||refund?"":kSmall(state==="done"?"Marked complete.":state==="help"?"J was asked to look, so it isn't marked complete by itself.":`<@${e.recipientId}>, got it? Press It Arrived. Otherwise this closes by itself in 10 minutes.`)].filter(Boolean).join("\n"));
+  if(state!=="dm"){emb.setImage(MM_VAULT(refund?"refunded":"released")).setThumbnail(null);emb.data.kx={alt:emb.data.title};}
+  return {embeds:[emb],components:state||refund?[]:[new ActionRowBuilder().addComponents(kBtn("mm_got","It Arrived",ButtonStyle.Success),kBtn("mm_rhelp","Get Help",ButtonStyle.Secondary))]};
 }
 // Get Help on a deal that holds funds: it asks first, then pauses that one deal (the dispute lock) and calls the owners
-function mmPauseAsk(e){
-  const canCancel=e.state==="funded"&&!e.rel&&!e.ref&&!e.dispute;                // (v48: Cancel Deal lives here now, so the card keeps three buttons)
-  return {embeds:[mmEmb(e,"warn","Need Help?").setDescription([
-      ...(canCancel?[mmParked(e)?`**Cancel Deal**  ·  it goes back to <@${e.depositorId}>, who can do it alone.`:`**Cancel Deal**  ·  if you both agree, it goes back to <@${e.depositorId}>.`]:[]),
-      `**Pause And Alert ${BOSS}**  ·  nothing moves until ${BOSS} looks at it.`,
-      kNote("Your funds stay safe either way.")].join("\n\n"))],
-    components:[new ActionRowBuilder().addComponents(...(canCancel?[kBtn("mm_cancel","Cancel Deal",ButtonStyle.Secondary)]:[]),...(e.address?[kBtn("mm_proof","Proof Of Funds",ButtonStyle.Secondary)]:[]),kBtn("mm_hf__yes",`Pause And Alert ${BOSS}`,ButtonStyle.Danger),kBtn("mm_back","Never Mind",ButtonStyle.Secondary))]};
+function mmPauseAsk(e,uid){
+  const canCancel=e.state==="funded"&&!e.rel&&!e.ref&&!e.dispute,rel=canCancel&&!mmParked(e)&&!e.fiatSent&&uid===e.depositorId;                // (v48: Cancel Deal lives here now, so the card keeps few buttons)
+  return {embeds:[mmEmb(e,"warn","Need Help?").setThumbnail(null).setDescription([
+      ...(rel?[`**Release Funds**: only when ${mmPayLine(e)} is **already in your own account** and <@${e.recipientId}> just didn't press the button.`]:[]),
+      ...(canCancel?[mmParked(e)?`**Cancel Deal**: it goes back to <@${e.depositorId}>, who can do it alone.`:`**Cancel Deal**: if you both agree, it goes back to <@${e.depositorId}>.`]:[]),
+      `**Pause And Alert ${BOSS}**: nothing moves until ${BOSS} looked at it.`,
+      kSmall("Your funds stay safe either way.")].join("\n"))],
+    components:[new ActionRowBuilder().addComponents(...(rel?[kBtn("mm_release","Release Funds",ButtonStyle.Secondary)]:[]),...(canCancel?[kBtn("mm_cancel","Cancel Deal",ButtonStyle.Secondary)]:[]),...(e.address?[kBtn("mm_proof","Proof Of Funds",ButtonStyle.Secondary)]:[]),kBtn("mm_hf__yes",`Pause And Alert ${BOSS}`,ButtonStyle.Danger),kBtn("mm_back","Never Mind",ButtonStyle.Secondary))]};
 }
 
 // ── the coin picker shows only coins the bot can pay out right now (the wallet has the gas, the token contract checks out, an address is set) ──
@@ -5273,7 +5322,7 @@ async function mmPickRefresh(ch){
   if(!list.length){await mmFlowEnd(ch,"J Takes This One","The bot can't pay out any coin right now.","warn");await mmOwnerFallback(ch,mmTicketOf(ch.id)||t,"coin").catch(()=>{});return;}
   const gone=mmNamedGone(t,list);
   if(gone&&gone.paused&&!gone.alive){await mmFlowEnd(ch,"J Takes This One","The bot can't take this ticket's coin right now.","warn");await mmNamedHandoff(ch,mmTicketOf(ch.id)||t,gone).catch(()=>{});return;}
-  await msg.edit(f.pickV2?mmPickV2(t,list):{content:null,...(MM_V5()?mmPickCard(t,list):mmPickMenu(t,list))}).catch(()=>{});
+  await msg.edit({content:null,...(MM_V5()?mmPickCard(t,list):mmPickMenu(t,list))}).catch(()=>{});
 }
 
 // ── reminders (once each, 15 minutes after the step started) ──
@@ -6011,15 +6060,15 @@ function mmInfoEmbed(){return kEmbed("Middleman").setTitle("Konvert Middleman").
 // ── v19: the cards of a deal that went through the flow ───────────────────────────────────────────────────────
 // Waiting For Payment (with a QR of the address) · Payment Detected · Shortfall Detected · Payment Confirmed. Deals from before v19 keep the v18 cards.
 let _qrLib;const _mmQrCache=new Map();
-async function mmQr(text){
+// The address as a code to scan: drawn with the coin in the middle, or a plain one when that can't be made. It holds the address and nothing else.
+async function mmQr(e){
   try{
     if(_qrLib===undefined){try{_qrLib=require("qrcode");}catch{_qrLib=null;}}
-    if(!_qrLib)return null;
-    if(_mmQrCache.has(text))return _mmQrCache.get(text);
-    const buf=await _qrLib.toBuffer(String(text),{type:"png",margin:1,width:480,errorCorrectionLevel:"M"});
-    if(_mmQrCache.size>200)_mmQrCache.clear();
-    _mmQrCache.set(text,buf);
-    return buf;
+    if(!_qrLib||!e||!e.address)return null;
+    const k=`${e.address}|${mmEmoKey(e)}`,hit=_mmQrCache.get(k);if(hit)return hit;
+    const m=_qrLib.create(String(e.address),{errorCorrectionLevel:"Q"}).modules;let bits="";for(let r=0;r<m.size;r++)for(let c=0;c<m.size;c++)bits+=m.get(r,c)?"1":"0";
+    const buf=await art("qr",{n:m.size,bits,coin:e.coin,file:MM_LOGO_SET.has(mmEmoKey(e))?mmEmoKey(e):null},{ms:3000})||await _qrLib.toBuffer(String(e.address),{type:"png",margin:2,width:480,errorCorrectionLevel:"M"});
+    v2Put(_mmQrCache,k,buf,200);return buf;
   }catch{return null;}
 }
 function mmFlowCardEmbed(e,note,qr){
@@ -6098,20 +6147,17 @@ function mmCardRows(e){
 const MM_CARD_RETRY_MS=800,MM_CARD_REPOST_MS=10*60*1000,_mmCardRepost=new Map();
 async function mmPostCard(channel,e,opts){
   opts=opts||{};
-  const wait=!!(e.flow&&e.state==="await"&&e.address);
-  const pic=wait?await mmDepositPng(e):null,qr=wait&&!pic?await mmQr(e.address):null;      // v63: the deposit picture (QR, logo, amount, network, address); without it the small QR as before
-  const emb=mmCardEmbed(e,opts.note,!!qr);if(pic)emb.setImage("attachment://mm-deposit.png");
+  const wait=!!(e.flow&&e.state==="await"&&e.address),qr=wait?await mmQr(e):null;      // v75: the code to scan stands beside the amount (a tap makes it big)
+  const emb=mmCardEmbed(e,opts.note,!!qr);
   const payload={embeds:[emb],components:mmCardRows(e)};
-  if(pic)payload.files=[new AttachmentBuilder(pic,{name:"mm-deposit.png"})];
-  else if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
+  if(qr)payload.files=[new AttachmentBuilder(qr,{name:"qr.png"})];
   const ping=(opts.ping||[]).filter(Boolean);                                       // (v60: a deal that waits for a new exchanger has no receiver to ping)
   if(ping.length){payload.content=ping.map(u=>`<@${u}>`).join(" ");payload.allowedMentions={users:ping};}
-  if(e.state==="funded"&&mmPaySafe(e))payCardDrop(channel).catch(()=>{});      // v71
   const found=e.cardId?await mmCardOf(channel,e.cardId):null,old=found||null;       // (v31: null = the card is gone · undefined = Discord could not be asked just now)
   if(found===undefined&&!opts.fresh)return null;                                    // v31: no second card is posted next to one that may be there. The next update tries again.
   if(opts.edit&&!old)return null;                                                   // v31: an update that must never become a new message (the amount worked out again)
   if(old&&!opts.fresh){
-    const ed=()=>old.edit(e.flow?{...payload,attachments:[]}:payload).then(()=>true).catch(()=>false);      // (a card from the flow carries its picture or QR only while it waits for the payment)
+    const ed=()=>old.edit(e.flow?{...payload,attachments:[]}:payload).then(()=>liveAdopt(channel,old,e)).then(()=>true).catch(()=>false);      // (a card from the flow carries its picture or QR only while it waits for the payment)
     if(await ed())return old;
     if(opts.edit)return null;
     await new Promise(r=>setTimeout(r,MM_CARD_RETRY_MS));
@@ -6120,13 +6166,14 @@ async function mmPostCard(channel,e,opts){
     if(Date.now()-last<MM_CARD_REPOST_MS){console.warn(`[mm] card of ${e.id} could not be edited, not posting another one yet`);return null;}
     _mmCardRepost.set(e.id,Date.now());
   }
-  if(old&&opts.drop&&e.flow>=4)await old.delete().catch(()=>{});      // v20: the old card goes away (fewer cards in the chat)
-  else if(old){                                                         // the old card loses its buttons; opts.freeze = [title, text] also turns it into a short line of what it was (an address and a QR must not stay behind as if the card were open)
+  const drop=!!(old&&opts.drop&&e.flow>=4);                           // v20: the old card goes away (fewer cards in the chat) · v75: after the new one is there
+  if(old&&!drop){                                                         // the old card loses its buttons; opts.freeze = [title, text] also turns it into a short line of what it was (an address and a QR must not stay behind as if the card were open)
     const gone=opts.freeze?{content:null,embeds:[mmEmb(e,"mute",opts.freeze[0]).setDescription(opts.freeze[1]).setFooter(kFoot(`${e.id}`))],components:[],attachments:[]}:{components:[]};
     await old.edit(gone).catch(()=>{});
   }
-  const sent=await channel.send(payload).catch(err=>{console.error("[mm] card send failed:",err.message);return null;});
-  if(sent){e.cardId=sent.id;await mmUpdate(e.id,x=>{x.cardId=sent.id;}).catch(()=>{});}
+  const sent=await mmSend(channel,payload,"deal card");
+  if(sent&&drop)await old.delete().catch(()=>{});
+  if(sent){e.cardId=sent.id;await mmUpdate(e.id,x=>{x.cardId=sent.id;}).catch(()=>{});if(!e.kind)await liveSet(channel,sent,"deal");}
   return sent;
 }
 
@@ -6215,10 +6262,10 @@ function mmReleaseAskPayload(e,left,n){
   const tag=e.payout?mmAddrTag(e.payout):"-",v4=e.flow>=4;
   if(e.flow>=5){
     const p=mmPaySafe(e),shot=payShotUrl(e);
-    const emb=mmEmb(e,"warn","Confirm Release").setDescription([kHero(mmMoney(e,e.gotRaw)),`Goes to ${mmP(e,e.recipientId)}. Release only if ${mmPayLine(e)} is in **your own account**.`,
+    const emb=mmEmb(e,"warn","Confirm Release").setThumbnail(null).setDescription([kHero(mmMoney(e,e.gotRaw)),`This goes to ${mmP(e,e.recipientId)}. **It can't be undone.**`,
       ...(e.fiatSent?[]:[`**<@${e.recipientId}> hasn't said that they paid yet.**`]),      // v73: a release before the payment was even marked as sent is what every rushed seller regrets
       ...(e.recipientId&&isSuspended(e.recipientId)?[`**<@${e.recipientId}> is frozen by ${BOSS} right now.** Ask ${BOSS} before you release.`]:[]),      // v73
-      ...(p?[`You also confirm:\n${paySafeSteps(p,`<@${e.recipientId}>`,shot,true)}`,PAY_SAFE_WARN]:[]),kNote(`This can't be undone.${e.contract?"":" The network fee comes out of the amount."}`)].join("\n\n"));
+      ...(p?[`You confirm that ${mmPayLine(e)} is there:\n${paySafeSteps(p,`<@${e.recipientId}>`,shot,true,e.depositorId===e.exchangerId?`<@${e.recipientId}>`:null)}`,PAY_SAFE_WARN]:[`Release only if ${mmPayLine(e)} is in **your own account**.`]),...(e.contract?[]:[kSmall("The network fee comes out of the amount.")])].join("\n"));
     return {embeds:[emb],components:[new ActionRowBuilder().addComponents(left>0?kBtn("mm_wait",`Confirm Release (${left})`,ButtonStyle.Success).setDisabled(true):kBtn(`mm_go__release__${e.id}__${tag}__${n||"x"}`,"Confirm Release",ButtonStyle.Success),kBtn("mm_back","Cancel",ButtonStyle.Secondary))]};
   }
   const lines=v4?["**Check and make sure you got the payment.**",`Once you did, you're safe to release **${mmAmt(e,e.gotRaw)}  (${fmtUSD(e.usd)})** to <@${e.recipientId}>. This cannot be undone.`,...(e.contract?[]:[kNote("The network fee comes out of the amount.")])]
@@ -6245,9 +6292,8 @@ const MM_PROMPT_REPOST_MS=60*1000;
 const mmNeedsPrompt=t=>!t.mmRequired;                               // a claim that REQUIRED the middleman was already confirmed by both sides at the claim
 function mmPromptPayload(t,state){
   const a=t.mmAsk||{ok:{}},ok=a.ok||{};
-  const emb=mmKE(state==="start"?"ok":"brand").setTitle(state==="start"?"Middleman Confirmed":"Use The Middleman?")
-    .setDescription([kHero(mmHero5(dealOf(t).hero)),state==="start"?"It starts below.":"The bot holds the crypto until you're both done, so nobody has to go first.",kNote(mmWaitNote(ok,[t.userId,t.claimedBy]))].join("\n\n"))
-    .setFooter(kFoot("Built-in server middleman bot"));
+  const emb=strip(mmKE(state==="start"?"ok":"brand").setTitle(state==="start"?"Middleman Confirmed":"Use The Middleman?")
+    .setDescription(state==="start"?"It starts now.":["The bot holds the crypto until you're both done, so **nobody goes first**. It's free.",kSmall(mmWaitNote(ok,[t.userId,t.claimedBy]))].join("\n")),"ask");
   return {embeds:[emb],components:state?[]:[new ActionRowBuilder().addComponents(kBtn("mm_ok","Confirm",ButtonStyle.Success),kBtn("mm_no","No Thanks",ButtonStyle.Secondary))]};
 }
 // Posts the question (once; asking again within a minute does nothing, and later it comes back down as a fresh message)
@@ -6258,16 +6304,22 @@ async function mmPrompt(ch,ticket,by){
   const t=mmSaveTicket(ch.id,x=>{x.mmAsk={ok,by:(a&&a.by)||by||null,at:(a&&a.at)||Date.now(),shownAt:Date.now()};})||ticket;
   const need=[t.userId,t.claimedBy].filter(u=>u&&!ok[u]);
   const sent=await mmSend(ch,{content:need.map(u=>`<@${u}>`).join(" ")||undefined,...mmPromptPayload(t),allowedMentions:{users:need}},"middleman question");
-  if(sent)mmSaveTicket(ch.id,x=>{if(x.mmAsk)x.mmAsk.msgId=sent.id;});
-  if(old&&sent)await old.edit({components:[]}).catch(()=>{});       // only the newest question can be answered
+  if(sent){mmSaveTicket(ch.id,x=>{if(x.mmAsk)x.mmAsk.msgId=sent.id;});await liveSet(ch,sent,"ask");}
+  if(old&&sent)await old.delete().catch(()=>{});                    // only the newest question can be answered
   return sent?{kind:"asked"}:{kind:"failed",why:"the question could not be posted"};      // (v29: it used to say "asked" even when nothing was posted)
+}
+// v75: whoever asks for the middleman has said yes with it (the button, "$mm", "we need mm"), so only the other one still has to. True when both have.
+function mmAskYes(ch,t,by){
+  if(by!==t.userId&&by!==t.claimedBy)return false;
+  const x=mmSaveTicket(ch.id,y=>{y.mmAsk={...(y.mmAsk||{by,at:Date.now()}),ok:{...((y.mmAsk||{}).ok||{}),[by]:Date.now()}};if(y.mmAsk.ok[y.userId]&&y.mmAsk.ok[y.claimedBy])y.mmAsk.starting=true;});
+  return !!(x&&x.mmAsk&&x.mmAsk.starting);
 }
 // Starts the deal now (a required middleman) or asks first. Returns what happened.
 async function mmBeginRaw(ch,ticket,by,tok){
   const cur=ticket.mmId?await mmGet(ticket.mmId):null;
   if(cur&&(!MM_TERMINAL.has(cur.state)||cur.state==="released"))return mmOpen(ch,ticket,{by});      // a deal is running (its card comes back down) or finished (reported)
   if(ticket.mmFlow&&MM_FLOW_ON)return mmFlowStart(ch,ticket,by,tok);                               // the setup is running: its card comes back down (v29: or it is started over when it is stale or its card can't be put back)
-  if(mmNeedsPrompt(ticket))return mmPrompt(ch,ticket,by);                                          // none, or a cancelled / refunded one: a new deal needs both sides to say yes again
+  if(mmNeedsPrompt(ticket)&&!mmAskYes(ch,ticket,by))return mmPrompt(ch,ticket,by);                                          // none, or a cancelled / refunded one: a new deal needs both sides to say yes again
   return mmStartDeal(ch,ticket,by,tok);                                                            // (a required middleman was confirmed by both sides at the claim)
 }
 const mmBegin=(ch,ticket,by,src)=>mmStartSafe(ch,ticket,by,src||"begin",{begin:true});
@@ -6860,16 +6912,17 @@ async function mmAnnounceDone(e){
   if(e.flow>=5&&!refund&&_mmMeta.alertUsd>0&&(e.usd||0)>=_mmMeta.alertUsd)for(const o of CONFIG.OWNER_IDS)mmDm(o,{embeds:[mmEmb(e,"warn","Large Release").setDescription(`${kHero(`${mmMoney(e,sent)} released`)}\n\nIn ${ch?`<#${ch.id}>`:"a ticket"}. This is above your **${fmtUSD(_mmMeta.alertUsd)}** alert.`)]});
   if(!ch)return;
   const v4=e.flow>=4&&!refund;
-  if(v4){const oc=e.cardId?await ch.messages.fetch(e.cardId).catch(()=>null):null;if(oc)await oc.delete().catch(()=>{});}      // v20: one short receipt instead of the card and a long receipt
-  else if(!(refund&&e.flow>=5))await mmRefreshCard(ch,e);
+  if(!v4&&!(refund&&e.flow>=5))await mmRefreshCard(ch,e);
   if(refund&&e.flow>=5){                                               // v25: a refund is announced by ONE "Funds Refunded" card at the bottom, pinging only the person it went back to. Never a release card, never a ping for the receiver.
-    await mmPostCard(ch,e,{fresh:true,drop:true,ping:[e.depositorId]}).catch(()=>{});
+    const _rt=mmTicketOf(ch.id),_ask=!!(_rt&&_rt.status==="open"&&_rt.claimedBy&&_rt.mmId===e.id&&!_rt.reported);      // (v75: the client is called too when the question of what to do next is theirs)
+    await mmPostCard(ch,e,{fresh:true,drop:true,ping:[...new Set([e.depositorId,_ask?_rt.userId:null].filter(Boolean))]}).catch(()=>{});
     log(ch.guild,`MM REFUND: #${ch.name} | ${e.id} | ${mmAmt(e,sent)} -> ${o.to} | ${o.txid||"by hand"}`);
     await afterOffer(ch,e);                                            // v48: Continue Ticket or Close Now
     return;
   }
   const both=`<@${e.depositorId}> <@${e.recipientId}>`;
   const rsent=await ch.send(v4?{content:both,...mmReceiptV4(e),allowedMentions:{users:[e.depositorId,e.recipientId]}}:{content:both,embeds:[receipt],allowedMentions:{users:[e.depositorId,e.recipientId]}}).catch(()=>null);
+  if(v4&&rsent){const oc=e.cardId?await ch.messages.fetch(e.cardId).catch(()=>null):null;if(oc)await oc.delete().catch(()=>{});await liveSet(ch,rsent,"done");}      // v20: one short receipt instead of the card and a long receipt (v75: it is there before the card goes, and it is the live card)
   log(ch.guild,`MM ${refund?"REFUND":"RELEASE"}: #${ch.name} | ${e.id} | ${mmAmt(e,sent)} -> ${o.to} | ${o.txid||"by hand"}`);
   if(refund)await afterOffer(ch,e);                                    // v48
   if(!refund){
@@ -8147,7 +8200,7 @@ const mmStuckSince=(ck,name)=>{const r=_mmRoute.get(ck),x=r&&r.reads.find(y=>y.l
 function mmProofLine(e){
   if(!e.address||!e.chain||!e.gotRaw||(e.txs||[]).some(t=>t&&t.hand))return null;
   const p=e.proof;
-  return [kNote(`${p&&p.yes.length>=2?`${p.yes.length} separate servers show the money  ·  `:""}[see the wallet](${mmWalletUrl(e.chain,e.address,e.contract)})`),p?mmStuckNote(e.chain,p.old):null].filter(Boolean).join("\n");
+  return [kSmall(`${p&&p.yes.length>=2?`${p.yes.length} separate servers show the money  ·  `:""}[see the wallet](${mmWalletUrl(e.chain,e.address,e.contract)})`),p?mmStuckNote(e.chain,p.old):null].filter(Boolean).join("\n");
 }
 function mmProofPayload(e,p){
   const ck=e.chain,ok=mmProven(p),names=l=>l.map(n=>`\`${n}\``).join("  "),B=[],sites=mmSites(ck);
@@ -9840,7 +9893,7 @@ async function mmRoute(interaction,cid){
       }
       await interaction.deferReply({flags:64});
       const r=await mmBegin(ch,t,uid,"Use Middleman button");
-      return mmReply(interaction,r.kind==="owner"?"J will middleman this one. He has been alerted.":r.kind==="done"?"The middleman already released the funds for this exchange.":r.kind==="asked"||r.kind==="waiting"?"I asked you both in the ticket. The middleman starts as soon as you both press **Confirm**.":r.kind==="flow"||r.kind==="shown"?"The middleman setup is in the ticket. Choose the coin there.":"The middleman card is in the ticket.");
+      return mmReply(interaction,r.kind==="owner"?"J will middleman this one. He has been alerted.":r.kind==="done"?"The middleman already released the funds for this exchange.":r.kind==="asked"||r.kind==="waiting"?uid===t.userId||uid===t.claimedBy?`<@${uid===t.userId?t.claimedBy:t.userId}> was asked. The middleman starts when they press **Confirm**.`:"I asked you both in the ticket. The middleman starts as soon as you both press **Confirm**.":r.kind==="flow"||r.kind==="shown"?"The middleman setup is in the ticket. Choose the coin there.":"The middleman card is in the ticket.");
     }
     const a=t.mmAsk;
     if(!a||(a.msgId&&interaction.message&&a.msgId!==interaction.message.id)){
@@ -9850,8 +9903,11 @@ async function mmRoute(interaction,cid){
     if(head==="mm_no"){
       need(!t.mmRequired,"A middleman is required on this ticket, so it can't be turned down.");
       mmSaveTicket(ch.id,x=>{delete x.mmAsk;});
-      if(interaction.message)await mmTrackMsg(ch.id,interaction.message.id,MM_TMP_LONG_MS).catch(()=>{});
-      return interaction.update({content:null,embeds:[mmKE("mute").setTitle("No Middleman").setDescription(`<@${uid}> said no. Type \`$mm\` to ask again.`).setFooter(kFoot("Built-in server middleman bot"))],components:[]}).catch(()=>{});
+      await interaction.deferUpdate().catch(()=>{});
+      const back=await turnPost(ch,{note:`<@${uid}> doesn't want the middleman.`});      // v75: back to who sends first
+      if(back){if(interaction.message&&interaction.message.id!==back.id)await interaction.message.delete().catch(()=>{});}
+      else await interaction.editReply({content:null,embeds:[strip(mmKE("mute").setTitle("No Middleman").setDescription(`<@${uid}> said no. Type \`$mm\` to ask again.`),"off")],components:[]}).catch(()=>{});
+      return;
     }
     const sides=(uid===t.userId||uid===t.claimedBy)?[...(uid===t.userId?[t.userId]:[]),...(uid===t.claimedBy?[t.claimedBy]:[])]:[t.userId,t.claimedBy];     // an owner who is neither side answers for both
     if(head==="mm_ok"&&owner&&!(uid===t.userId||uid===t.claimedBy)&&!interaction._mmOwnerOk)           // v25: the owner check comes first
@@ -9860,8 +9916,7 @@ async function mmRoute(interaction,cid){
     const t2=mmSaveTicket(ch.id,x=>{const k=x.mmAsk;if(!k)return;k.ok=k.ok||{};for(const s of sides)k.ok[s]=Date.now();if(k.ok[x.userId]&&k.ok[x.claimedBy]&&!k.starting){k.starting=true;both=true;}});
     need(t2&&t2.mmAsk,"That question is out of date, so nothing changed. Type `$mm` to ask again.");
     if(!both)return interaction.update({...mmPromptPayload(t2)}).catch(()=>{});
-    await interaction.update({content:null,...mmPromptPayload(t2,"start")}).catch(()=>{});
-    if(interaction.message)await mmTrackMsg(ch.id,interaction.message.id,MM_TMP_MS).catch(()=>{});
+    await interaction.update({content:null,...mmPromptPayload(t2,"start")}).catch(()=>{});      // (the middleman's first card takes its place)
     await mmStartSafe(ch,t2,uid,"both confirmed");                    // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
     log(interaction.guild,`MM CONFIRMED BY BOTH: #${ch.name} | client <@${t2.userId}> | exchanger <@${t2.claimedBy}>`);
     return;
@@ -9896,6 +9951,14 @@ async function mmRoute(interaction,cid){
     if(ch&&x.fiatSent&&x.fiatSent.by===uid)await mmPostCard(ch,x,{fresh:true,drop:true,ping:[x.depositorId]});
     return;
   }
+  if(head==="mm_got"){                                               // v75: the receiver says it arrived: the ticket is done now, not in ten minutes
+    need(e.state==="released"&&!e.autoDone&&!e.helpAt,"This one is already closed out. Nothing changed.");
+    need(isRec||owner,`Only <@${e.recipientId}> can say that it arrived. Problem? Press **Get Help**.`);
+    await interaction.deferUpdate().catch(()=>{});
+    await mmUpdate(id,y=>{if(y.state==="released"&&!y.autoDone&&!y.helpAt){y.autoAt=Date.now()-1;mmNote(y,"the receiver says it arrived",uid);}});
+    await mmAutoComplete(id);await mmAutoQueue(id,0).catch(()=>{});
+    return;
+  }
   if(head==="mm_rhelp"){                                             // v20: a problem after the release: the ticket is not marked complete by itself
     need(e.state==="released"&&!e.autoDone,"This one is already closed out. Type `$mm help` if you still need J.");
     await interaction.deferUpdate().catch(()=>{});
@@ -9909,7 +9972,7 @@ async function mmRoute(interaction,cid){
     return;
   }
   if(head==="mm_menu"){
-    if(e.flow>=5&&e.state==="funded"&&!e.dispute)return interaction.reply({...mmPauseAsk(e),flags:64});
+    if(e.flow>=5&&e.state==="funded"&&!e.dispute)return interaction.reply({...mmPauseAsk(e,uid),flags:64});
     return interaction.reply({...mmMenuPayload(e,{isDep,isRec,owner}),flags:64});
   }
   if(head==="mm_hf"){
@@ -11048,6 +11111,76 @@ function parseExchangerLimit(member){
   }
   return null;
 }
+// ── v75: the go-first limit is J's to give ──
+// The limit stands in an exchanger's name, and they write their name themselves. Raising it used to work at once, and with it a big ticket needed no middleman any more (also for somebody who
+// got into an exchanger's account). Now a higher limit counts only after an owner approved it, with one tap in the DMs; until then the old one counts. Lower counts at once, "Use MM Always" too,
+// and an owner who changes the name himself approves it that way. The limits of the day this started are approved as they are.
+//   state.exLimits = {uid: {a: the highest approved amount, by, at}} · state.exLimitAsk = {uid: {a, at, no}} what was asked (no: an owner kept the old one)
+function limitOf(member){
+  const shown=parseExchangerLimit(member);if(!member||!state.exLimits||!shown||shown.mm||isOwner(member.id,member))return shown;
+  const ok=Number((state.exLimits[member.id]||{}).a)||0;
+  return shown.amount<=ok+0.005?shown:{mm:false,amount:ok,shown:shown.amount,wait:true};
+}
+const limWord=a=>a>0?_money(a):"none";
+// Who changed this member's name, when it was somebody else (Discord's own record of it)
+async function nickBy(member){
+  try{
+    const a=await member.guild.fetchAuditLogs({type:24,limit:8}),x=[...a.entries.values()].find(y=>y&&y.target&&y.target.id===member.id&&Date.now()-(y.createdTimestamp||0)<2*60*1000&&(y.changes||[]).some(c=>c&&c.key==="nick"));
+    return x?((x.executor&&x.executor.id)||x.executorId||null):null;
+  }catch{return null;}
+}
+function limitSet(uid,a,by){state.exLimits=state.exLimits||{};state.exLimits[uid]={a:Number(a)||0,by:by||null,at:Date.now()};if(state.exLimitAsk)delete state.exLimitAsk[uid];}
+// An exchanger's name shows more than was approved: the owners are asked, once per amount
+async function limitAsk(member,how){
+  const l=limitOf(member);if(!l||!l.wait||!isExchanger(member))return null;
+  const uid=member.id,had=(state.exLimitAsk||{})[uid];if(had&&Math.abs(had.a-l.shown)<0.005)return null;
+  state.exLimitAsk={...(state.exLimitAsk||{}),[uid]:{a:l.shown,at:Date.now()}};
+  const by=how==="name"?await nickBy(member):null;
+  if(by&&by!==uid&&(PERMANENT_OWNER_IDS.includes(by)||CONFIG.OWNER_IDS.includes(by))){limitSet(uid,l.shown,by);log(member.guild,`LIMIT: <@${uid}> ${limWord(l.amount)} -> ${limWord(l.shown)} | set by <@${by}> in the name`);return "set";}
+  const r=exchangerRecord(uid),rows=[new ActionRowBuilder().addComponents(kBtn(`btn_lim__ok__${uid}__${l.shown}`,`Approve ${_money(l.shown)}`,ButtonStyle.Success),kBtn(`btn_lim__no__${uid}__${l.shown}`,l.amount>0?`Keep ${_money(l.amount)}`:"Don't Approve",ButtonStyle.Secondary))];
+  mmAlertOwners({embeds:[kEmbed("Security","warn").setTitle("New Go-First Limit?").setDescription([`<@${uid}> ${l.amount>0?`raised their limit from **${_money(l.amount)}** to **${_money(l.shown)}**`:`wrote a limit of **${_money(l.shown)}** in their name`}${by&&by!==uid?` (<@${by}> changed the name)`:""}.`,
+    `${l.amount>0?`Until you approve it, **${_money(l.amount)}** counts`:"Until you approve it, they have none"}: anything above uses the middleman.`,kSmall(r.n?`${nExchanges(r.n)}, ${formatVolumeShort(r.vol)} handled.`:"No completed exchange yet.")].join("\n"))],components:rows});
+  log(member.guild,`LIMIT ASKED: <@${uid}> ${limWord(l.amount)} -> ${limWord(l.shown)}${by?` | name changed by <@${by}>`:""}`);
+  return "asked";
+}
+// The first time: what everybody has in their name today is fine
+async function limitStart(guild){
+  if(!guild||!guild.members||!_keepOn)return null;
+  if(guild.memberCount&&guild.members.cache.size<guild.memberCount*0.9&&typeof guild.members.fetch==="function")await guild.members.fetch().catch(()=>null);      // (everybody, once)
+  const all=[...guild.members.cache.values()].filter(m=>m&&m.user&&!m.user.bot&&isExchanger(m)&&!isOwner(m.id,m));
+  if(!state.exLimits){
+    if(!all.length)return null;                                       // (the member list isn't there yet: tried again later)
+    state.exLimits={};for(const m of all){const l=parseExchangerLimit(m);if(l&&l.amount>0)state.exLimits[m.id]={a:l.amount,by:null,at:Date.now()};}
+    console.log(`[limits] approved as they are: ${Object.entries(state.exLimits).map(([id,x])=>`${id} ${x.a}`).join(", ")||"none"}`);return "first";
+  }
+  let n=0;for(const m of all)if(await limitAsk(m,"start")==="asked")n++;      // (a name that was changed while the bot was off)
+  return n;
+}
+async function limitButton(interaction){
+  const [,act,uid,raw]=String(interaction.customId).split("__"),amt=Number(raw)||0,guild=client.guilds.cache.get(CONFIG.GUILD_ID)||interaction.guild||client.guilds.cache.first();
+  const me=guild?await guild.members.fetch(interaction.user.id).catch(()=>null):null;if(!isOwner(interaction.user.id,me))return interaction.reply({content:"Owners only.",flags:64});
+  await interaction.deferUpdate().catch(()=>{});
+  const ok=Number(((state.exLimits||{})[uid]||{}).a)||0,who=interaction.user.username||interaction.user.id,end=text=>interaction.editReply({embeds:[kEmbed("Security",act==="ok"?"ok":"mute").setTitle("Go-First Limit").setDescription(text)],components:[]}).catch(()=>{});
+  if(act==="ok"){
+    if(ok>=amt-0.005)return end(`<@${uid}> already has **${_money(ok)}**.`);
+    limitSet(uid,amt,interaction.user.id);log(guild,`LIMIT: <@${uid}> ${limWord(ok)} -> ${limWord(amt)} | approved by ${who}`);
+    client.users.fetch(uid).then(u=>u.send({content:`Your go-first limit is **${_money(amt)}** now. It counts from your next claim.`})).catch(()=>{});
+    return end(`<@${uid}> goes first up to **${_money(amt)}** now. Approved by ${who}.`);
+  }
+  state.exLimitAsk={...(state.exLimitAsk||{}),[uid]:{a:amt,at:Date.now(),no:true}};log(guild,`LIMIT KEPT: <@${uid}> ${limWord(ok)} (wanted ${limWord(amt)}) | by ${who}`);
+  client.users.fetch(uid).then(u=>u.send({content:`${BOSS} kept your go-first limit at **${ok>0?_money(ok):"none"}**. Please change your name back, so clients don't see **${_money(amt)}** there.`})).catch(()=>{});
+  return end(`<@${uid}> stays at **${ok>0?_money(ok):"no limit"}**. Decided by ${who}.`);
+}
+// $limit @exchanger [amount | none] (owners): look at it or set it
+async function limitCommand(message){
+  const m=/^\$limit\s+<@!?(\d+)>(?:\s+\$?([\d,]+(?:\.\d+)?|none|0))?\s*$/i.exec(String(message.content||"").trim());if(!m||!message.guild||!isOwner(message.author.id,message.member))return false;
+  const mem=await message.guild.members.fetch(m[1]).catch(()=>null),now=Number(((state.exLimits||{})[m[1]]||{}).a)||0;let text;
+  if(m[2]){const a=/^none$/i.test(m[2])?0:parseFloat(m[2].replace(/,/g,""))||0;limitSet(m[1],a,message.author.id);log(message.guild,`LIMIT: <@${m[1]}> ${limWord(now)} -> ${limWord(a)} | set by ${message.author.tag}`);text=a>0?`<@${m[1]}> may go first up to **${_money(a)}**. Their name has to say it too (**Up To ${_money(a)}**).`:`<@${m[1]}> has no go-first limit now: every ticket of theirs uses the middleman.`;}
+  else{const l=mem?limitOf(mem):null;text=`<@${m[1]}>: approved **${now>0?_money(now):"none"}**, the name says **${!l?"nothing":l.mm?"Use MM Always":_money(l.shown||l.amount)}**. To change it: \`$limit @exchanger 500\`, or \`none\`.`;}
+  message.delete().catch(()=>{});
+  if(!await message.author.send({content:text}).then(()=>true).catch(()=>false)){const n=await message.channel.send({content:text,allowedMentions:{parse:[]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),8000);}
+  return true;
+}
 function describeLimit(lim){      // v33: plain words, no bold (the claim card keeps its one bold line for the thing to do)
   if(lim&&lim.mm)return {limitText:"Use MM Always",rule:`They always use the middleman, so nobody goes first.`};
   if(lim)return {limitText:_money(lim.amount),rule:`They go first up to ${_money(lim.amount)}.`};
@@ -11089,7 +11222,7 @@ function mmGate({userId,owner,chId,tickets,guild,lim,amt,forced}){
   if(owner)return {needs:false};
   if(lim&&lim.mm)return {needs:true,reason:"This exchanger always uses a middleman.",warn:"Your name says **Use MM Always**."};
   if(!lim){
-    if(MM_STRICT&&amt>0)return {needs:true,reason:"This exchanger has no go-first limit listed, so a middleman is required.",warn:"Your name has no go-first limit, so this ticket uses the middleman. Put your limit in your name (for example **Up To $50**) to go first up to it."};
+    if(MM_STRICT&&amt>0)return {needs:true,reason:"This exchanger has no go-first limit listed, so a middleman is required.",warn:"Your name has no go-first limit, so this ticket uses the middleman. Put your limit in your name (for example **Up To $50**), and it counts as soon as J approved it."};
     return {needs:false};
   }
   if(amt>lim.amount+0.005)return {needs:true,reason:`This exchange is above their **${_money(lim.amount)}** go-first limit.`,warn:`This ticket (**${_money(amt)}**) is above your **${_money(lim.amount)}** limit.`};
@@ -11103,7 +11236,7 @@ function mmGate({userId,owner,chId,tickets,guild,lim,amt,forced}){
 
 // ---- One panel message; its buttons always follow the ticket's real state ----
 // Green = go ahead · red = report a problem (Flag Ticket is the only red button on a ticket, so it is easy to find in a hurry) · grey = everything else.
-function closeButton(){return kBtn("btn_close","Close Ticket",ButtonStyle.Secondary);}
+function closeButton(){return kBtn("btn_close","Close",ButtonStyle.Secondary);}      // v75: "Close": three buttons fit one line on a phone
 // Why a ticket can't take another payment method (null = it can). Only ordinary payment methods, only while nobody has claimed it, only up to the limit.
 function addMethodBlock(t){
   if(!t||(t.status&&t.status!=="open"))return "This ticket is no longer open.";
@@ -11129,32 +11262,44 @@ function completionRow(t){
   return new ActionRowBuilder().addComponents(kBtn("btn_confirmdone","Confirm Completion",ButtonStyle.Success),...(payAtCompletion(t)?[kBtn("btn_payshot",t.payShot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary)]:[]),issueButton("Report Issue"));
 }
 function hopButton(){return kBtn("btn_hopin","Hop In",ButtonStyle.Primary);}
+// v75: the first card keeps what is always there (flag it, close it). What to do NOW is on the live card, so Mark Complete lives there. (A ticket from before v75 has no live card: it keeps the button here.)
 function panelRow(ticket){
   if(ticket.status&&ticket.status!=="open")return null;           // finished: no buttons
   if(!ticket.claimedBy)return claimRow(ticket);                          // waiting for an exchanger
   const close=closeButton();
   if(ticket.reported)return new ActionRowBuilder().addComponents(close);                       // frozen, waiting on an owner
-  const hop=ticket.openToAll?[hopButton()]:[];                      // opened to all exchangers ($all): anyone can join
-  if(ticket.mmPending||ticket.completionPending)return new ActionRowBuilder().addComponents(flagButton(),...hop,close);   // waiting on the client
-  const done=kBtn("btn_done","Mark Complete",ButtonStyle.Success);
-  return new ActionRowBuilder().addComponents(done,flagButton(),...hop,close);
+  const hop=ticket.openToAll?[hopButton()]:[],busy=ticket.mmPending||ticket.completionPending||ticket.live||ticket.mmFlow||ticket.mmId;       // opened to all exchangers ($all): anyone can join
+  return new ActionRowBuilder().addComponents(...(busy?[]:[doneButton()]),flagButton(),...hop,close);
 }
+const doneButton=()=>kBtn("btn_done","Mark Complete",ButtonStyle.Success);
+// Every button of a message, wherever it sits (a panel holds its buttons inside)
+function msgButtons(m){const out=[];try{v2Walk((m&&m.components)||[],c=>{const j=c&&typeof c.toJSON==="function"?c.toJSON():c,id=(j&&j.custom_id)||(c&&c.customId);if(id)out.push(id);});}catch{}return out;}
 async function findPanelMessage(channel,ticket){
   if(ticket.panelMessageId){const m=await channel.messages.fetch(ticket.panelMessageId).catch(()=>null);if(m)return m;}
   // Older tickets don't have the id saved: find the bot's panel (it carries Claim or Mark Complete)
   const recent=await channel.messages.fetch({limit:50}).catch(()=>null);
   if(!recent)return null;
   const IDS=new Set(["btn_claim","btn_done","btn_hopin"]);
-  const m=recent.find(x=>x.author&&client.user&&x.author.id===client.user.id&&(x.components||[]).some(r=>(r.components||[]).some(c=>IDS.has(c.customId))));
+  const m=recent.find(x=>x.author&&client.user&&x.author.id===client.user.id&&msgButtons(x).some(id=>IDS.has(id)));
   if(m)ticket.panelMessageId=m.id;
   return m||null;
 }
-async function refreshPanel(channel,ticket,opts){
-  try{
-    const msg=await findPanelMessage(channel,ticket);
-    if(msg){const row=panelRow(ticket);await msg.edit({components:row?[row]:[]});}
-  }catch(e){console.error("[panel] refresh failed:",e.message);}
-  if(!(opts&&opts.card===false))await refreshTicketCard(channel,ticket);        // the card's status row follows the ticket (best effort, like the buttons)
+// The first card follows the ticket: who has it, where it stands, which buttons it needs. Asked again while it is being drawn: drawn once more after that, never twice at the same time.
+const _headRun=new Map(),_headSeen=new Map();
+async function refreshPanel(channel,_ticket,_opts){
+  if(!channel)return;
+  const cur=_headRun.get(channel.id);if(cur){cur.again=true;return cur.p;}
+  const run={again:false};_headRun.set(channel.id,run);
+  run.p=(async()=>{try{do{run.again=false;await headDraw(channel);}while(run.again);}catch(e){console.error("[panel] refresh failed:",e.message);}finally{_headRun.delete(channel.id);}})();
+  return run.p;
+}
+async function headDraw(channel){
+  const t=mmTicketOf(channel.id);if(!t)return;
+  const msg=await findPanelMessage(channel,t);if(!msg)return;
+  const h=await headPayload(channel.guild,t),key=JSON.stringify([h.key,h.embeds.map(e=>e.toJSON()),h.components.map(c=>c.toJSON())]);
+  if(_headSeen.get(msg.id)===key)return;                              // nothing on it changed
+  const {key:_k,...p}=h;await msg.edit({content:null,...p,attachments:[]});
+  v2Put(_headSeen,msg.id,key,600);
 }
 // Strips the buttons off any confirmation message that is no longer relevant
 async function clearConfirmButtons(channel,ticket){
@@ -11186,11 +11331,13 @@ const mmPaySafe=e=>e&&!e.c2c&&!e.kind&&e.depositorId&&e.recipientId?paySafeOf(e.
 const payTicketSafe=t=>{const m=t&&(t.direction==="receive"||t.direction==="send")?ticketMethods(t).find(x=>PAY_SAFE[x]):null;return m?PAY_SAFE[m]:null;};
 const payPeople=t=>t.direction==="receive"?{payee:t.userId,payer:t.claimedBy}:{payee:t.claimedBy,payer:t.userId};
 const payShotUrl=(x,g,c)=>x&&x.payShot?`https://discord.com/channels/${g||x.guildId||"@me"}/${c||x.channelId}/${x.payShot.m}`:null;
-const paySafeSteps=(p,ex,shot,last)=>[
-  "1. Sent as **Friends and Family**",
-  `2. Paid from their **${p.name} balance**, not a card or a bank`,
-  shot?`3. [The screenshot](${shot}) from ${ex} shows both`:last?`3. A **screenshot** from ${ex} shows both. **There is none yet.**`:`3. A **screenshot** from ${ex} shows both. None yet? Press **Ask For Screenshot**`].join("\n");
-const PAY_SAFE_WARN="**If you don't check, it's your liability.**";
+const paySafeSteps=(p,ex,shot,last,from)=>[
+  "1. It's **in your account**",
+  "2. It came as **Friends and Family**",
+  `3. It was paid from their **balance**${shot?` ([screenshot](${shot}))`:last?`. **${ex} hasn't posted a screenshot that shows it**`:""}`,
+  ...(from?[`4. It came from **${from}'s own account**, nobody else's`]:[])].join("\n");      // v75: for an exchanger who is paid: a stranger's stolen account is how they lose money
+const PAY_FAKE="A screenshot or an email can be faked. Only your own account counts.";      // v75: said once, in the small print of every check
+const PAY_SAFE_WARN="**If you don't check, it's your liability.**";      // (his words)
 const _payAskAt=new Map(),PAY_ASK_MS=2*60*1000;
 // "Ask For Screenshot": the exchanger is pinged with exactly what it has to show. Returns what to tell the person who pressed it
 async function payShotAsk(ch,ex,cl,p){
@@ -11201,25 +11348,139 @@ async function payShotAsk(ch,ex,cl,p){
   if(!ok){_payAskAt.delete(ch.id);return "I couldn't post that here. Ask them in this chat.";}
   return `<@${ex}> was asked. Don't confirm anything until you've seen it.`;
 }
-// The card of a ticket without the middleman, right after the claim
-function payCardPayload(t,ch){
-  const p=payTicketSafe(t),{payee,payer}=payPeople(t),X=`<@${payer}>`,shot=payShotUrl(t,ch.guild&&ch.guild.id,ch.id);
-  return {embeds:[kEmbed("Ticket","warn").setTitle(`Check The ${p.name} Payment`).setDescription([
-      `<@${payee}>, a ${p.name} payment can be taken back when it's sent the wrong way. Check:`,
-      `${paySafeSteps(p,X,shot)}\n${PAY_SAFE_WARN}`,
-      kNote(`${X}, ${p.how.replace(/\*\*/g,"").replace(/^S/,"s")}, from your balance, and post the screenshot here.`)].join("\n\n"))],
-    components:[new ActionRowBuilder().addComponents(kBtn("btn_payshot",shot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary))],allowedMentions:{parse:[]}};
+// ═══ v75: the live card ══════════════════════════════════════════════════════════════════════════════════════════════════════════
+// After the claim a ticket has exactly two cards: the first one (what the deal is, who has it) and the LIVE card, the last one, which always says what happens now: who sends first,
+// every step of the middleman, the check of a payment, the end. A new step takes the place of the one before it, so nobody has to look for the right card, and an old button can't be pressed.
+// On top of it stands a strip: how far the deal is, and a light for each person. Green = go, red = don't send. (assets/steps, made by hand like the vault film, served by GitHub.)
+const STRIP_SAY={ask:["Middleman","Don't send yet","Don't send yet"],coin:["Coin, step 1 of 5","Don't send yet","Don't send yet"],confirm:["Confirm, step 2 of 5","Don't send yet","Don't send yet"],
+  "deposit-c":["Deposit, step 3 of 5","Send the crypto","Don't pay yet"],"deposit-e":["Deposit, step 3 of 5","Don't pay yet","Send the crypto"],"coming-c":["Confirming, step 3 of 5","Sent, just wait","Don't pay yet"],"coming-e":["Confirming, step 3 of 5","Don't pay yet","Sent, just wait"],
+  "short-c":["Deposit is short, step 3 of 5","Send the rest","Don't pay yet"],"short-e":["Deposit is short, step 3 of 5","Don't pay yet","Send the rest"],"check-c":["Secured, step 4 of 5","Check, then release","Wait"],"check-e":["Secured, step 4 of 5","Wait","Check, then release"],
+  "address-c":["Payout, step 5 of 5","All done","Paste your address"],"address-e":["Payout, step 5 of 5","Paste your address","All done"],"refund-c":["Refund, step 5 of 5","Say where it goes","Don't pay"],"refund-e":["Refund, step 5 of 5","Don't pay","Say where it goes"],
+  sending:["Payout, step 5 of 5. On its way, nothing to do"],parked:["Secured, step 4 of 5. The crypto is safe here, just wait"],hold:["On hold. Don't send anything until J says so"],off:["Cancelled. Nothing is held, don't send anything"],
+  "first-e":["Exchanger first, step 1 of 3","Don't send yet","Send first"],"second-c":["Client's turn, step 2 of 3","Check, then send","Wait"],"first-c":["Client first, step 1 of 3","Send first","Wait"],"second-e":["Owner's turn, step 2 of 3","Wait","Check, then send"],
+  agree:["Agree first, step 1 of 3. Don't send until you both agree here"],finish:["Last step, 3 of 3","Did it all arrive?","All done"],done:["Done. Exchange complete"]};
+const stripUrl=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/steps/${k}.webp?v=1`;
+const stripAlt=k=>{const [a,c,e]=STRIP_SAY[k]||[""];return c?`${a}. Client: ${c}. Exchanger: ${e}.`:`${a}.`;};
+const strip=(emb,k)=>{emb.setImage(stripUrl(k)).setThumbnail(null);emb.data.kx={...(emb.data.kx||{}),alt:stripAlt(k)};return emb;};
+// The message that just went up is the live card now; the one before it goes
+async function liveSet(ch,msg,kind){
+  const t=ch&&msg?mmTicketOf(ch.id):null;if(!t)return;
+  const old=t.live&&t.live.id!==msg.id?t.live.id:null;
+  mmSaveTicket(ch.id,x=>{x.live={id:msg.id,k:kind,at:Date.now()};});
+  if(old){const m=await ch.messages.fetch(old).catch(()=>null);if(m)await m.delete().catch(()=>{});}
 }
-async function payCardPost(ch,t){
-  if(!payTicketSafe(t)||!t.claimedBy||t.payCardId)return null;
-  const m=await ch.send(payCardPayload(t,ch)).catch(err=>{console.error("[pay] card:",err.message);return null;});
-  if(m)mmSaveTicket(ch.id,x=>{x.payCardId=m.id;});
-  return m;
+// The card of a running deal that was there before (a ticket from before this version, or one that was only redrawn): it is the live card, and "who sends first" goes
+async function liveAdopt(ch,msg,e){
+  const t=ch&&msg?mmTicketOf(ch.id):null;if(!t||t.mmId!==e.id||e.kind||MM_TERMINAL.has(e.state)||(t.live&&(t.live.id===msg.id||t.live.k!=="turn")))return;
+  await liveSet(ch,msg,"deal");
 }
-async function payCardDrop(ch){                                        // (the middleman's own card says it from here)
-  const t=mmTicketOf(ch.id);if(!t||!t.payCardId)return;
-  const id=t.payCardId;mmSaveTicket(ch.id,x=>{delete x.payCardId;});
-  const m=await ch.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});
+async function liveDrop(ch){
+  const t=ch&&mmTicketOf(ch.id),l=t&&t.live;if(!l)return;
+  mmSaveTicket(ch.id,x=>{delete x.live;});
+  const m=await ch.messages.fetch(l.id).catch(()=>null);if(m)await m.delete().catch(()=>{});
+}
+// ── who sends first (a ticket without the middleman) ──
+// An exchanger goes first up to the limit in their name; with an owner the client goes first. The card says it, holds the other person back, and turns when the first one says "sent".
+//   t.turn = {by, at}: the first payment was marked as sent
+function turnOf(t){
+  if(!t||!t.claimedBy)return null;
+  const d=dealOf(t);if(d.plain||d.gift)return null;
+  const own=!!t.ownerClaim,part=uid=>uid===t.userId?{amt:d.amount>0?d.amount:null,name:d.giveName,pay:!d.c2c&&t.direction==="send"}:{amt:d.net,name:d.getName,pay:!d.c2c&&t.direction==="receive",about:!d.c2c&&t.direction==="send"&&t.card&&t.card.coinAmt?`${+Number(t.card.coinAmt).toFixed(4)||t.card.coinAmt} ${d.getName}`:""};
+  return {own,first:own?t.userId:t.claimedBy,second:own?t.claimedBy:t.userId,part};
+}
+const turnWords=p=>p.amt==null?`the agreed **${p.name}**`:p.pay?`**${fmtUSD(p.amt)} ${p.name}**`:`**${fmtUSD(p.amt)} of ${p.name}**${p.about?` (about ${p.about})`:""}`;
+// What somebody has to post so they can be paid
+const PAY_WHERE={paypal:"PayPal email",cashapp:"Cash App $cashtag",zelle:"Zelle email or phone number",venmo:"Venmo @name",interac:"Interac email",applepay:"Apple Pay number",googlepay:"Google Pay details",chime:"Chime details",revolut:"Revolut @tag",skrill:"Skrill email",upi:"UPI ID",bank:"bank details",wire:"bank details",iban:"IBAN"};
+const payWhere=(t,p)=>p.pay?PAY_WHERE[t.method]||`${p.name} details`:`${p.name} address`;
+// Is the ticket in the hands of its two people right now (nothing else has the live card)?
+const turnWanted=t=>!!(t&&t.status==="open"&&t.claimedBy&&!t.mmPending&&!t.mmFlow&&!t.mmOwner&&!t.completionPending&&!t.reported&&!t.mmRequired&&!(t.mmId&&mmActiveId(t.mmId)));
+const mmActiveId=id=>{const e=_mmCache.get(id);return !!(e&&!MM_TERMINAL.has(e.state));};
+// The address the exchanger saved with /setmywallet for the coin they are about to get, when it is clear which one it is
+function savedFor(t,p,uid){
+  if(p.pay||uid!==t.claimedBy)return null;
+  const w=(state.exchangerWallets||{})[uid]||{},raw=String(p.name||"").toUpperCase(),c=saidCoin(raw)||raw,net=/\b(?:BEP ?20|BSC|BNB)\b/.test(raw)?"BNB":/\b(?:ERC ?20|ETH)\b/.test(raw)?"ETH":/\bSOL\b/.test(raw)?"SOL":"";
+  const k=Object.keys(w).filter(x=>{const u=x.toUpperCase();return u===c||(net&&STABLE.has(c)&&u===`${c}-${net}`);});
+  return k.length===1&&w[k[0]]?String(w[k[0]]):null;
+}
+function turnPayload(t,ch,o={}){
+  const T=turnOf(t),X=`<@${t.claimedBy}>`,note=o.note?`-# ${o.note}`:"",row=(...b)=>new ActionRowBuilder().addComponents(...b.filter(Boolean)),mm=kBtn("mm_start","Use Middleman",ButtonStyle.Secondary),L=[];
+  if(!T)return {embeds:[strip(kEmbed("Ticket").setAuthor(null).setTitle("Agree First").setDescription([note,`${X} has this ticket. Agree on the price and the details in this chat.`,"**Don't send anything until you both agree here.**"].filter(Boolean).join("\n")),"agree")],components:[row(doneButton(),mm)]};
+  const A=`<@${T.first}>`,B=`<@${T.second}>`,a=T.part(T.first),b=T.part(T.second),p=payTicketSafe(t),payee=p?payPeople(t).payee:null;
+  if(note)L.push(note);
+  if(!t.turn){
+    const lim=t.claimLimit&&t.claimLimit.amount;
+    L.push(`1. ${A} sends ${turnWords(a)} to ${B}.`,`2. ${B} checks that it arrived, then sends ${turnWords(b)}.`,`**${B}, don't send anything yet.** Post your **${payWhere(t,a)}** here.`);
+    L.push(T.own?`-# ${X} is a Konvert owner, so it's safe to go first. Want the crypto held anyway? Press Use Middleman.`:`-# ${lim?`${X} goes first up to ${fmtUSD(lim).replace(/\.00$/,"")}. `:""}Want the crypto held instead? Press Use Middleman.`);
+    return {embeds:[strip(kEmbed("Ticket").setAuthor(null).setTitle(T.own?"The Client Goes First":"The Exchanger Goes First").setDescription(L.join("\n")),T.own?"first-c":"first-e")],components:[row(kBtn("btn_isent","I Sent It",ButtonStyle.Success),mm)]};
+  }
+  L.push(`${A} says ${turnWords(a)} is sent.`);
+  if(a.pay&&p&&payee===T.second)L.push(`${B}, open **your own ${p.name}** and check:`,paySafeSteps(p,A,payShotUrl(t,ch&&ch.guild&&ch.guild.id,ch&&ch.id)));
+  else if(a.pay)L.push(`${B}, open **your own ${a.name}**. Is it really there?`);
+  else L.push(`${B}, look in your own wallet. Got a transaction link? Paste it here and I check it for you.`);
+  const addr=savedFor(t,b,T.second===t.userId?T.first:T.second);
+  L.push(`**${a.pay&&p&&payee===T.second?"All true? Then":"It's there? Then"} send ${turnWords(b).replace(/\*\*/g,"")} to ${A}${b.pay&&p?", as Friends and Family, from your balance, and post a screenshot":""}.**${a.pay&&p&&payee===T.second?` ${PAY_SAFE_WARN.replace(/\*\*/g,"")}`:""}`);
+  if(addr)L.push(`The address ${A} saved with me:\n\`\`\`${addr}\`\`\``);
+  if(b.pay&&p)L.push(`-# ${A}, press Mark Complete only when it's in your own balance, as Friends and Family, and sent from ${B}'s own account.`);
+  else L.push(`-# Not there? Don't send.${a.pay?" A screenshot or an email can be faked.":""}`,`-# ${A}, press Mark Complete when your part arrived.`);
+  return {embeds:[strip(kEmbed("Ticket","warn").setAuthor(null).setTitle("Check It, Then Send").setDescription(L.join("\n")),T.own?"second-e":"second-c")],
+    components:[row(doneButton(),p?kBtn("btn_payshot",t.payShot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary):null)]};
+}
+// Puts the card at the bottom. o.ping = who is called, o.note = one small line about what just happened
+async function turnPost(ch,o={}){
+  const t=ch&&mmTicketOf(ch.id);if(!turnWanted(t))return null;
+  const ping=[...new Set((o.ping||[]).filter(Boolean))];
+  const sent=await mmSend(ch,{...(ping.length?{content:ping.map(u=>`<@${u}>`).join(" ")}:{}),...turnPayload(t,ch,o),allowedMentions:{users:ping}},"ticket card");
+  if(sent){mmSaveTicket(ch.id,x=>{x.claimMessageId=sent.id;});await liveSet(ch,sent,"turn");}
+  return sent;
+}
+async function turnEdit(ch){
+  const t=ch&&mmTicketOf(ch.id);if(!t||!t.live||t.live.k!=="turn"||!turnWanted(t))return;
+  const m=await ch.messages.fetch(t.live.id).catch(()=>null);if(m)await m.edit({content:null,...turnPayload(t,ch)}).catch(()=>{});
+}
+// The first payment is marked as sent (the button, or the person says so in the chat): the card turns, and the other one is called
+async function turnSent(ch,uid,how){
+  const t=mmTicketOf(ch.id),T=turnOf(t);if(!T||t.turn||!turnWanted(t))return false;
+  mmSaveTicket(ch.id,x=>{x.turn={by:uid,at:Date.now(),how};});
+  trickOver(ch).catch(()=>{});
+  await turnPost(ch,{ping:[T.second]});
+  log(ch.guild,`FIRST PAYMENT: #${ch.name} | ${uid} says it is sent (${how}) | next: ${T.second}`);
+  return true;
+}
+async function turnButton(interaction){
+  const ch=interaction.channel,uid=interaction.user.id,t=mmTicketOf(ch.id),T=turnOf(t),no=text=>interaction.reply({content:text,flags:64,allowedMentions:{parse:[]}}),owner=isOwner(uid,interaction.member);
+  if(!t||t.status!=="open"||!T)return no("This ticket is no longer open.");
+  if(t.reported&&!owner)return no(`This ticket is flagged. ${BOSS} has to look at it first.`);
+  if(isSuspended(uid)&&!owner)return no(`Your exchanger access is suspended until ${BOSS} looked at it.`);
+  if(uid!==T.first&&!(owner&&uid!==T.second))return no(uid===T.second?`<@${T.first}> sends first, so this button is theirs. **Don't send anything yet.**`:"This button is for the two people in this exchange.");
+  if(t.turn||!turnWanted(t))return no("That step is over. Use the newest card in this ticket.");
+  await interaction.deferUpdate().catch(()=>{});
+  await turnSent(ch,uid,"button");
+}
+// "sent", "paid", or a screenshot of the payment from the person who goes first
+function turnSaid(message,ticket){
+  const T=turnOf(ticket);if(!T||ticket.turn||message.author.id!==T.first||!ticket.live||ticket.live.k!=="turn"||!turnWanted(ticket))return false;
+  const text=String(message.content||"").replace(/[\u2018\u2019]/g,"'").trim(),said=text.length<=140&&MM_SAID_RE.test(text)&&!MM_SAID_NOT.test(text);
+  if(!said&&!(mmHasPic(message)&&T.part(T.first).pay))return false;
+  turnSent(message.channel,message.author.id,said?"said so":"picture").catch(err=>console.error("[turn]",err&&err.message));
+  return true;
+}
+// ── the live card stays in sight ── when people talk a lot, it comes back down below them (never in the middle of a chat: it waits for a quiet moment)
+const LIVE_AFTER=10,LIVE_GAP_MS=90*1000;let LIVE_CALM_MS=6*1000;
+const _liveChat=new Map();
+function liveTalk(message,ticket){
+  const l=ticket.live,cid=message.channel.id;if(!l)return;
+  let s=_liveChat.get(cid);if(!s||s.id!==l.id){if(s&&s.tm)clearTimeout(s.tm);s={id:l.id,n:0,tm:null};v2Put(_liveChat,cid,s,400);}
+  s.n++;if(s.tm){clearTimeout(s.tm);s.tm=null;}
+  if(s.n<LIVE_AFTER||Date.now()-l.at<LIVE_GAP_MS)return;
+  s.tm=setTimeout(()=>{s.tm=null;liveDown(message.channel,l.id).catch(err=>console.error("[live]",err&&err.message));},LIVE_CALM_MS);if(s.tm.unref)s.tm.unref();
+}
+async function liveDown(ch,id){
+  const t=mmTicketOf(ch.id),l=t&&t.live;if(!l||l.id!==id||t.status!=="open"||t.reported)return false;
+  if(l.k==="turn")return !!(await turnPost(ch));
+  if(l.k==="flow")return !!(await mmFlowLock(ch.id,()=>{const x=mmTicketOf(ch.id);return x&&x.mmFlow&&x.live&&x.live.id===id&&!mmSwapOpen(x.mmFlow)?mmFlowShow(ch,x,{fresh:true}):null;}));
+  if(l.k==="deal"){const e=mmActive(ch.id);return !!(e&&["await","confirming","short","funded"].includes(e.state)&&await mmPostCard(ch,e,{fresh:true,drop:true}));}
+  if(l.k==="finish"&&t.completionPending)return !!(await completionPost(ch,t));
+  return false;
 }
 const mmHasPic=m=>!!(m&&m.attachments&&m.attachments.size)&&[...m.attachments.values()].some(a=>/^(image|video)\//.test(String(a.contentType||""))||/\.(png|jpe?g|webp|heic|gif|mp4|mov|webm)$/i.test(String(a.name||"")));
 // Whoever pays posted a picture (or a screen recording): the card links to it
@@ -11234,34 +11495,18 @@ async function payShotSeen(message,ticket){
   }
   if(!payTicketSafe(ticket)||!ticket.claimedBy||payPeople(ticket).payer!==message.author.id)return;
   const t=mmSaveTicket(ch.id,x=>{x.payShot=shot;})||ticket;
-  for(const [id,make] of [[t.payCardId,()=>payCardPayload(t,ch)],[t.completionPending?t.completionMessageId:null,()=>({embeds:[completionEmbed(t,ch)],components:[completionRow(t)]})]]){
-    const m=id?await ch.messages.fetch(id).catch(()=>null):null;if(m)await m.edit(make()).catch(()=>{});
-  }
+  if(t.completionPending){const m=t.completionMessageId?await ch.messages.fetch(t.completionMessageId).catch(()=>null):null;if(m)await m.edit({embeds:[completionEmbed(t,ch)],components:[completionRow(t)]}).catch(()=>{});return;}
+  await turnEdit(ch);
 }
 // Whoever got paid said that the payment is safe: kept on the deal (or the ticket) and written to the log channel
 function payConfirmedLog(ch,p,cl,ex,shot,how){
   log(ch&&ch.guild,`PAYMENT CONFIRMED SAFE: #${ch?ch.name:"?"} | ${p.name} | <@${cl}> confirmed (${how}) | paid by <@${ex}> | screenshot: ${shot?"posted":"NOT posted"}`);
 }
 
-function buildClaimEmbed(ticket,mode){
-  const ex=ticket.claimedBy,cl=ticket.userId,who=`<@${ex}> claimed this ticket${methodNote(ticket)}.`;
-  const card=(tone,title,foot,...blocks)=>mmK(tone,foot).setTitle(title).setDescription(blocks.filter(Boolean).join("\n\n"));
-  if(mode==="normal"){
-    const {rule}=describeLimit(ticket.claimLimit||null);
-    return card("brand","Ticket Claimed","Something wrong? Press Flag Ticket",`${who}\n${rule}`,kNote("Don't want to go first? Press **Use Middleman**."));
-  }
-  if(mode==="owner"){
-    return card("ok","Owner Verified","Verified owner",`${who}\nThey are a Konvert owner, so it's safe to go first.`,kNote("Want the crypto held anyway? Press **Use Middleman**."));
-  }
-  if(mode==="mmConfirmed"){
-    return card("ok","Middleman Confirmed","Middleman starting",`You both confirmed the middleman.`,NO_FIRST);
-  }
-  if(mode==="mmHandoff")return card("ok","Ticket Claimed","The middleman holds the funds",who,"The middleman already holds the client's crypto, so it's safe to pay first. Follow the card below.");
+// v75: only the claim that waits for the client has a card of its own; every other claim goes straight to the live card (who sends first, or the middleman's first step)
+function buildClaimEmbed(ticket){
   const why=String(ticket.mmReason||"This exchange needs a middleman.").replace(/\*\*/g,"");
-  if(mode==="mmAuto")return card("warn","Middleman Required","Middleman starts below",`${who}\n${why}`,NO_FIRST);
-  if(mode==="mmPaused")return card("warn","Middleman Required","J takes this one",`${who}\n${why}`,       // (v29: the bot's middleman is paused by an owner: the card says so instead of promising a card that will not come)
-    "The bot is off right now, so J is the middleman. **Don't send anything** until he says so.");
-  return card("warn","Middleman Required","Waiting for the client",`${who}\n${why}`,NO_FIRST,`<@${cl}>, press **Confirm Middleman** to start it.`);
+  return strip(kEmbed("Ticket","warn").setAuthor(null).setTitle("Middleman Needed").setDescription(`<@${ticket.claimedBy}> claimed this ticket${methodNote(ticket)}. ${why}\n${NO_FIRST}\n<@${ticket.userId}>, press **Confirm Middleman** to start it.`),"ask");
 }
 
 // ---- Exchanger suspension (triggered by the client's Flag Ticket button) ----
@@ -11351,12 +11596,25 @@ async function reportTicket(interaction,ticket,tickets,reason,opts={}){
   return {exempt};
 }
 
+// v75: the exchanger says something is wrong with the client: J is called, the ticket says that nobody sends anything. Nobody is frozen.
+async function flagClient(interaction,t,reason){
+  const ch=interaction.channel,clean=String(reason||"").replace(/`/g,"'").trim().slice(0,500);
+  if(t.clientFlag)return `${BOSS} was already called.`;
+  mmSaveTicket(ch.id,x=>{x.clientFlag={by:interaction.user.id,at:Date.now(),reason:clean};});
+  await ch.send({content:bossPing(),embeds:[kEmbed("Safety","bad").setAuthor(null).setTitle("J Was Called").setDescription(`<@${t.claimedBy}> asked ${BOSS} to look at this ticket.\n**Nobody sends anything until ${BOSS} writes here.**`)],allowedMentions:{users:[BOSS_ID]}}).catch(()=>{});
+  const d=getUserDealCount(t.userId);
+  mmAlertOwners({embeds:[kEmbed("Safety","bad").setTitle("An Exchanger Flagged A Client").setDescription([`**${dealOf(t).hero}**`,`<@${t.claimedBy}> flagged <@${t.userId}> (\`${t.userId}\`, ${nExchanges(d)} here):`,`> ${clean}`].join("\n"))],components:[new ActionRowBuilder().addComponents(kLink("Open Ticket",`https://discord.com/channels/${ch.guild.id}/${ch.id}`))]});
+  log(ch.guild,`CLIENT FLAGGED: #${ch.name} | client ${t.userId} | by exchanger ${t.claimedBy} | ${clean.slice(0,150)}`);
+  return `${BOSS} was called. Don't send anything until he writes in the ticket.`;
+}
 // v73: what an exchanger should know about who they deal with, said to them alone: a Discord account made days ago with no exchange behind it
-function clientCaution(uid){
+function clientCaution(uid,t){
   let made=0;try{made=Number((BigInt(uid)>>22n)+1420070400000n);}catch{}
   const days=made>0?Math.floor((Date.now()-made)/86400000):null;
-  if(days==null||days<0||days>30||getUserDealCount(uid)>0)return null;
-  return `**Be careful with this one.** The client's Discord account is ${days<1?"less than a day":`${days} day${days===1?"":"s"}`} old and has no exchange here yet.`;
+  if(getUserDealCount(uid)>0)return null;
+  const F=t?fiatSides(t):null,pays=F&&F.payer===uid,p=t?payTicketSafe(t):null,own=pays?`Only take the payment from **their own account**${p?", as **Friends and Family**":""}, and wait until it's in your balance.`:"";      // v75: a first client who pays in PayPal, Zelle...: where exchangers lose money
+  if(days==null||days<0||days>30)return own?`The client's first exchange here. ${own}`:null;
+  return `**Be careful with this one.** The client's Discord account is ${days<1?"less than a day":`${days} day${days===1?"":"s"}`} old and has no exchange here yet.${own?` ${own}`:t&&t.mmRequired?"":" Use the middleman."}`;
 }
 // ---- Claiming ----
 async function claimTicket(interaction,opts={}){
@@ -11393,10 +11651,11 @@ async function claimTicket(interaction,opts={}){
   }
 
   // Does this claim need a middleman? Asked again on every claim: over their limit, over it in total across their open tickets, no limit listed, or "Use MM Always".
-  const lim=parseExchangerLimit(interaction.member);
+  const _lo=owner?parseExchangerLimit(interaction.member):limitOf(interaction.member),lim=_lo&&_lo.wait&&!_lo.amount?null:_lo;      // (v75: what an owner approved, not what the name says)
   const amt=parseFloat(ticket.amountUSD)||0;
   const gate=mmGate({userId:interaction.user.id,owner,chId:ch.id,tickets,guild:interaction.guild,lim,amt,forced:!!ticket.mmForced});
-  const mmReason=gate.reason||null,warnText=gate.warn||null;
+  const _wait=gate.needs&&_lo&&_lo.wait&&!ticket.mmForced;if(_lo&&_lo.wait)limitAsk(interaction.member,"claim").catch(()=>{});
+  const mmReason=gate.reason||null,warnText=_wait?`Your **${_money(_lo.shown)}** limit isn't approved by ${BOSS} yet${_lo.amount>0?`, so **${_money(_lo.amount)}** still counts`:""}. ${BOSS} was asked.`:gate.warn||null;
   const needsMm=!!gate.needs;
 
   // Step 1 for a middleman claim: the exchanger has to knowingly opt in
@@ -11418,13 +11677,15 @@ async function claimTicket(interaction,opts={}){
   ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:{amount:lim.amount}):null;
   if(owner)ticket.ownerClaim=true;else delete ticket.ownerClaim;   // owners are trusted: no limits, no middleman wording
   if(needsMm){ticket.mmRequired=true;ticket.mmReason=mmReason;if(MM_AUTO)delete ticket.mmPending;else ticket.mmPending=true;}
+  const _note=ticket.headNote;delete ticket.headNote;delete ticket.turn;delete ticket.live;
   await interaction.deferUpdate().catch(()=>{});
   if(!needsMm||MM_AUTO){
     try{
       await ch.permissionOverwrites.edit(interaction.user,_CLAIM_PERMS);
     }catch(e){
       // Roll back so the ticket isn't left locked with nobody able to talk
-      delete ticket.claimedBy;delete ticket.claimedAt;delete ticket.claimLimit;delete ticket.ownerClaim;
+      delete ticket.claimedBy;delete ticket.claimedAt;delete ticket.claimLimit;delete ticket.ownerClaim;if(_note)ticket.headNote=_note;
+      if(needsMm){delete ticket.mmRequired;delete ticket.mmReason;}
       if(chosen)unlockTicketMethod(ticket);
       console.error("[claim] permission edit failed:",e.message);
       return interaction.followUp({content:"Couldn't claim this ticket (permission update failed). Try again.",flags:64}).catch(()=>{});
@@ -11432,34 +11693,23 @@ async function claimTicket(interaction,opts={}){
   }
   _mem.tickets=tickets;save("tickets",tickets);
   await retireNudge(ch,ticket);                          // the ten-minute "add a method" prompt has done its job
-  await refreshPanel(ch,ticket,{card:false});
-  if(chosen)await syncTicketMethod(ch,ticket);          // channel name, topic and the ticket card now say the method in use
-  else await refreshTicketCard(ch,ticket);              // (and the card drops its "Add Method" tip)
-
-  const payload={
-    content:`<@${interaction.user.id}> <@${ticket.userId}>`,
-    embeds:[buildClaimEmbed(ticket,needsMm?(MM_AUTO?(mmOffState()?"mmPaused":"mmAuto"):"mmPending"):(owner?"owner":"normal"))],
-    allowedMentions:{users:[...new Set([interaction.user.id,ticket.userId])]}
-  };
-  if(needsMm)payload.components=MM_AUTO?[]:[mmConfirmRow()];
-  else payload.components=[new ActionRowBuilder().addComponents(kBtn("mm_start","Use Middleman",ButtonStyle.Secondary))];     // the client or the exchanger (an owner too) can ask for the built-in middleman any time
-  const sent=await sendBadged(ch,payload,interaction.member);          // v64: with the exchanger's badge
-  if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
-  if(!needsMm)await payCardPost(ch,ticket);                         // v71: PayPal or Venmo for the client: what to check
-  if(needsMm&&MM_AUTO){                                             // a required middleman starts by itself: nobody confirms or chooses anything
+  const head=(chosen?syncTicketMethod(ch,ticket):refreshPanel(ch,ticket)).catch(e=>console.error("[claim] first card:",e&&e.message));      // (channel name, topic and the first card say who has it. Drawn on the side: the live card doesn't wait for it)
+  if(needsMm&&!MM_AUTO){                                            // (the client has to confirm the middleman first: off since v20, kept for when it is switched on)
+    const sent=await ch.send({content:`<@${interaction.user.id}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmPending")],components:[mmConfirmRow()],allowedMentions:{users:[...new Set([interaction.user.id,ticket.userId])]}}).catch(()=>null);
+    if(sent){ticket.claimMessageId=sent.id;await liveSet(ch,sent,"claim");}
+  }else if(needsMm){                                                // a required middleman starts by itself: its first card is the live card, and says why it is needed
     delete ticket.mmWanted;_mem.tickets=tickets;save("tickets",tickets);
-    const r0=await mmStartSafe(ch,ticket,interaction.user.id,"claim");         // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
-    if(r0&&r0.kind==="owner")await payCardPost(ch,ticket);          // v71: (an owner is the middleman: there is no deal card that would say it)
-  }
-  if(ticket.mmWanted){                                              // the client already said "we need mm": it starts right away (when the exchanger is limited, the client confirms it first)
+    await mmStartSafe(ch,ticket,interaction.user.id,"claim");       // (v29: it ends with a card or an owner notice, and says what went wrong in the log)
+  }else if(ticket.mmWanted){                                        // the client already said "we need mm": the question comes right away
     delete ticket.mmWanted;_mem.tickets=tickets;save("tickets",tickets);
-    if(!needsMm)await mmBegin(ch,ticket,ticket.userId,"claim (we need mm)");
-  }
+    await mmBegin(ch,ticket,ticket.userId,"claim (we need mm)");
+  }else await turnPost(ch,{ping:[interaction.user.id,ticket.userId]});      // v75: who sends first, and who waits
+  await head;
   const via=chosen?` through ${methodLabel(chosen)}`:"";
-  const autoNote=(needsMm&&MM_AUTO)?`You claimed this ticket${via}. ${warnText} ${mmOffState()?"The built-in middleman is switched off for the moment, so J will act as the middleman here. Wait for J's message in the ticket.":"The middleman starts now \u2014 follow its card in the ticket."}`:null;     // only the exchanger sees this
-  if(fromEphemeral)await interaction.editReply({content:autoNote||(needsMm?`You claimed this ticket${via}. Waiting for the client to confirm the middleman.`:`You claimed this ticket${via}.`),embeds:[],components:[]}).catch(()=>{});
-  else if(autoNote)await interaction.followUp({content:autoNote,flags:64}).catch(()=>{});
-  {const c=owner?null:clientCaution(ticket.userId);if(c)await interaction.followUp({content:`${c}${needsMm?"":" Use the middleman."}`,flags:64}).catch(()=>{});}      // v73
+  const autoNote=(needsMm&&MM_AUTO)?`You claimed this ticket${via}. ${warnText} ${mmOffState()?"The middleman bot is switched off right now, so J is the middleman here. Wait for him.":"So the middleman holds the crypto: follow the card."}`:null;     // only the exchanger sees this
+  const care=owner?null:clientCaution(ticket.userId,ticket);          // (v73, v75: in the same private message)
+  if(fromEphemeral)await interaction.editReply({content:[autoNote||(needsMm?`You claimed this ticket${via}. Waiting for the client to confirm the middleman.`:`You claimed this ticket${via}.`),care].filter(Boolean).join("\n"),embeds:[],components:[]}).catch(()=>{});
+  else if(autoNote||care)await interaction.followUp({content:[autoNote,care].filter(Boolean).join("\n"),flags:64}).catch(()=>{});
   log(interaction.guild,`CLAIM: #${ch.name} | ${interaction.user.tag} | client <@${ticket.userId}> | ${needsMm?"MIDDLEMAN":owner?"OWNER":"limit "+describeLimit(ticket.claimLimit).limitText}${chosen?" | "+methodLabel(chosen):""}`);
 }
 
@@ -11483,9 +11733,7 @@ async function confirmMiddleman(interaction){
     return interaction.followUp({content:"Couldn't unlock the exchanger (permission update failed). Press the button again.",flags:64}).catch(()=>{});
   }
   _mem.tickets=tickets;save("tickets",tickets);
-  await interaction.editReply({embeds:[buildClaimEmbed(ticket,"mmConfirmed")],components:[],attachments:[]}).catch(()=>{});
   await refreshPanel(ch,ticket);
-  await ch.send({content:`<@${ticket.claimedBy}> The client confirmed the middleman — you can chat now.`,allowedMentions:{users:[ticket.claimedBy]}}).catch(()=>{});
   await mmStartSafe(ch,ticket,interaction.user.id,"client confirmed");      // the middleman bot starts the setup (an owner steps in for anything it does not hold)
   log(interaction.guild,`MM CONFIRMED: #${ch.name} | client <@${ticket.userId}> | exchanger <@${ticket.claimedBy}>`);
 }
@@ -11501,9 +11749,9 @@ async function forceMiddleman(ch,owner,guild){
   if(t.reported)return dm("This ticket is flagged. Review it first.");
   t.mmForced=true;t.mmForcedBy=owner.id;t.mmForcedAt=Date.now();
   if(!t.claimedBy){                                                  // nobody has it yet: the rule waits for the claim
+    t.headNote={title:"Middleman Required",lead:"The middleman bot holds the crypto here, so nobody goes first. It starts when an exchanger claims this ticket."};
     _mem.tickets=tickets;save("tickets",tickets);
-    await ch.send({embeds:[mmK("warn","Starts when claimed").setTitle("Middleman Required")
-      .setDescription("This ticket uses the middleman bot. It starts as soon as an exchanger claims it, so nobody goes first.")]}).catch(()=>{});
+    await refreshPanel(ch,t).catch(()=>{});
     log(guild,`MM FORCED: #${ch.name} | ${owner.tag||owner.id} | applies when an exchanger claims`);
     return dm(`Done. #${ch.name} needs the middleman; it starts when an exchanger claims it.`);
   }
@@ -11515,10 +11763,8 @@ async function forceMiddleman(ch,owner,guild){
   _mem.tickets=tickets;save("tickets",tickets);
   if(q)await q.edit({components:[]}).catch(()=>{});
   if(wasPending)await ch.permissionOverwrites.edit(t.claimedBy,_CLAIM_PERMS,{type:1}).catch(()=>{});
-  const cm=t.claimMessageId?await ch.messages.fetch(t.claimMessageId).catch(()=>null):null;
-  if(cm)await cm.edit({embeds:[buildClaimEmbed(t,"mmAuto")],components:[],attachments:[]}).catch(()=>{});     // the claim card says required, and its Use Middleman / Confirm button is gone
-  await refreshPanel(ch,t).catch(()=>{});
-  await ch.send({content:`<@${t.userId}> <@${t.claimedBy}> A middleman is now required on this ticket. It starts now — don't send anything to each other directly.`,allowedMentions:{users:[t.userId,t.claimedBy]}}).catch(()=>{});
+  delete t.turn;_mem.tickets=tickets;save("tickets",tickets);
+  await refreshPanel(ch,t).catch(()=>{});                           // (the middleman's first card takes the place of the live card, calls both and says why)
   await mmBegin(ch,t,owner.id,"owner forced it");
   log(guild,`MM FORCED: #${ch.name} | ${owner.tag||owner.id} | client <@${t.userId}> | exchanger <@${t.claimedBy}>`);
   return dm(`Done. #${ch.name} now uses the middleman.`);
@@ -11528,23 +11774,25 @@ async function forceMiddleman(ch,owner,guild){
 // v71: paid by PayPal or Venmo, and not confirmed safe already when the middleman released the crypto
 const payAtCompletion=t=>{const p=t&&t.direction==="receive"?payTicketSafe(t):null,e=p&&t.mmId?_mmCache.get(t.mmId):null;return p&&!t.paySafe&&!(e&&e.state==="released")?p:null;};
 function completionEmbed(ticket,ch){
-  const p=payAtCompletion(ticket);
-  return kEmbed("Ticket",p?"warn":undefined).setTitle(`Confirm Completion`)
-    .setDescription(`${kHero(dealOf(ticket).hero)}\n<@${ticket.userId}>, did everything arrive?${p?`\n\nYou also confirm:\n${paySafeSteps(p,`<@${ticket.claimedBy}>`,ch?payShotUrl(ticket,ch.guild&&ch.guild.id,ch.id):null)}\n${PAY_SAFE_WARN}`:""}`)
-    .setFooter(kFoot("Reporting an issue freezes the exchanger until J reviews it")).setTimestamp();
+  const p=payAtCompletion(ticket),d=dealOf(ticket),C=`<@${ticket.userId}>`,X=`<@${ticket.claimedBy}>`,got=d.net!=null?(d.c2c||ticket.direction==="send"?`**${fmtUSD(d.net)} of ${d.getName}**`:`**${fmtUSD(d.net)} ${d.getName}**`):"everything",shot=p?payShotUrl(ticket,ch&&ch.guild&&ch.guild.id,ch&&ch.id):null;
+  return strip(kEmbed("Ticket",p?"warn":"ok").setAuthor(null).setTitle("Did It All Arrive?").setDescription([`${X} says this exchange is done.`,
+    p?`${C}, only confirm when ${got} is in your own account, sent as **Friends and Family**, from their **balance**${shot?` ([screenshot](${shot}))`:""}. ${PAY_SAFE_WARN}`:`${C}, only confirm when ${got} is really in your own ${d.c2c||ticket.direction==="send"?"wallet":"account"}.`,
+    `-# Something missing? Press Report Issue: ${X} is frozen until ${BOSS} looked at it.`].join("\n")),"finish");
+}
+async function completionPost(channel,ticket,ping){
+  const sent=await channel.send({...(ping?{content:`<@${ticket.userId}>`}:{}),embeds:[completionEmbed(ticket,channel)],components:[completionRow(ticket)],allowedMentions:{users:ping?[ticket.userId]:[]}}).catch(()=>null);
+  if(sent){ticket.completionMessageId=sent.id;save("tickets",_mem.tickets);await liveSet(channel,sent,"finish");}
+  return sent;
 }
 async function requestCompletion(channel,ticket,tickets){
   if(ticket.completionPending)return false;
   ticket.completionPending=true;ticket.completionRequestedAt=Date.now();
   tickets[channel.id]=ticket;_mem.tickets=tickets;save("tickets",tickets);
-  const sent=await channel.send({content:`<@${ticket.userId}>`,embeds:[completionEmbed(ticket,channel)],components:[completionRow(ticket)],allowedMentions:{users:[ticket.userId]}}).catch(()=>null);
-  if(!sent){
+  if(!await completionPost(channel,ticket,true)){
     ticket.completionPending=false;delete ticket.completionRequestedAt;
     save("tickets",_mem.tickets);
     return false;
   }
-  ticket.completionMessageId=sent.id;
-  save("tickets",_mem.tickets);
   await refreshPanel(channel,ticket);
   return true;
 }
@@ -11563,8 +11811,7 @@ async function confirmCompletion(interaction){
   if(byOwner)ticket.completionConfirmedBy=interaction.user.id;else delete ticket.completionConfirmedBy;
   {const p=payAtCompletion(ticket);if(p&&!byOwner){ticket.paySafe={by:interaction.user.id,at:Date.now(),shot:ticket.payShot?ticket.payShot.m:null};payConfirmedLog(ch,p,interaction.user.id,ticket.claimedBy,!!ticket.payShot,"Confirm Completion");}}      // v71
   await interaction.deferUpdate().catch(()=>{});
-  await interaction.editReply({embeds:[kEmbed("Ticket","ok").setTitle(`Completion Confirmed`)
-    .setDescription(`${kHero(dealOf(ticket).hero)}\n${byOwner?`<@${interaction.user.id}> confirmed the exchange for <@${ticket.userId}>.`:`<@${ticket.userId}> confirmed the exchange.`}`).setTimestamp()],components:[]}).catch(()=>{});
+  await interaction.editReply({content:null,embeds:[strip(kEmbed("Ticket","ok").setAuthor(null).setTitle("Confirmed").setDescription(byOwner?`<@${interaction.user.id}> confirmed it for <@${ticket.userId}>.`:`<@${ticket.userId}> confirmed it.`),"done")],components:[]}).catch(()=>{});      // (the last card takes its place in a moment)
   if(byOwner)log(interaction.guild,`OWNER CONFIRM: #${ch.name} | ${interaction.user.tag} confirmed for client <@${ticket.userId}> | exchanger <@${ticket.claimedBy}>`);
   // Finalize as the exchanger who handled it, so stats, receipts and the profit DM all credit the right person
   ticket._overrideExchangerId=ticket.claimedBy;
@@ -11744,10 +11991,7 @@ const NUDGE_AFTER_MS=10*60*1000;
 const NUDGE_LATE_MS=2*60*60*1000;           // a ticket that has already waited this long when the sweep first sees it (the bot was off) is left alone
 let _nudgeRunning=false;
 function nudgeEmbed(t){
-  const cur=ticketMethods(t),room=MAX_TICKET_METHODS-cur.length;
-  return kEmbed("Ticket").setTitle("Add Another Payment Method")
-    .setDescription(`${kHero(dealOf(t).hero)}\n${room===1?"Add one more method":`Add up to ${room} more methods`}, so more exchangers can claim your ticket.\n\n**Accepted now**  ·  ${methodsLabel(cur)}`)
-    .setFooter(kFoot("Your ticket stays open while you wait"));
+  return kEmbed("Ticket").setAuthor(null).setTitle("Add Another Payment Method?").setDescription(`Nobody has claimed this ticket yet. Accept one more method and more exchangers can.\n${kSmall(`Accepted now: ${methodsLabel(ticketMethods(t))}. Your ticket stays open while you wait.`)}`);
 }
 async function sweepUnclaimed(guild){
   if(_nudgeRunning)return;
@@ -11765,7 +12009,7 @@ async function sweepUnclaimed(guild){
     if(due.length)save("tickets",_mem.tickets);
     for(const [ch,t] of due){
       try{
-        const sent=await ch.send({content:`<@${t.userId}>, nobody has claimed your ticket yet.`,embeds:[nudgeEmbed(t)],components:[new ActionRowBuilder().addComponents(addMethodMenu(t).menu)],allowedMentions:{users:[t.userId]}});
+        const sent=await ch.send({content:`<@${t.userId}>`,embeds:[nudgeEmbed(t)],components:[new ActionRowBuilder().addComponents(addMethodMenu(t).menu)],allowedMentions:{users:[t.userId]}});
         t.nudgeMessageId=sent.id;save("tickets",_mem.tickets);
       }catch(e){console.error("[nudge] couldn't post:",e.message);}
     }
@@ -11785,14 +12029,10 @@ async function retireNudge(ch,ticket,keepId){
 // There is no routine or random check-in. forceCheckin() (safety section) books one 1-3 minutes out; this sweep delivers it.
 let _checkinSweepRunning=false;
 function checkinEmbed(t){
-  return kEmbed("Ticket").setTitle(`Is everything okay?`)
-    .setDescription(`**${dealOf(t).hero}**\n<@${t.userId}>, how is your exchange with <@${t.claimedBy}> going?`)
-    .setFooter(kFoot("Press No to report an issue — the exchanger is frozen until J reviews it")).setTimestamp();
+  return kEmbed("Ticket").setAuthor(null).setTitle("Is Everything Okay?").setDescription(`<@${t.userId}>, how is it going with <@${t.claimedBy}>?\n${kSmall(`Something wrong? Press Report Issue: the exchanger is frozen until ${BOSS} looked at it.`)}`);
 }
 function checkinRow(){
-  return new ActionRowBuilder().addComponents(
-    kBtn("btn_checkin_ok","Yes, all good",ButtonStyle.Success),
-    issueButton("No, report issue"));
+  return new ActionRowBuilder().addComponents(kBtn("btn_checkin_ok","All Good",ButtonStyle.Success),issueButton("Report Issue"));
 }
 // Runs every minute (and once at startup): posts a booked check-in when its time arrives.
 // A check-in time that was not booked by the safety system (tickets saved by an earlier version, which asked everyone at random) is dropped, never sent.
@@ -11836,8 +12076,7 @@ async function answerCheckin(interaction){
   await interaction.deferUpdate().catch(()=>{});
   ticket.checkinAnswered="ok";
   save("tickets",_mem.tickets);
-  await interaction.editReply({embeds:[kEmbed("Ticket","ok")
-    .setTitle(`Check-In`).setDescription(`<@${ticket.userId}> says everything is fine.`).setTimestamp()],components:[]}).catch(()=>{});
+  await interaction.editReply({content:null,embeds:[kEmbed("Ticket","ok").setAuthor(null).setDescription(`<@${ticket.userId}> says everything is fine.`)],components:[]}).catch(()=>{});
 }
 
 // ── v60: $handoff ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -11878,7 +12117,7 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
   if(!prev)return {ok:false,text:"Nobody has claimed this ticket, so there is nobody to take off it."};
   const a=mmActive(channel.id);
   if(!a||!mmHolds(channel.id)){
-    const done=await releaseClaim(channel,ticket,tickets,{by,lead:`<@${prev}> was taken off this ticket. It is back in the queue: any exchanger can claim it.`});
+    const done=await releaseClaim(channel,ticket,tickets,{by,lead:`<@${prev}> was taken off this ticket, so any exchanger can claim it now.`});
     return done?{ok:true,plain:true}:{ok:false,text:"It couldn't be given back to the queue. The ticket says why."};
   }
   const e=await mmFresh(a.id);
@@ -11897,9 +12136,9 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
   try{x=await mmHandoffPark(e.id,prev,by,force);}
   catch(err){if(!(err instanceof MmError))console.error("[handoff] park:",err&&err.message);return {ok:false,text:err instanceof MmError?err.message:"That didn't work. Nothing changed and the funds are safe."};}
   // the claim goes; the deal stays linked to the ticket for the next claim (the payment method stays as it is: the deal says how the client is paid)
-  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
+  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId,ticket.live&&ticket.live.id].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
   for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","reported","mmRequired","mmPending","mmPendingUntil","mmConfirmedAt","mmReason","claimMessageId",
-    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged","payCardId","payShot","paySafe"])delete ticket[k];
+    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged","payCardId","payShot","paySafe","live","turn"])delete ticket[k];
   ticket.passed={...(ticket.passed||{}),[prev]:Date.now()};          // they can't take it back (an owner can)
   ticket.mmHandoff={id:x.id,from:prev,at:Date.now(),by};
   resetSafetyFields(ticket);_safety.delete(channel.id);
@@ -11910,8 +12149,8 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
   await mmPostCard(channel,x,{fresh:true,drop:true});                // the deal card: "Waiting For An Exchanger", only Help
   const oldPanel=await findPanelMessage(channel,ticket);
   const fresh=await postOpenPanel(channel,ticket,{title:"New Exchanger Needed",
-    lead:`<@${prev}> stepped away. The middleman already holds **${mmMoney(x,x.gotRaw)}** from <@${C}>. Whoever claims this ticket sends <@${C}> ${mmPayLine(x)} and gets the crypto, so nobody goes first.`});
-  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.edit({components:[]}).catch(()=>{});}
+    lead:`The middleman already holds **${mmMoney(x,x.gotRaw)}** from <@${C}>. Claim it, send <@${C}> ${mmPayLine(x)}, and the crypto is yours. Nobody goes first.`});
+  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.delete().catch(()=>{});}
   else await refreshPanel(channel,ticket);
   await refreshTicketCard(channel,ticket);
   mmStage(x);
@@ -11921,10 +12160,10 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
 }
 // A claim on a handed-off ticket: the claimer takes the deal over. No go-first check and no middleman prompt: the crypto is already held, so paying first is safe.
 async function claimHandoff(interaction,ticket,tickets,owner){
-  const ch=interaction.channel,uid=interaction.user.id,lim=parseExchangerLimit(interaction.member),id=ticket.mmHandoff.id;
+  const ch=interaction.channel,uid=interaction.user.id,lim=owner?parseExchangerLimit(interaction.member):limitOf(interaction.member),id=ticket.mmHandoff.id;
   if(!ticket.panelMessageId&&interaction.message)ticket.panelMessageId=interaction.message.id;
   ticket.claimedBy=uid;ticket.claimedAt=Date.now();if(!ticket.firstClaimedAt)ticket.firstClaimedAt=ticket.claimedAt;      // (locked before any await: two clicks can't both claim it)
-  ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:{amount:lim.amount}):null;
+  ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:lim.amount>0?{amount:lim.amount}:null):null;
   if(owner)ticket.ownerClaim=true;else delete ticket.ownerClaim;
   ticket.mmRequired=true;ticket.mmReason="The middleman already holds the client's crypto.";delete ticket.mmPending;
   const undo=()=>{for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","mmRequired","mmReason"])delete ticket[k];_mem.tickets=tickets;save("tickets",tickets);};
@@ -11938,14 +12177,12 @@ async function claimHandoff(interaction,ticket,tickets,owner){
     if(!CONFIG.OWNER_IDS.includes(uid)&&!(ticket.addedUsers&&ticket.addedUsers[uid]))await ch.permissionOverwrites.delete(uid).catch(()=>{});
     return interaction.followUp({content:"The middleman deal on this ticket just changed. Press **Claim Ticket** again.",flags:64}).catch(()=>{});
   }
-  delete ticket.mmHandoff;
+  delete ticket.mmHandoff;delete ticket.headNote;delete ticket.turn;
   _mem.tickets=tickets;save("tickets",tickets);
   await retireNudge(ch,ticket);
-  await refreshPanel(ch,ticket,{card:false});
-  await refreshTicketCard(ch,ticket);
-  const sent=await sendBadged(ch,{content:`<@${uid}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmHandoff")],allowedMentions:{users:[...new Set([uid,ticket.userId])]}},interaction.member);
-  if(sent){ticket.claimMessageId=sent.id;_mem.tickets=tickets;save("tickets",tickets);}
-  await mmPostCard(ch,x,{fresh:true,drop:true,ping:[uid,x.depositorId]});      // "Funds Secured": the new exchanger pays the client, then presses I Sent The Payment
+  const head=refreshPanel(ch,ticket);
+  await mmPostCard(ch,x,{fresh:true,drop:true,ping:[uid,x.depositorId],note:`<@${uid}> took this ticket over. The crypto is already here, so it's safe to pay first.`});      // "Funds Secured": the new exchanger pays the client, then presses I Sent The Payment
+  await head;
   mmStage(x);
   const from=((x.handoffs||[]).slice(-1)[0]||{}).from;
   log(interaction.guild,`CLAIM: #${ch.name} | ${interaction.user.tag} | client <@${ticket.userId}> | took over ${x.id} (${mmAmt(x,x.gotRaw)} held)${from?` from <@${from}>`:""}`);
@@ -11956,27 +12193,29 @@ async function releaseClaim(channel,ticket,tickets,{by=null,title=null,lead=null
   const prev=ticket.claimedBy;
   if(!prev)return false;
   {const _mw=await mmBeforeClose(channel,!by||isOwner(by)).catch(()=>null);if(_mw){await channel.send({content:_mw===MM_HOLD_TEXT&&by&&isOwner(by)?MM_HOLD_OWNER_TEXT:_mw,allowedMentions:{parse:[]}}).catch(()=>{});return false;}}      // the built-in middleman bot may hold funds (v60: an owner is pointed to $handoff)
-  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId].filter(Boolean);
+  const afterMsg=ticket.after&&ticket.after.msgId,refunded=ticket.after&&ticket.after.kind==="refunded"?ticket.after.id:null;
+  const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId,ticket.live&&ticket.live.id].filter(x=>x&&x!==afterMsg);
   const hoppers=Object.keys(ticket.hoppedIn||{});
   delete ticket.claimedBy;delete ticket.claimedAt;delete ticket.claimLimit;delete ticket.ownerClaim;delete ticket.reported;
   delete ticket.mmRequired;delete ticket.mmPending;delete ticket.mmPendingUntil;delete ticket.mmConfirmedAt;delete ticket.mmReason;delete ticket.claimMessageId;
   delete ticket.completionPending;delete ticket.completionRequestedAt;delete ticket.completionMessageId;
   delete ticket.checkinAt;delete ticket.checkinSentAt;delete ticket.checkinMessageId;delete ticket.checkinAnswered;
-  delete ticket.hoppedIn;delete ticket.nudged;delete ticket.payCardId;delete ticket.payShot;delete ticket.paySafe;mmResetTicket(ticket);
-  const afterMsg=ticket.after&&ticket.after.msgId;delete ticket.after;          // v48: the "Deal Called Off" choice goes with the claim
+  delete ticket.hoppedIn;delete ticket.nudged;delete ticket.payCardId;delete ticket.payShot;delete ticket.paySafe;delete ticket.live;delete ticket.turn;mmResetTicket(ticket);
+  delete ticket.after;                                              // v48: the "what next?" choice goes with the claim
   const relabel=unlockTicketMethod(ticket);                         // a several-method ticket accepts all its methods again
   resetSafetyFields(ticket);_safety.delete(channel.id);
   ticket.reopenedAt=Date.now();
   tickets[channel.id]=ticket;_mem.tickets=tickets;save("tickets",tickets);
   // Tidy up: old claim/confirmation messages, and the special access of the exchanger (and anyone who hopped in); owners keep theirs from ticket creation
   for(const id of staleMsgs){const m=await channel.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});}
-  if(afterMsg){const m=await channel.messages.fetch(afterMsg).catch(()=>null);if(m)await m.edit({components:[]}).catch(()=>{});}
+  if(afterMsg){const m=await channel.messages.fetch(afterMsg).catch(()=>null),x=m&&refunded?await mmFresh(refunded).catch(()=>null):null;      // (v75: a refund stays as what it is, with its transaction, just without the question)
+    if(m&&x)await m.edit({content:null,embeds:[mmCardV21(x)],components:[]}).catch(()=>{});else if(m)await m.delete().catch(()=>{});}
   await mmFlowTidy(channel,{none:true}).catch(()=>{});             // v32: the middleman's setup card goes with the claim (it used to stay behind with working buttons, and the next claim posted a second panel next to it)
   for(const id of new Set([prev,...hoppers]))if(!CONFIG.OWNER_IDS.includes(id)&&!(ticket.addedUsers&&ticket.addedUsers[id]))await channel.permissionOverwrites.delete(id).catch(()=>{});     // (v42: somebody added with $add keeps their access: they were brought into the ticket, not into the claim)
   // The old panel is retired. A fresh one (new embed + new Claim / Close buttons) pings whoever can take the ticket and becomes its panel.
   const oldPanel=await findPanelMessage(channel,ticket);
-  const fresh=await postOpenPanel(channel,ticket,{title:title||`Ticket Open Again`,lead:lead||`<@${prev}> released this ticket. It is back in the queue — any exchanger can claim it.`});
-  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.edit({components:[]}).catch(()=>{});}
+  const fresh=await postOpenPanel(channel,ticket,{title:title||`Ticket Open Again`,lead:lead||`<@${prev}> stepped away, so any exchanger can claim it now.`});
+  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.delete().catch(()=>{});}
   else await refreshPanel(channel,ticket);                          // couldn't post: at least put the buttons back on the old panel
   if(relabel)await syncTicketMethod(channel,ticket);else await refreshTicketCard(channel,ticket);                 // the channel name, topic and card list every method again
   log(channel.guild,`RELEASE: #${channel.name} | ${prev}${by&&by!==prev?" | by "+by:""}`);
@@ -11994,16 +12233,16 @@ async function afterOffer(ch,e){
     if(!ch||!e||e.kind)return null;                                    // (an owner's sweep or return is not a deal between the two)
     const t=mmTicketOf(ch.id);
     if(!t||t.status!=="open"||!t.claimedBy||t.mmId!==e.id||t.reported)return null;
-    if(e.state==="cancelled"&&!t.mmRequired)return null;               // an optional middleman cancelled before anything was sent: they simply carry on
+    if(e.state==="cancelled"&&!t.mmRequired)return turnPost(ch,{note:"The middleman was cancelled. Nothing was sent."});               // an optional middleman cancelled before anything was sent: they simply carry on (v75: with the card that says who sends first)
     if(t.after&&t.after.id===e.id)return null;                          // (asked once per deal)
     const old=t.after&&t.after.msgId?await ch.messages.fetch(t.after.msgId).catch(()=>null):null;
     if(old)await old.edit({components:[]}).catch(()=>{});
-    const C=`<@${t.userId}>`,X=`<@${t.claimedBy}>`,refund=e.state==="refunded";
-    const emb=kEmbed("Ticket","mute").setTitle("What Next?").setDescription([
-      refund?`${C}, the deal was called off and the crypto went back to <@${e.depositorId}>.`:`${C}, the deal was cancelled. Nothing was sent.`,
-      `**Continue Ticket**  ·  another exchanger can take it.\n**Close Now**  ·  close this ticket.`,
-      kNote(`Try again with ${X}? Type \`$mm\`.`)].join("\n\n")).setFooter(kFoot("Only the client chooses Continue Ticket"));
-    const sent=await ch.send({content:C,embeds:[emb],components:[afterRow()],allowedMentions:{users:[t.userId]}}).catch(err=>{console.error("[after] card:",err&&err.message);return null;});
+    const C=`<@${t.userId}>`,X=`<@${t.claimedBy}>`,say=[`**${C}, what next?**`,`**Continue Ticket**: another exchanger can claim it.`,`**Close Now**: this ticket closes.`,`-# Try again with ${X}? Type \`$mm\`.`].join("\n");
+    // v75: the card that says so carries the question (one card, not two). Only when it isn't there any more, a new one is posted.
+    const card=e.cardId?await mmCardOf(ch,e.cardId):null;let sent=null;
+    if(card){const emb=mmCardV21(e);emb.setDescription(`${emb.data.description||""}\n\n${say}`);if(await card.edit({embeds:[emb],components:[afterRow()],attachments:[]}).then(()=>true).catch(()=>false))sent=card;}
+    if(!sent)sent=await ch.send({content:C,embeds:[strip(kEmbed("Ticket","mute").setAuthor(null).setTitle("What Next?").setDescription(say),"off")],components:[afterRow()],allowedMentions:{users:[t.userId]}}).catch(err=>{console.error("[after] card:",err&&err.message);return null;});
+    if(sent)await liveSet(ch,sent,"after");
     if(sent)mmSaveTicket(ch.id,x=>{x.after={id:e.id,kind:e.state,msgId:sent.id,at:Date.now(),ex:x.claimedBy};});
     log(ch.guild,`DEAL CALLED OFF: #${ch.name} | ${e.id} ${e.state} | client <@${t.userId}> | exchanger <@${t.claimedBy}>`);
     return sent;
@@ -12033,12 +12272,11 @@ async function afterContinue(interaction){
   await interaction.deferUpdate().catch(()=>{});
   const prev=t.claimedBy;
   t.passed={...(t.passed||{}),[prev]:Date.now()};                     // the exchanger who had it can't take it again (J can)
-  const ok=await releaseClaim(ch,t,tickets,{by:uid,title:"Ticket Open Again",lead:`The deal with <@${prev}> was called off. <@${t.userId}> wants to keep going, so another exchanger can claim this ticket now.`});
+  const ok=await releaseClaim(ch,t,tickets,{by:uid,title:"Ticket Open Again",lead:`The deal with <@${prev}> was called off. Another exchanger can claim it now.`});
   if(!ok){
     if(t.passed)delete t.passed[prev];_mem.tickets=tickets;save("tickets",tickets);
     return interaction.followUp({content:"I couldn't reopen the ticket just now. Nothing changed. Try again in a moment.",flags:64}).catch(()=>{});
   }
-  await interaction.editReply({content:null,embeds:[kEmbed("Ticket","ok").setTitle("Ticket Continues").setDescription(`<@${prev}> stepped away. Any other exchanger can claim this ticket now.`)],components:[]}).catch(()=>{});
   log(ch.guild,`CONTINUE: #${ch.name} | ${uid===t.userId?"client":"by "+uid} | released <@${prev}> (can't claim it again)`);
 }
 
@@ -12046,14 +12284,15 @@ async function afterContinue(interaction){
 // ticket and becomes the ticket's panel, so later claims / completions keep its buttons up to date.
 async function postOpenPanel(channel,ticket,{title,lead,known,only,pingClient=true}){
   const roles=only?_rolesThatSee(channel,only,known):ticketPingRoles(channel,ticket,known);       // `only` = just these roles (a method was added: only its exchangers need to hear)
-  const row=panelRow(ticket);
-  const embed=kEmbed("Ticket").setTitle(title)
-    .setDescription(`${kHero(dealOf(ticket).hero)}\n${lead}`)
-    .setFooter(kFoot(ticket.claimedBy?"Press Hop In to join this ticket":"Press Claim Ticket to take it")).setTimestamp();
-  const content=[...roles.map(r=>`<@&${r}>`),...(pingClient?[`<@${ticket.userId}>`]:[])].join(" ");
+  ticket.headNote={title,lead};
+  const {key:_k,...p}=await headPayload(channel.guild,ticket),old=ticket.panelMessageId;
+  const content=[...(pingClient?[`<@${ticket.userId}>`]:[]),...roles.map(r=>`<@&${r}>`)].join(" ");
   warnUnpingable(channel.guild,roles);
-  const sent=await channel.send({content,embeds:[embed],components:row?[row]:[],allowedMentions:{roles,users:pingClient?[ticket.userId]:[]}}).catch(e=>{console.error("[panel] couldn't post:",e.message);return null;});
-  if(sent){ticket.panelMessageId=sent.id;save("tickets",_mem.tickets);}
+  const sent=await channel.send({...(content?{content}:{}),...p,allowedMentions:{roles,users:pingClient?[ticket.userId]:[]}}).catch(e=>{console.error("[panel] couldn't post:",e.message);return null;});
+  if(sent){                                                           // v75: one first card per ticket: the one before it goes
+    ticket.panelMessageId=sent.id;ticket.cardMessageId=sent.id;save("tickets",_mem.tickets);
+    if(old&&old!==sent.id){const m=await channel.messages.fetch(old).catch(()=>null);if(m)await m.delete().catch(()=>{});}
+  }
   return sent;
 }
 // Every role that handles exchanges: the payment-method roles and the general exchanger role
@@ -12101,11 +12340,11 @@ async function openToAllExchangers(channel,ticket,tickets,{by=null}={}){
   ticket.openToAll=true;ticket.openToAllAt=Date.now();ticket.openToAllBy=by;
   tickets[channel.id]=ticket;_mem.tickets=tickets;save("tickets",tickets);
   const lead=ticket.claimedBy
-    ?`This ticket is open to **all exchangers**. <@${ticket.claimedBy}> is handling it — anyone else can press **Hop In** to join.`
-    :`This ticket is open to **all exchangers**, whatever their payment method. Press **Claim Ticket** to take it.`;
+    ?`<@${ticket.claimedBy}> has it. Every other exchanger can press **Hop In** to help.`
+    :`Every exchanger can claim it, whatever payment method they take.`;
   const oldPanel=await findPanelMessage(channel,ticket);
   const fresh=await postOpenPanel(channel,ticket,{title:`Open to All Exchangers`,lead,known:granted});   // the roles opened a moment ago are pinged too
-  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.edit({components:[]}).catch(()=>{});}
+  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.delete().catch(()=>{});}
   else await refreshPanel(channel,ticket);
   log(guild,`OPEN TO ALL: #${channel.name} | by ${by} | ${opened} role(s) can now see it${failed.length?` | COULDN'T OPEN TO ${failed.join(", ")}`:""}`);
   return {ok:true,opened,failed,posted:!!fresh};
@@ -12302,38 +12541,63 @@ function ticketNextSteps(t){
   if(t.mmStage&&MM_NEXT_TEXT[t.mmStage])return MM_NEXT_TEXT[t.mmStage];
   return "1. Agree the wallet and the amounts here.\n2. Exchange.\n3. Your exchanger marks it complete, then you confirm.";
 }
-// The ticket's first card: title, the deal, who has it and where it stands, what happens next. It is drawn again whenever the ticket changes (a claim,
-// a method added, a completion...), from what createTicket kept in t.card. opts.hint = the "Add Method" tip for a one-method ticket, shown as it is first drawn.
-function buildTicketCard(t,opts){
-  const d=dealOf(t),c=t.card||{};
-  const open=!t.status||t.status==="open",waiting=open&&!t.claimedBy;
-  const intro=!open?(t.status==="vouched"?"This exchange is complete. Thank you for using Konvert.":"This ticket is closed.")
-    :!waiting?`Welcome, <@${t.userId}>. <@${t.claimedBy}> is handling your exchange.`
-    :(t.method==="buyforyou"||t.method==="custom")
-      ?`${CONFIG.HELPER_ROLE?`<@&${CONFIG.HELPER_ROLE}>`:"@Helper"} — New **${d.label}** ticket opened.`
-      :`Welcome, <@${t.userId}>. An exchanger will claim your ticket shortly.`;
-  // How to reach more exchangers: right after opening, a one-method ticket is told it can add more (the ten-minute prompt is a message of its own)
-  const tip=waiting&&canAddMethod(t)&&opts&&opts.hint&&!isMultiMethod(t)?"\n*Tip: press Add Method, and more exchangers can claim it.*":"";
-  const next=ticketNextSteps(t);
-  return kEmbed("Ticket").setTitle(t.method==="crypto"?"Crypto to Crypto Exchange":(t.method==="buyforyou"||t.method==="custom")?d.label:`${d.label} Exchange`)
-    .setDescription(`${dealHead(d,c.notes||[])}\n${kLedger(dealRows(d,{rate:c.rate!=null?c.rate:null,coinAmt:c.coinAmt||null}))}${intro}${tip}`)
-    .addFields(
-      {name:"Status",value:ticketStatusText(t),inline:true},
-      {name:"Exchanger",value:t.claimedBy?`<@${t.claimedBy}>`:"Unclaimed",inline:true},
-      {name:"Opened",value:`<t:${Math.floor((t.createdAt||Date.now())/1000)}:R>`,inline:true},
-      ...(isMultiMethod(t)?[{name:"Accepted Methods",value:t.methods.map(methodLabel).join("  ·  "),inline:false}]:[]),
-      ...(next?[{name:"What happens next",value:next,inline:false}]:[]))
-    .setImage(IMG.BANNER).setTimestamp(t.createdAt||Date.now()).setFooter(kFoot("All communication stays in this ticket"));
+// ═══ v75: the ticket's first card ═══ one slim card: a picture (what goes in, what comes out, and a red light until somebody claims it, then who that is), one small line, the buttons.
+// "Maka - Up To $50" -> "Maka" (the limit has its own place)
+const LIMIT_TAIL=/\s*[|\-\u2013\u2014\u00B7:~([]*\s*(?:(?:goes?\s+)?up\s*to\b|use\s*mm\b|mm\s*always|always\s*mm|limit\b|\$\s*\d).*$/i;
+const shortName=n=>String(n||"").replace(LIMIT_TAIL,"").trim()||String(n||"");
+const payMark=v=>({sign:(methodLabel(v)||"?")[0].toUpperCase(),fill:METHOD_TINT[v]||"#4b5a78"}),coinMark=n=>({coin:saidCoin(n)||String(n||"?").toUpperCase().split(/\s+/)[0].slice(0,10)});
+const feeWord=(t,d)=>{const r=t.card&&t.card.rate!=null?t.card.rate:null;return d.gift||d.fee==null?"":r!=null&&d.fee<=d.amount*r/100+0.005?`after the ${r}% fee`:`after the ${fmtUSD(d.fee)} fee`;};
+// The two sides of a ticket, as the picture shows them (one side for orders that are agreed in the ticket)
+function headSides(t){
+  const d=dealOf(t),pay=()=>{const m=ticketMethods(t);return isMultiMethod(t)?{mark:payMark(m[0]),name:`${methodLabel(m[0])} +${m.length-1}`,list:m.map(methodLabel).join(", ")}:{mark:payMark(t.method),name:methodLabel(t.method)};},coin=n=>({mark:coinMark(n),name:n});
+  if(d.plain)return {la:"CLIENT WANTS",a:{mark:{sign:(d.label||"K")[0].toUpperCase(),fill:"#4b5a78"},value:d.amount>0?fmtUSD(d.amount):"",name:d.label}};
+  const give=d.c2c||t.direction==="receive"?coin(d.giveName):pay(),get=d.c2c?coin(d.getName):t.direction==="receive"?pay():coin(d.getName),c=t.card||{},fee=feeWord(t,d);
+  const about=c.coinAmt&&d.net!=null&&!d.c2c&&t.direction==="send"?`${+Number(c.coinAmt).toFixed(4)||c.coinAmt} ${d.getName}`:"";
+  return {la:"CLIENT SENDS",lb:"CLIENT GETS",a:{mark:give.mark,value:d.amount>0?fmtUSD(d.amount):"",name:give.name,sub:give.list||""},
+    b:{mark:get.mark,value:d.net!=null?fmtUSD(d.net):"",name:get.name,sub:get.list||[about,fee].filter(Boolean).join(", ")||(d.gift||d.net==null?"agreed in this ticket":"")}};
 }
-// Redraws the ticket's first card (best effort: a failed edit never stops the ticket)
-async function refreshTicketCard(ch,ticket){
-  if(!ticket.card||!ticket.cardMessageId)return;
-  try{
-    const msg=await ch.messages.fetch(ticket.cardMessageId).catch(()=>null);
-    if(!msg)return;
-    await msg.edit({embeds:[buildTicketCard(ticket),...(msg.embeds||[]).slice(1)]});
-  }catch(e){console.error("[card] refresh failed:",e.message);}
+async function headWho(guild,t){
+  const id=t.claimedBy,m=guild?await guild.members.fetch(id).catch(()=>null):null,kind=(t.ownerClaim&&"owner")||staffKind(m)||"exchanger",r=exchangerRecord(id),lim=t.claimLimit;
+  return {id,name:shortName(await xcName(guild,id,"Exchanger")),face:m?await faceBuf(m):null,kind,line:[kind==="owner"?"Konvert owner":kind==="staff"?"Konvert staff":"Konvert exchanger",...(r.n?[nExchanges(r.n),formatVolumeShort(r.vol)]:["new here"])].join("  \u00B7  "),
+    pill:kind==="owner"||!lim?null:lim.mm?"ALWAYS MIDDLEMAN":lim.amount>0?`UP TO ${fmtUSD(lim.amount).replace(/\.00$/,"")}`:null};
 }
+// Where the ticket stands, as the picture says it: {state, say, right}
+function headState(t){
+  if(t.review)return {state:"review",say:"Is this right?",right:"Nothing is sent yet"};
+  if(t.status==="vouched")return {state:"done",say:"Exchange complete"};
+  if(t.status&&t.status!=="open")return {state:"closed",say:"Ticket closed"};
+  if(t.reported)return {state:"hold",say:"On hold. Don't send anything",right:"J is looking"};
+  if(t.claimedBy)return {state:"claimed"};
+  return {state:"open",say:"Don't send anything yet",right:t.method==="custom"||t.method==="buyforyou"?"Calling helpers":"Calling exchangers"};
+}
+const _headPics=new Map();
+async function headPic(guild,t){
+  const st=headState(t),who=st.state==="claimed"?await headWho(guild,t):null,sides=headSides(t),d={...sides,...(t.review?{la:sides.b?"YOU SEND":"YOU WANT",lb:"YOU GET"}:{}),...st,...(who?{who}:{})},key=JSON.stringify(d,(k,v)=>k==="face"?(v?"f":""):v),hit=_headPics.get(key);
+  if(hit)return {buf:hit,key};
+  const buf=await art("ticket",d,{ms:4000});if(buf)v2Put(_headPics,key,buf,60);return {buf,key};
+}
+const headAlt=t=>{const d=dealOf(t),st=headState(t);return `${d.plain?`The client wants: ${d.hero}`:`The client sends ${d.give} and gets ${d.get}`}. ${st.say||""}`.trim();};
+// The words on it. o.pic false = the picture could not be made, so the card says the deal itself
+const HEAD_DM="Anyone who DMs you about this exchange is a scammer, even if it looks like J or staff.";      // v75: the one warning that stops most fakes
+function buildTicketCard(t,o={}){
+  const d=dealOf(t),open=!t.status||t.status==="open",tone=t.status==="vouched"?"ok":!open?"mute":t.reported?"bad":"brand",L=[];
+  const emb=kEmbed("Ticket",tone).setAuthor(null);
+  if(o.pic===false)L.push(kHero(d.hero),...(open&&t.claimedBy?[`<@${t.claimedBy}> has this ticket.`]:open?[`**${headState(t).say}.**`]:[]));
+  if(t.headNote&&open&&!t.claimedBy){emb.setTitle(t.headNote.title);L.push(t.headNote.lead);}
+  if(!open)L.push(t.status==="vouched"?"-# Thank you for using Konvert.":"-# Nothing more happens in this ticket.");
+  else if(t.reported)L.push(`${BOSS} is looking at this ticket. **Don't send anything until ${BOSS} writes here.**`);
+  else if(t.claimedBy)L.push(`**Only deal with <@${t.claimedBy}>, and only here.**`,`-# ${HEAD_DM}`);
+  else if((t.method==="buyforyou"||t.method==="custom")&&!t.headNote)L.push(`New **${d.label}** order.`);
+  if(open&&!t.reported&&!t.claimedBy)L.push("**Only send when this ticket says so.**",`-# ${HEAD_DM}`);
+  return emb.setDescription(L.join("\n"));
+}
+async function headPayload(guild,t){
+  const {buf,key}=await headPic(guild,t).catch(e=>{console.error("[panel] picture:",e.message);return {buf:null,key:""};}),emb=buildTicketCard(t,{pic:!!buf}),row=panelRow(t);
+  if(buf){emb.setImage("attachment://ticket.webp");emb.data.kx={alt:headAlt(t)};}
+  return {key:buf?key:"",embeds:[emb],components:row?[row]:[],files:buf?[{attachment:buf,name:"ticket.webp"}]:[],allowedMentions:{parse:[]}};
+}
+// (the two names older code uses for "draw the first card again")
+const refreshTicketCard=(ch,ticket)=>refreshPanel(ch,ticket);
 // Brings the channel's name and topic, and the ticket card, in line with the ticket's methods. The rename is not awaited: Discord allows two of them
 // per channel every ten minutes, and a queued one must never hold the ticket up.
 const _methodSync=new Map();           // channel id -> the name and topic last asked for (a rename still queued must not make the next one look unnecessary)
@@ -12379,9 +12643,8 @@ async function addMethodPrompt(interaction){
   if(why)return interaction.reply({content:why,flags:64});
   const {room,menu}=addMethodMenu(ticket);
   return interaction.reply({
-    embeds:[kEmbed("Ticket").setTitle(`Add a Payment Method`)
-      .setDescription(`${kHero(dealOf(ticket).hero)}\n${room===1?"Pick one more method. Its exchangers will be notified and can claim this ticket.":`Pick up to ${room} more. Exchangers for each will be notified, and any of them can claim this ticket.`}`)
-      .setFooter(kFoot("Your ticket stays open while you wait"))],
+    embeds:[kEmbed("Ticket").setAuthor(null).setTitle("Add A Payment Method")
+      .setDescription(room===1?"Pick one more. Its exchangers are called right away and can claim this ticket.":`Pick up to ${room} more. Their exchangers are called right away, and any of them can claim this ticket.`)],
     components:[new ActionRowBuilder().addComponents(menu)],flags:64});
 }
 async function addMethods(interaction){
@@ -12424,11 +12687,12 @@ async function addMethods(interaction){
   await syncTicketMethod(ch,ticket);
   const names=joinOr(fin.map(methodLabel));
   const oldPanel=await findPanelMessage(ch,ticket);
-  const fresh=await postOpenPanel(ch,ticket,{title:`Methods Added`,lead:`<@${ticket.userId}> now also accepts **${names}**. Exchangers for ${fin.length>1?"these methods":"this method"} can claim this ticket.`,known:granted,only:rolesForMethods(fin),pingClient:false});
-  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.edit({components:[]}).catch(()=>{});}
+  const fresh=await postOpenPanel(ch,ticket,{title:`Methods Added`,lead:`<@${ticket.userId}> also takes **${names}** now, so more exchangers can claim it.`,known:granted,only:rolesForMethods(fin),pingClient:false});
+  if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.delete().catch(()=>{});}
   else await refreshPanel(ch,ticket);
-  await retireNudge(ch,ticket,interaction.message&&interaction.message.id);        // the ten-minute prompt is no longer needed (if it was the one used, it becomes this confirmation)
-  await interaction.editReply({content:"",embeds:[kEmbed("Ticket","ok").setTitle(`Method Added`).setDescription(`${kHero(dealOf(ticket).hero)}\n${names} exchangers have been notified.`)],components:[]}).catch(()=>{});
+  const hint=!!(ticket.nudgeMessageId&&interaction.message&&ticket.nudgeMessageId===interaction.message.id);
+  await retireNudge(ch,ticket);                                       // the ten-minute hint is no longer needed (v75: also when it was the one used: the new first card says what was added)
+  if(!hint)await interaction.editReply({content:`Done. The ${names} exchangers were called.`,embeds:[],components:[]}).catch(()=>{});
   log(interaction.guild,`ADD METHOD: #${ch.name} | ${interaction.user.tag} | +${fin.join(",")} | now ${ticket.methods.join(",")}`);
 }
 // ── end Several payment methods ──────────────────────────────────────────────────────────────────────────────
@@ -12457,9 +12721,9 @@ const SAFETY={
   rank:{watch:1,caution:2,critical:3},
   // most one kind of signal can add. Client words first (weak: without an accusation they pile up to 66), then what the exchanger does.
   caps:{accuse:60,demand:30,missing:20,chase:10,worry:6,
-        steer:40,sensitive:70,discredit:40,pressure:40,advance:35,refuse:30,addr:25,stall:12,ignored:60},
+        first:80,steer:40,sensitive:70,discredit:40,pressure:40,advance:35,refuse:30,addr:25,stall:12,ignored:60},
   points:{accuse:50,demand:20,missing:10,chase:5,worry:3},
-  conduct:["steer","sensitive","discredit","pressure","advance","refuse","addr","stall","ignored"],   // the exchanger's own doing
+  conduct:["first","steer","sensitive","discredit","pressure","advance","refuse","addr","stall","ignored"],   // the exchanger's own doing
   realConduct:25,              // this much conduct (or any accusation) is real evidence: a stray outside link (20) or a stall excuse (12) is not
   cautionConduct:30,           // caution needs at least this much from the exchanger's side, whatever the client says
   criticalConduct:60,          // ...and an automatic freeze (critical) this much in real deeds (silence and excuses are not deeds): one outside link or one steering attempt is never enough
@@ -13079,6 +13343,7 @@ function resetSafetyFields(t){
   clearTicketRisk(t,{byOwner:false});
   delete t.riskCleared;delete t.safetyNoticeAt;delete t.siblingsNotified;delete t.clientHeld;
   delete t.checkinPlan;delete t.checkinRolls;
+  for(const k of ["said","saidMsg","addrs","tricks","trickTold","firstAskAt","clientFlag"])delete t[k];      // v75
 }
 
 // ---- 3. Holds: a flagged exchanger can't take new tickets until an owner has looked ----
@@ -13455,6 +13720,162 @@ async function handleRiskButton(interaction){
   }
 }
 // ── end Safety system ────────────────────────────────────────
+
+// ═══ v75: the tricks ═════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// A known trick is answered at once, in one short card, for the person it is aimed at. The card never calls anybody a scammer: it says what to do. Each kind comes once per ticket.
+//   · "you send first" from the one who goes first            · "send it to my address" while the middleman waits for the crypto
+//   · passwords, codes, access to a device                    · an extra fee before the money comes
+//   · a different address than the one they gave before (also when an old message is edited)
+//   · from whoever pays by PayPal, Zelle...: "I paid too much, send the rest back" · "it says pending" · "my brother pays" · "as goods and services" · "check your email"
+//   · out of this ticket: DMs, another app, another server
+// What an exchanger does this way also counts in the safety system. Two different tricks from a client: J is told.
+const _DETAIL="address|addy|addr|wallet|e-?mail|tag|cash\\s?tag|handle|qr|screen\\s?shots?|ss|proof|link|details?|info|number|invoice|codes?|pics?|pictures?|photos?|name|message|msg|txid|hash|id|username|(?:your|ur)\\s+(?:paypal|pp|cash\\s?app|zelle|venmo|interac|e-?transfer|apple\\s?pay|google\\s?pay|chime|revolut|skrill|upi|iban|bank)";
+const _G=`(?:(?!\\b(?:${_DETAIL})\\b)[^.?!])`,_GIVE="(?:go|going|send|sending|pay|paying|transfer|transferring|drop|deposit)",_FIRST="\\bfirst\\b(?!\\s+(?:time|thing|one|name|of\\s+all|order|exchange|trade|deal))";
+const _R=x=>new RegExp(x);
+const _FIRST_YOU=[
+  _R(`\\b(?:you|u|ya|client)\\s+(?:(?:should|can|could|have\\s+to|need\\s+to|needa|gotta|must|will|would|wanna|want\\s+to|please|pls|plz|just|always|usually|gonna)\\s+)*${_GIVE}\\b${_G}{0,30}${_FIRST}`),
+  _R(`(?:^|[,.;!?]\\s*)(?:(?:ok|okay|k|alright|so|bro|bruh|hey|hi|yo|please|pls|plz|just|and|then|trust\\s+me|can\\s+you|could\\s+you|can\\s+u)[\\s,]+)*(?:go|send|pay|transfer|drop|deposit)\\b${_G}{0,30}${_FIRST}`),
+  _R(`\\b(?:clients?|customers?|buyers?|sellers?)\\s+(?:always\\s+|usually\\s+|have\\s+to\\s+|must\\s+)?(?:go|goes|send|sends|pay|pays)\\b${_G}{0,20}${_FIRST}`),
+  _R(`\\b(?:i|we|i'll|ill|we'll|i\\s+will|i\\s+can)\\s+(?:(?:only|just|always|usually|then)\\s+)*(?:send|pay|release|transfer)\\b[^.?!]{0,25}\\b(?:after|once|when|as\\s+soon\\s+as)\\s+(?:(?:you|u)\\s+(?:send|sent|pay|paid|go|went|transfer)|i\\s+(?:receive|received|(?:get|got|see)\\s+(?:it|yours|the|ur|your)))\\b(?!\\s+(?:${_DETAIL})\\b)`),
+  _R(`\\b(?:after|once|when|as\\s+soon\\s+as)\\s+(?:(?:you|u)\\s+(?:send|sent|pay|paid|transfer)|i\\s+(?:receive|received|(?:get|got|see)\\s+(?:it|yours|the|ur|your)))\\b(?!\\s+(?:${_DETAIL})\\b)${_G}{0,30}\\b(?:i|i'll|ill|we|we'll)\\b[^.?!]{0,12}\\b(?:send|pay|release|transfer)\\b`),
+  _R(`\\b(?:send|pay|transfer)\\b${_G}{0,40}\\b(?:then|and\\s+then|n\\s+then|after\\s+that|and)\\s+(?:i|i'll|ill|we|we'll|i\\s+will)\\b\\s*(?:(?:will|then|can|just)\\s+)*(?:send|pay|release|transfer)\\b`)
+];
+const _FIRST_NO=/\b(?:i|we)\s*(?:don'?t|dont|never|can'?t|cant|cannot|won'?t|wont|am\s+not|'m\s+not|ain'?t|not)\s+(?:(?:going\s+to|gonna|really|usually|ever)\s+)*(?:go|send|pay|going|sending|paying)\b[^.?!]{0,12}\bfirst\b/;
+// The exchanger (who sends first) wants the client to send first
+function asksFirst(raw){
+  const t=_norm(raw);if(!t||t.length>400)return false;
+  if(_FIRST_NO.test(t)||/^(?:(?:sorry|no|nah|bro)[\s,]+)*(?:never|not)\s+(?:going|sending|paying)\s+first\b/.test(t))return true;
+  if(/\b(?:i|i'll|ill|i'm|im|we|we'll|let\s+me|wants?\s+me\s+to)\s+(?:(?:will|can|am|always|usually|going\s+to|gonna|to)\s+)*(?:go|send|pay|going|sending|paying)\b[^.?!]{0,15}\bfirst\b/.test(t))return false;      // "I go first, then you send"
+  return _FIRST_YOU.some(re=>_live(t,re));
+}
+// "send it straight to me", "my wallet instead" while the crypto belongs to the middleman
+const _DIRECT=/\b(?:send|pay|transfer|deposit|drop)\b[^.?!]{0,30}\b(?:direct(?:ly)?\b|straight\b|to\s+me\b|to\s+my\s+(?:wallet|address|addy|addr)\b|to\s+(?:this|that)\s+(?:wallet|address|addy|one)\b|(?:here|this\s+one|my\s+(?:wallet|address|addy))\s+instead\b)/;
+const _T_OVER=/\b(?:over\s*paid|over\s*payment|(?:paid|sent)\s+(?:(?:you|u|u\s+guys|him|them|it)\s+)?(?:(?:way|a\s+bit|a\s+little)\s+)?(?:too\s+much|extra|more\s+than\s+(?:i|we|you|u|needed|agreed)))\b|\b(?:refund|return|send\s+(?:me\s+)?back|give\s+(?:me\s+)?back|send)\b[^.?!]{0,20}\b(?:the\s+)?(?:difference|extra|excess|overpay\w*|rest\s+back|remaining\s+back|change\s+back)\b/;
+const _T_PEND=/\b(?:is|it's|its|says?|said|still|shows?|showing|status|marked|as|got|put|went)\s+(?:(?:a|it|on|still|as)\s+)*(?:pending|on\s+hold|hold|held|under\s+review|unclaimed|e-?check)\b|\b(?:pending|on\s+hold|e-?check)\b[^.?!]{0,30}\b(?:payment|paypal|transfer|money|zelle|venmo)\b|\b(?:payment|paypal|transfer|money|zelle|venmo)\b[^.?!]{0,20}\b(?:pending|on\s+hold|under\s+review|e-?check)\b/;
+const _WHO="(?:friends?|brothers?|bro|sisters?|sis|mom|mum|mother|dad|father|parents|wife|husband|gf|bf|girlfriend|boyfriend|girl|cousin|uncle|aunt|aunty|roommate|boss|co-?worker|son|daughter|buddy|homie|partner|grandma|grandpa|family)";
+const _T_THIRD=[
+  _R(`\\b(?:my|his|her|a|our|the)\\s+${_WHO}(?:'?s)?\\b[^.?!]{0,30}\\b(?:pay(?:s|ing)?|send(?:s|ing)?|sent|paid|account|acc|acct|card|name|paypal|zelle|cash\\s?app|venmo|interac|bank)\\b`),
+  _R(`\\b(?:from|under|with|in|on|using|through)\\s+(?:a\\s+|an\\s+)?(?:different|another|other|someone\\s+else'?s|somebody\\s+else'?s)\\s+(?:person'?s?\\s+)?(?:name|account|acc|acct|person|paypal|zelle|cash\\s?app|venmo|bank)\\b`),
+  /\b(?:someone|somebody)\s+else\s+(?:is\s+|will\s+|'ll\s+|is\s+going\s+to\s+|gonna\s+|has\s+)*(?:pay|paying|pays|paid|send|sending|sends|sent)\b/,
+  /\bnot\s+(?:from\s+)?my\s+(?:own\s+)?(?:name|account|paypal|acc|acct)\b/];
+const _T_GOODS=/\b(?:goods\s*(?:and|&|n)?\s*services?|g\s?&\s?s|gns|g\s?n\s?s|business\s+payment|as\s+a\s+(?:purchase|business)|buyer'?s?\s+protection|purchase\s+protection)\b/;
+const _T_MAIL=/\b(?:check|see|look\s+(?:at|in)|open|read|got|get|received?|sent\s+you|sends?\s+you)\b[^.?!]{0,25}\b(?:e-?mails?|spam|junk|gmail|inbox\s+for)\b/;
+// Out of this ticket: the same signs the safety system knows (not "skip the middleman", which isn't leaving)
+function leadsAway(raw){
+  const t=_norm(raw);if(_STEER.some(([re,,,tag,unless],i)=>i<8&&!tag&&_live(t,re)&&!(unless&&unless.test(t))))return true;
+  return /(?:^|[\s(/<])(?:discord\.gg|dsc\.gg|discord(?:app)?\.com\/invite|t\.me|telegram\.me|wa\.me)\/[\w+-]+/i.test(String(raw||""));
+}
+const asksSecret=raw=>{const t=_norm(raw),x=_SENS.find(([re])=>_live(t,re));return x?x[2]:null;};
+const asksMore=raw=>{const t=_norm(raw);return _ADV.some(re=>_live(t,re))&&!_ADV_OK.test(t);};
+// What the one who pays by PayPal, Zelle... says: the trick in it, or null
+function payTrick(raw,p){
+  const t=_norm(raw),s=String(raw||"").toLowerCase();if(!t)return null;
+  if(_T_OVER.test(t)&&!/\b(?:did|have|has)\s+(?:i|you|u)\s+over/.test(t))return "over";
+  if(_T_THIRD.some(re=>_live(t,re)||(re===_T_THIRD[3]&&re.test(t))))return "third";
+  if(p&&(_live(t,_T_GOODS)||/(?:^|\s)g\s?&\s?s\b/.test(s)&&!_NOT.test(t)))return "goods";
+  if(_live(t,_T_PEND)&&!/\b(?:ltc|btc|eth|sol|usdt|usdc|xrp|bnb|doge|trx|crypto|coins?|block\s*chain|confirmations?|confs?|txid|hash|network|blocks?)\b/.test(t))return "pend";      // (a coin on its way is something else)
+  if(_live(t,_T_MAIL)&&!/\b(?:my|your|ur|the)\s+(?:paypal\s+|pp\s+|zelle\s+|interac\s+)?e-?mail\s+(?:is|address)\b|\bwhat(?:'?s| is)\b/.test(t))return "mail";
+  return null;
+}
+// Who pays in PayPal, Zelle... and who gets it ({payer, payee}), or null (crypto for crypto, a gift card, an open order)
+const fiatSides=t=>{const d=dealOf(t);return !t.claimedBy||d.plain||d.gift||d.c2c||(t.direction!=="receive"&&t.direction!=="send")?null:payPeople(t);};
+const coinGiver=(t,e)=>(e&&e.depositorId)||(t.mmFlow&&t.mmFlow.sender)||(t.direction==="send"&&t.method!=="crypto"?t.claimedBy:t.userId);      // who puts the crypto in
+const shortAddr=a=>String(a).length>14?`${String(a).slice(0,6)}…${String(a).slice(-6)}`:String(a);
+// The card for one trick. to = who it is for
+function trickCard(kind,o){
+  const to=`<@${o.to}>`,by=`<@${o.by}>`,pay=o.pay||"the app",card=(title,text,tone,...b)=>({content:to,embeds:[kEmbed("Safety",tone||"warn").setAuthor(null).setTitle(title).setDescription(text)],components:b.length?[new ActionRowBuilder().addComponents(...b)]:[],allowedMentions:{users:[o.to]}});
+  const mm=kBtn("mm_start","Use Middleman",ButtonStyle.Success);
+  switch(kind){
+    case "first":return card("Don't Send First",`**${to}, don't send anything yet.** ${by} sends first in this exchange.\nThey still want you to go first? Press **Use Middleman**, or **Flag Ticket** on the first card.`,"bad",mm);
+    case "direct":return card("Only The Address On My Card",`**${to}, don't send to any other address**, whoever posts it and whatever the reason.\n-# The crypto is only safe when my card says Funds Secured.`,"bad");
+    case "secret":return card("Never Share That",`**${to}, never give anybody a password, a code, a recovery phrase or access to your device.** No exchange needs it.`,"bad");
+    case "fee":return card("No Extra Fee",`**${to}, don't pay anything on top.** The fee is already in the amount, and nothing has to be paid to release your money.`,"bad");
+    case "addr":return card("The Address Changed",`${by} gave \`${shortAddr(o.was)}\` before, and ${o.edited?"changed that message to":"now"} \`${shortAddr(o.now)}\`.\n**${to}, ask which one is right before you send.** Doesn't sound like them? Press **Flag Ticket**.`,"bad");
+    case "over":return card("Don't Send Money Back",`**${to}, never send money back for an "overpayment".** The first payment can be taken back later, and you lose both.\n-# Really too much? Refund it inside ${pay}, on that same payment. Or ask ${BOSS}.`,"bad");
+    case "third":return card("Only From Their Own Account",`**${to}, only accept a payment from ${by}'s own account.** Money from somebody else's account is often stolen, and it gets taken back from you.`,"bad");
+    case "goods":return card("Only Friends And Family",`**${to}, don't accept Goods and Services.** That kind of payment can be taken back after you sent your part.`,"bad");
+    case "pend":return card("Pending Is Not Paid",`**${to}, wait until it's in your balance.** A payment that is pending or on hold can still be cancelled.`);
+    case "mail":return card("An Email Is Not A Payment",`**${to}, open ${pay} itself.** Only the balance there counts. Emails and screenshots can be faked.`);
+    case "away":return {embeds:[kEmbed("Safety","warn").setAuthor(null).setTitle("Stay In This Ticket").setDescription("Keep everything here. In DMs, on another app or in another server nobody can protect either of you.")],allowedMentions:{parse:[]}};
+    case "later":return {embeds:[kEmbed("Safety").setAuthor(null).setDescription(`${to}, that address is for later. ${by} sends first, and this ticket says when it's your turn.`)],allowedMentions:{parse:[]}};
+  }
+  return null;
+}
+const TRICK_STAY_MS=60*60*1000,_trickAt=new Map();let TRICK_GAP_MS=15*1000;
+async function trickSay(ch,t,kind,o){
+  if(Date.now()-(_trickAt.get(ch.id)||0)<TRICK_GAP_MS&&!["first","direct","addr","secret"].includes(kind))return null;      // (never a wall of cards: the small ones wait their turn)
+  const said=t.said||{};if(kind==="addr"?(said.addr||0)>=3:said[kind])return null;
+  v2Put(_trickAt,ch.id,Date.now(),500);
+  mmSaveTicket(ch.id,x=>{x.said={...(x.said||{}),[kind]:kind==="addr"?((x.said||{}).addr||0)+1:Date.now()};});
+  const p=trickCard(kind,o);if(!p)return null;
+  const m=await mmSayTemp(ch,p,TRICK_STAY_MS);
+  if(m&&["first","direct","later"].includes(kind))mmSaveTicket(ch.id,x=>{x.saidMsg={...(x.saidMsg||{}),[kind]:m.id};});      // (these are over when the first payment is there)
+  log(ch.guild,`TRICK: #${ch.name} | ${kind} | by <@${o.by}> | told <@${o.to}>${o.text?` | ${String(o.text).replace(/`/g,"'").replace(/\s+/g," ").slice(0,120)}`:""}`);
+  return m;
+}
+// "Don't send first" and the like go when they are no longer true
+async function trickOver(ch){
+  const t=mmTicketOf(ch.id),ids=Object.values((t&&t.saidMsg)||{});if(!ids.length)return;
+  mmSaveTicket(ch.id,x=>{delete x.saidMsg;});
+  for(const id of ids){const m=await ch.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});}
+}
+// The address somebody gave, and whether they give another one now (also by editing the old message)
+function addrChange(t,uid,mid,text,edited){
+  const l=addrsIn(text).filter(x=>!tgBotAddr(x.addr));if(l.length!==1)return null;                                      // (two in one message: a choice of networks, not a change)
+  const {addr,fam}=l[0],k=String(addr),had=((t.addrs||{})[uid]||{})[fam],same=(a,b)=>fam==="evm"||/^(?:bc1|ltc1)/i.test(a)?a.toLowerCase()===b.toLowerCase():a===b;
+  if(edited&&!(had&&had.m===mid))return null;
+  return {fam,now:k,was:had&&!same(had.a,k)?had.a:null,save:!had||!same(had.a,k)};
+}
+async function trickMessage(message,t){
+  const ch=message.channel,uid=message.author.id,text=String(message.content||"");
+  if(!t||t.status!=="open"||!t.claimedBy||t.reported||(uid!==t.userId&&uid!==t.claimedBy)||!text.trim()||/^[$/!]/.test(text.trim()))return null;
+  const ex=uid===t.claimedBy,other=ex?t.userId:t.claimedBy,e=mmActive(ch.id),owned=!!t.ownerClaim;if(ex&&(owned||isOwner(uid,message.member)))return null;      // (owners are never judged)
+  const T=turnOf(t),free=turnWanted(t),mmOn=!!(t.mmRequired||t.mmFlow||e),inYet=!!(e&&!["pick","net","await","short"].includes(e.state)),say=(k,o={})=>trickSay(ch,mmTicketOf(ch.id)||t,k,{to:other,by:uid,text,...o});
+  // a different address than before
+  const A=addrChange(t,uid,message.id,text);
+  if(A&&A.save)mmSaveTicket(ch.id,x=>{const m=x.addrs=x.addrs||{};m[uid]={...(m[uid]||{}),[A.fam]:{a:A.now,m:message.id,at:Date.now()}};});
+  if(A&&A.was&&!(e&&inYet)&&!t.completionPending)return say("addr",{was:A.was,now:A.now});
+  const secret=asksSecret(text);if(secret&&!(t.method==="interac"&&/password/.test(secret)))return say("secret");
+  // the one who goes first wants the other one to go first
+  if(free&&T&&!t.turn&&uid===T.first&&!T.own&&asksFirst(text)){
+    if(ex&&safetyApplies(t)&&Date.now()-(t.firstAskAt||0)>60*1000){mmSaveTicket(ch.id,x=>{x.firstAskAt=Date.now();});riskEvent(message.guild,ch,mmTicketOf(ch.id)||t,"first",40,"Exchanger asked the client to send first").catch(err=>console.error("[safety]",err&&err.message));}
+    return say("first");
+  }
+  // the crypto belongs to the middleman, and somebody offers another address for it
+  if(mmOn&&!inYet){const D=coinGiver(t,e),foreign=addrsIn(text).some(x=>!tgBotAddr(x.addr));if(uid!==D&&(foreign||_live(_norm(text),_DIRECT))){if(D===other)return say("direct");}}
+  if(asksMore(text)&&ex)return say("fee");
+  // whoever pays in PayPal, Zelle...
+  const F=fiatSides(t);
+  if(F&&F.payer===uid){
+    const p=payTicketSafe(t),k=payTrick(text,p);
+    if(k){
+      if(!ex&&["over","third","goods","mail"].includes(k)){const x=mmSaveTicket(ch.id,y=>{y.tricks=[...new Set([...(y.tricks||[]),k])];});if(x&&x.tricks.length>=2&&!x.trickTold)trickTell(ch,x,text);}
+      return say(k,{to:F.payee,pay:p?p.name:methodLabel(t.method)});
+    }
+  }
+  if(leadsAway(text))return say("away");
+  if(free&&T&&!t.turn&&uid===T.first&&!T.own&&addrsIn(text).some(x=>!tgBotAddr(x.addr)))return say("later");
+  return null;
+}
+const TRICK_SAY={over:"wanted money back for an overpayment",third:"said that somebody else pays",goods:"wanted to pay as Goods and Services",mail:"pointed to an email as proof"};
+// Two different tricks from one client: J hears about it, once per ticket
+function trickTell(ch,t,text){
+  mmSaveTicket(ch.id,x=>{x.trickTold=Date.now();});
+  const link=ch.guild?`https://discord.com/channels/${ch.guild.id}/${ch.id}`:null;
+  mmAlertOwners({embeds:[kEmbed("Security","warn").setTitle("Careful With This Client").setDescription([`<@${t.userId}> (\`${t.userId}\`) with <@${t.claimedBy}>: ${dealOf(t).hero}`,`The client ${t.tricks.map(k=>TRICK_SAY[k]).filter(Boolean).join(", and ")}.`,`> ${String(text).replace(/\s+/g," ").slice(0,200)}`,kSmall("The exchanger was told what to do. Nothing else happened.")].join("\n"))],components:link?[new ActionRowBuilder().addComponents(kLink("Open Ticket",link))]:[]});
+  log(ch.guild,`TRICKS: #${ch.name} | client <@${t.userId}> | ${t.tricks.join(", ")}`);
+}
+// An old message is edited: a new address in it is a changed address
+function trickEdit(d){
+  try{
+    const uid=d&&d.author&&!d.author.bot?d.author.id:null,t=uid&&(_mem.tickets||{})[d.channel_id];if(!t||t.status!=="open"||!t.claimedBy||(uid!==t.userId&&uid!==t.claimedBy)||typeof d.content!=="string")return;
+    if(uid===t.claimedBy&&t.ownerClaim)return;
+    const A=addrChange(t,uid,d.id,d.content,true);if(!A||!A.was)return;
+    mmSaveTicket(d.channel_id,x=>{const m=x.addrs=x.addrs||{};m[uid]={...(m[uid]||{}),[A.fam]:{a:A.now,m:d.id,at:Date.now()}};});
+    const ch=client.channels.cache.get(d.channel_id),e=mmActive(d.channel_id);if(!ch||(e&&!["pick","net","await","short"].includes(e.state)))return;
+    trickSay(ch,mmTicketOf(d.channel_id)||t,"addr",{to:uid===t.claimedBy?t.userId:t.claimedBy,by:uid,was:A.was,now:A.now,edited:true,text:d.content}).catch(()=>{});
+  }catch(err){console.error("[trick] edit:",err&&err.message);}
+}
 
 function isExchanger(member){
   if(!member)return false;
@@ -14125,7 +14546,147 @@ async function priceSelfCheck(){
 }
 
 const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent,GatewayIntentBits.GuildMembers,GatewayIntentBits.GuildInvites,GatewayIntentBits.DirectMessages],partials:[Partials.Channel]});      // (v50: DMs, for $bal only)
-const state={pending:{},mineGames:{},cooldowns:{},alerts:[],passes:{},c2cSelections:{},feedChannel:null,feedEnabled:false,volumeAdj:{},feeMode:"standard",referralDMsEnabled:true,liveLbMessageId:null,liveLbChannelId:null,promos:{},konvTagUsers:new Set(),exchangerWallets:{},personalWallets:{"SOL":"BKvzCkm4VuKHSwJp9r2ETC1gUxmLxXiFzAxtDrD3a4GP","ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-BNB":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","BTC":"bc1quegp7cr4ulek6aq2aher8mgflfm8r7smpzmk3l","LTC":"Lcdmd7GoVYiHgFit1NajGftM8pwXmr4YNk"},activeGiveaway:null,dualPromo:null};
+// ═══ v75: a card is ONE panel ════════════════════════════════════════════════════════════════════════════════════════════════════
+// Cards are made as always: an embed and its buttons. On the way out to Discord, a card for a ticket is turned into one panel (Discord's "Components V2"): the picture on top, the
+// words under it, the buttons inside. It happens in the one place every message passes through, so the code that makes the cards doesn't have to know about it:
+//   · a new message with an embed in a ticket (or one whose embed asks for it, kx.panel) goes out as a panel
+//   · an edit of a message that is a panel stays a panel (Discord never lets one turn back), also when only its buttons change
+//   · when Discord refuses a panel, the same card goes out the old way at once; five refusals in a row switch panels off until the next start
+// An embed can carry hints for it in `kx`: {panel, alt (what the picture says), more (more pictures)}. They never reach Discord.
+// A line holding only V2_SPLIT in a description: what comes before it stands beside the small picture, the rest below it.
+const V2_FLAG=1<<15,V2_SPLIT="\u2063";
+const V2={on:process.env.CARDS_PANEL!=="off",bad:0,out:0,back:0,tree:new Map(),ix:new Map(),tok:new Map()};
+const _v2RE={send:/^\/channels\/(\d+)\/messages$/,edit:/^\/channels\/(\d+)\/messages\/(\d+)$/,cb:/^\/interactions\/(\d+)\/([^/?]+)\/callback/,wh:/^\/webhooks\/\d+\/([^/?]+)\/messages\/([^/?]+)/,more:/^\/webhooks\/\d+\/([^/?]+)(?:\?.*)?$/};
+const v2Put=(map,k,v,max)=>{map.delete(k);map.set(k,v);if(map.size>max)map.delete(map.keys().next().value);};
+const v2IsPanel=m=>{try{return !!(m&&m.flags&&typeof m.flags.has==="function"&&m.flags.has(V2_FLAG));}catch{return false;}};
+// "Konvert  ·  Step 3 of 5  ·  Deposit": the strip on top says that; anything else stays as the small last line
+function v2Foot(t){const x=String(t||"").replace(/^Konvert(?: Exchange)?(?:\s+·\s+|$)/,"").trim();return !x||/^(?:Step \d+ of \d+\b.*|Done|Built-in server middleman bot.*)$/.test(x)?"":x;}
+function v2Card(e,rows){
+  const k=e.kx||{},C=[],L=[],F=Array.isArray(e.fields)?e.fields:[];
+  for(const u of [e.image&&e.image.url,...(Array.isArray(k.more)?k.more:[])])if(u)C.push({type:12,items:[{media:{url:String(u)},...(k.alt?{description:String(k.alt).slice(0,1000)}:{})}]});
+  if(e.title)L.push(`### ${e.url?`[${e.title}](${e.url})`:e.title}`);
+  if(e.description)L.push(String(e.description));
+  for(let i=0;i<F.length;i++){                                       // fields: small ones that stood next to each other share a line
+    if(!F[i].inline){L.push("",`**${F[i].name}**\n${F[i].value}`);continue;}
+    const g=[F[i]];while(i+1<F.length&&F[i+1].inline&&g.length<3)g.push(F[++i]);
+    L.push("",g.map(f=>`**${f.name}**  ${f.value}`).join(g.some(f=>String(f.value).includes("\n"))?"\n":"  ·  "));
+  }
+  const text=L.join("\n").trim(),th=e.thumbnail&&e.thumbnail.url,cut=text.indexOf(`\n${V2_SPLIT}\n`),[a,b]=cut>=0?[text.slice(0,cut).trim(),text.slice(cut+V2_SPLIT.length+2).trim()]:[text,""];
+  if(th)C.push({type:9,components:[{type:10,content:a||"\u200b"}],accessory:{type:11,media:{url:String(th)}}});else if(a)C.push({type:10,content:a});
+  if(b)C.push({type:10,content:b});
+  C.push(...rows);
+  const foot=v2Foot(e.footer&&e.footer.text);if(foot)C.push({type:10,content:`-# ${foot}`});
+  if(!C.length)C.push({type:10,content:"\u200b"});
+  return {type:17,...(typeof e.color==="number"?{accent_color:e.color}:{}),components:C};
+}
+const v2Rows=l=>(Array.isArray(l)?l:[]).filter(r=>r&&r.type===1&&Array.isArray(r.components)&&r.components.length);
+const v2Walk=(l,f)=>{for(const c of l||[]){f(c);if(c.accessory)f(c.accessory);if(c.components)v2Walk(c.components,f);}};
+// Discord's limits: 40 parts, 4000 characters. A longer one goes out the old way.
+function v2Fits(tree){let n=0,t=0;v2Walk(tree,c=>{n++;if(c.type===10)t+=String(c.content||"").length;});return n<=40&&t<=3950;}
+// A file that no card shows would be invisible on a panel: a picture gets its own place, anything else a file line
+function v2Loose(tree,files){
+  const all=JSON.stringify(tree);
+  for(const f of files||[]){const n=f&&f.name;if(!n||all.includes(`"attachment://${n}"`))continue;tree.push(/\.(?:png|jpe?g|webp|gif)$/i.test(n)?{type:12,items:[{media:{url:`attachment://${n}`}}]}:{type:13,file:{url:`attachment://${n}`}});}
+  return tree;
+}
+const v2Clean=b=>Array.isArray(b.embeds)&&b.embeds.some(e=>e&&e.kx)?{...b,embeds:b.embeds.map(e=>{if(!e||!e.kx)return e;const c={...e};delete c.kx;return c;})}:b;      // (our own hints never go to Discord)
+// On a panel every name in the text would ping, also the ones inside the card (in an embed they never did). So only who is named above the card is called, and only if that was allowed.
+function v2Pings(b){
+  const c=String(b.content||""),am=b.allowed_mentions||null,P=am&&Array.isArray(am.parse)?am.parse:null,ids=re=>[...new Set([...c.matchAll(re)].map(x=>x[1]))],may=(k,l)=>!am||(P&&P.includes(k))?l:(Array.isArray(am[k])?l.filter(x=>am[k].includes(x)):[]);
+  return {...(am&&am.replied_user!==undefined?{replied_user:am.replied_user}:{}),parse:(!am||(P&&P.includes("everyone")))&&/@(?:everyone|here)\b/.test(c)?["everyone"]:[],users:may("users",ids(/<@!?(\d+)>/g)).slice(0,100),roles:may("roles",ids(/<@&(\d+)>/g)).slice(0,100)};
+}
+const v2Body=(b,tree)=>{const o={...b,flags:(Number(b.flags)||0)|V2_FLAG,components:tree,allowed_mentions:v2Pings(b)};delete o.content;delete o.embeds;return o;};
+// A whole card: {content, embeds, components} -> the panel, or null when it doesn't fit one
+function v2Make(b,files){
+  const E=(b.embeds||[]).filter(Boolean),rows=v2Rows(b.components);if(!E.length||rows.length!==(b.components||[]).length)return null;
+  const tree=[...(b.content?[{type:10,content:String(b.content)}]:[]),...E.map((e,i)=>v2Card(e,i===E.length-1?rows:[]))];
+  v2Loose(tree,files);return v2Fits(tree)?v2Body(b,tree):null;
+}
+// A change to a panel: what is not mentioned stays as it was
+function v2Change(b,prev,files){
+  const old=prev||[],box=old.filter(c=>c.type===17),rowsNow=box.flatMap(c=>c.components.filter(x=>x.type===1)),rows=b.components===undefined?rowsNow:v2Rows(b.components);
+  const top=b.content===undefined?old.filter(c=>c.type!==17):b.content?[{type:10,content:String(b.content)}]:[];let tree;
+  if(Array.isArray(b.embeds)&&b.embeds.length){const E=b.embeds.filter(Boolean);tree=[...top.filter(c=>c.type===10),...E.map((e,i)=>v2Card(e,i===E.length-1?rows:[]))];}
+  else if(Array.isArray(b.embeds)||!box.length)tree=[...top.filter(c=>c.type===10),...rows];      // the card itself was taken away: plain words
+  else tree=[...top,...box.map((c,i)=>{const k=c.components.filter(x=>x.type!==1);if(i===box.length-1&&rows.length){const at=k.length&&k[k.length-1].type===10&&/^-# /.test(k[k.length-1].content||"")?k.length-1:k.length;k.splice(at,0,...rows);}return {...c,components:k};})];
+  if(Array.isArray(b.attachments)&&!b.attachments.length)tree=tree.map(c=>c.type===17?{...c,components:c.components.filter(x=>!(x.type===12&&/^attachment:/.test(((x.items||[])[0]||{}).media?.url||"")))}:c);      // (its files were taken away)
+  tree=tree.filter(c=>c.type!==17||c.components.length);
+  if(!tree.length)tree=[{type:10,content:"\u200b"}];
+  return v2Body(b,v2Loose(tree,files));
+}
+// What a panel looks like now: as it was last sent, else read back from the message (a file of its own is named again the way a card names it)
+function v2Read(m){
+  if(!v2IsPanel(m))return null;
+  const had=V2.tree.get(m.id);if(had)return had;
+  const mine=new Map([...(m.attachments?m.attachments.values():[])].map(a=>[a.name,1])),fix=c=>{
+    const x={};for(const [k,v] of Object.entries(c))if(k!=="id"&&v!==undefined&&v!==null)x[k]=v;
+    const url=u=>{const s=String((u&&u.url)||""),n=decodeURIComponent((s.split("?")[0].split("/").pop())||"");return {url:mine.has(n)?`attachment://${n}`:s};};
+    if(x.media)x.media=url(x.media);if(x.file)x.file=url(x.file);if(x.items)x.items=x.items.map(i=>({media:url(i.media),...(i.description?{description:i.description}:{})}));
+    if(x.accessory)x.accessory=fix(x.accessory);if(x.components)x.components=x.components.map(fix);return x;};
+  try{return (m.components||[]).map(c=>fix(c&&typeof c.toJSON==="function"?c.toJSON():c));}catch{return [];}
+}
+// A post that is a panel, as the card it was made from (title, text, picture), for the code that looks for the bot's own posts
+function v2AsCard(m){
+  const box=(v2Read(m)||[]).find(c=>c.type===17);if(!box)return null;
+  const T=[];let img=null;v2Walk(box.components,c=>{if(c.type===10)T.push(c.content);if(c.type===12&&!img)img=(((c.items||[])[0]||{}).media||{}).url||null;});
+  const all=T.join("\n"),t=/^### (.+)$/m.exec(all);return {panel:true,title:t?t[1]:null,description:(t?all.replace(`${t[0]}\n`,""):all),fields:[],image:img?{url:img}:null};
+}
+const postCard=m=>(m&&m.embeds&&m.embeds[0])||v2AsCard(m);
+const kPanel=(emb,alt)=>{emb.data.kx={...(emb.data.kx||{}),panel:true,...(alt?{alt}:{})};return emb;};      // this card is a panel everywhere, not only in a ticket
+const v2InTicket=cid=>{try{return !!(cid&&_mem.tickets&&_mem.tickets[cid]);}catch{return false;}};
+const v2Wants=(cid,b)=>V2.on&&Array.isArray(b.embeds)&&b.embeds.length>0&&(v2InTicket(cid)||b.embeds.some(e=>e&&e.kx&&e.kx.panel));
+// What to do with one request to Discord: null = leave it alone, else {body, classic (the same card the old way, when there is one), done}
+function v2Plan(o){
+  const b=o&&o.body;let r=String((o&&o.fullRoute)||""),m;if(!b||typeof b!=="object")return null;
+  try{r=decodeURIComponent(r);}catch{}                                // (newer versions of the library write "@original" as "%40original")
+  const keep=(id,t)=>{if(id&&t)v2Put(V2.tree,String(id),t.components,900);},plain=x=>{const c=v2Clean(x);return c===x?null:{body:c};};
+  const fresh=(cid,x,done)=>{const t=v2Wants(cid,x)?v2Make(x,o.files):null;return t?{body:t,classic:v2Clean(x),done:res=>done(res,t)}:plain(x);};
+  if(o.method==="POST"&&(m=_v2RE.send.exec(r)))return fresh(m[1],b,(res,t)=>keep(res&&res.id,t));
+  if(o.method==="PATCH"&&(m=_v2RE.edit.exec(r))){
+    const ch=client.channels&&client.channels.cache.get(m[1]),msg=ch&&ch.messages&&ch.messages.cache&&ch.messages.cache.get(m[2]),was=V2.tree.get(m[2])||v2Read(msg);
+    if(!was){                                                          // an older post that asks to be a panel from now on: what was on it goes (Discord wants that said)
+      const x=Array.isArray(b.embeds)&&b.embeds.some(e=>e&&e.kx&&e.kx.panel)&&V2.on?v2Make(b.content===undefined&&msg&&msg.content?{...b,content:msg.content}:b,o.files):null;
+      return x?{body:{...x,content:null,embeds:[]},classic:v2Clean(b),done:()=>keep(m[2],x)}:plain(b);
+    }
+    const t=v2Change(b,was,o.files),id=m[2];return {body:t,done:()=>keep(id,t)};
+  }
+  if(o.method==="POST"&&(m=_v2RE.cb.exec(r))){                       // the answer to a press
+    const ix=V2.ix.get(m[1]),tok=m[2],d=b.data;
+    if(b.type===6){if(ix)v2Put(V2.tok,tok,{...ix},600);return null;}                              // "I got it": what is edited next is the card that was pressed
+    if(b.type===5){v2Put(V2.tok,tok,{cid:ix&&ix.cid,own:true,tree:null},600);return null;}         // a private answer that comes later
+    if(b.type===7&&d){if(!ix||!ix.tree){const p=plain(d);return p?{body:{...b,data:p.body}}:null;}const t=v2Change(d,ix.tree,o.files);return {body:{...b,data:t},done:()=>{keep(ix.mid,t);v2Put(V2.tok,tok,{...ix,tree:t.components},600);}};}
+    if(b.type===4&&d){const w=fresh(ix&&ix.cid,d,(_res,t)=>v2Put(V2.tok,tok,{cid:ix&&ix.cid,own:true,tree:t.components},600));return w?{...w,body:{...b,data:w.body},...(w.classic?{classic:{...b,data:w.classic}}:{})}:null;}
+    return null;
+  }
+  if(o.method==="PATCH"&&(m=_v2RE.wh.exec(r))){
+    const k=m[2]==="@original"?V2.tok.get(m[1]):(V2.tree.has(m[2])?{mid:m[2],tree:V2.tree.get(m[2])}:null),tok=m[1];if(!k)return plain(b);
+    if(k.tree){const t=v2Change(b,k.tree,o.files);return {body:t,done:()=>{k.tree=t.components;keep(k.mid,t);}};}
+    return k.own?fresh(k.cid,b,(_res,t)=>{k.tree=t.components;v2Put(V2.tok,tok,k,600);}):plain(b);
+  }
+  if(o.method==="POST"&&(m=_v2RE.more.exec(r))){const k=V2.tok.get(m[1]);return fresh(k&&k.cid,b,(res,t)=>keep(res&&res.id,t));}
+  return null;
+}
+const v2Refused=e=>!!e&&(e.status===400||e.code===50035||e.code===50006);
+function v2Install(rest){
+  if(!rest||typeof rest.request!=="function"||rest._v2)return false;
+  const ask=rest.request.bind(rest);rest._v2=true;
+  rest.request=async o=>{
+    let w=null;try{w=v2Plan(o);}catch(err){console.warn("[panel] left as it was:",err&&err.message);}
+    if(!w)return ask(o);
+    try{const r=await ask({...o,body:w.body});if(w.done){V2.out++;try{w.done(r);}catch{}}if(w.classic)V2.bad=0;return r;}
+    catch(err){
+      if(!w.classic||!v2Refused(err))throw err;
+      V2.bad++;V2.back++;console.warn(`[panel] Discord refused a panel (${String(err&&err.message).slice(0,300)}), the card goes out the old way`);
+      if(V2.bad>=5&&V2.on){V2.on=false;console.warn("[panel] refused five times in a row: panels are off until the next start");}
+      return ask({...o,body:w.classic});
+    }
+  };
+  return true;
+}
+// Which message a press came from, and what it looks like: an answer that redraws it has to be a panel too
+function v2Seen(i){if(i&&i.id)v2Put(V2.ix,String(i.id),{cid:i.channelId||null,mid:i.message?i.message.id:null,tree:i.message?v2Read(i.message):null},600);}
+v2Install(client.rest);client.on(Events.InteractionCreate,v2Seen);
+const state={pending:{},mineGames:{},cooldowns:{},alerts:[],passes:{},c2cSelections:{},feedChannel:null,feedEnabled:false,exLimits:null,exLimitAsk:null,volumeAdj:{},feeMode:"standard",referralDMsEnabled:true,liveLbMessageId:null,liveLbChannelId:null,promos:{},konvTagUsers:new Set(),exchangerWallets:{},personalWallets:{"SOL":"BKvzCkm4VuKHSwJp9r2ETC1gUxmLxXiFzAxtDrD3a4GP","ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-BNB":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","USDT-ETH":"0x2988997a099AdD54c0662B960c0516dB4cBA37e7","BTC":"bc1quegp7cr4ulek6aq2aher8mgflfm8r7smpzmk3l","LTC":"Lcdmd7GoVYiHgFit1NajGftM8pwXmr4YNk"},activeGiveaway:null,dualPromo:null};
 
 function buildLeaderboardVolumes(){
   const DONE_STATUS=["vouched","completed"];
@@ -14218,7 +14779,7 @@ function _gExchanging(c){
     `**1.**  Get a quote with ${_gcmd("estimate")} or ${_gcmd("fee")}. The minimum amount is $${CONFIG.MIN_AMOUNT}, with a $${CONFIG.MIN_FEE} minimum fee per exchange`,
     `**2.**  Open a ticket in ${ex} and choose your payment method. ${TICKET_ONE?"Need another one later? Press **Add Method** inside your ticket":"Select more than one to speed it up: the first exchanger online for any can take it"}`,
     "**3.**  An exchanger claims it. Their go-first limit is in their name (like **Up To $50**). Above it, the middleman bot holds the crypto",
-    "**4.**  Send only what your ticket tells you to, then confirm once your exchanger marks the deal complete",
+    "**4.**  Follow the last card in your ticket. A green light: it's your turn. A red light: don't send",
     "",
     "## Before you exchange",
     _gline("estimate","full quote before you open a ticket"),
@@ -14336,6 +14897,7 @@ function _gSafety(c){
     "",
     `**Staff will never DM you first.** Anyone who does is an impersonator. Not sure about someone? ${_gcmd("verify")} tells you if they are really Konvert.`,
     "**Stay inside your ticket.** Every deal, address and instruction happens there. Anything outside it is at your own risk.",
+    "**A red light in your ticket means don't send.** Only send when your own light is green, whatever anybody writes.",
     `**Only send to addresses confirmed in your ticket.** Never to anything sent over DMs (${_gcmd("wallets")}).`,
     "**Pay from your own balance**, not a linked card or bank. Cards can be refused or cost extra.",
     "**Respect the go-first limit** in your exchanger's name. Above it, or if it says **Use MM Always**, the middleman bot holds the crypto.",
@@ -14347,7 +14909,7 @@ function _gSafety(c){
 function _gExchangers(){
   return [_gembed([
     "# Exchanger Tools",
-    "For exchangers. Your go-first limit comes from your display name (like **Up To $50**). Above it, the middleman bot holds the crypto.",
+    "For exchangers. Your go-first limit stands in your display name (like **Up To $50**), and a higher one counts once J approved it. Above it, the middleman bot holds the crypto.",
     "",
     "## Your wallets",
     _gline("setmywallet","save a wallet address (BTC, ETH, SOL, LTC, USDT-BNB or USDT-ETH)"),
@@ -14369,6 +14931,7 @@ function _gExchangers(){
     _gkey("$open","open it to every exchanger: they can all see it and claim it, or hop in once it is claimed"),
     _gkey("$all","the same as $open"),
     _gkey("$complete","mark the deal done. The client confirms it"),
+    "**Something wrong with a client?** Press **Flag Ticket**: J comes, and nobody sends anything until then",
     _gkey("$remind","ask the client to answer, here and by DM. No answer in 12 hours closes the ticket. `$remind 6h` sets another time, `$remind off` stops it"),
     _gkey("$close","close the ticket"),
     _gkey("$info","ticket summary: client, method, amount and more"),
@@ -14790,23 +15353,17 @@ async function registerCommands(){
   }
 }
 
+// v75: slim: the banner, one line on what it is, one on how it works, the facts in small print, the buttons
+const MAIN_TITLE="Exchange with Konvert",BANNER_SLIM="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-slim.webp?v=1";
 function mainEmbed(){
-  const pick=TICKET_ONE?"Press **Exchange Now** and pick how you pay.":"Press **Exchange Now** and pick how you pay. Pick more than one to be claimed faster.";
-  return kEmbed().setTitle("Exchange with Konvert")
+  const money=v=>fmtUSD(v).replace(/\.00$/,"");
+  return kPanel(kEmbed().setAuthor(null).setTitle(MAIN_TITLE)
     .setDescription([
-      kHero("Crypto to cash and back, in minutes"),
-      kNote("Private tickets · live prices · a built-in middleman"),
-      "",
-      `**1.**  ${pick}`,
-      "**2.**  An exchanger claims your private ticket.",
-      "**3.**  Send, receive, done. Above your exchanger's go-first limit, the built-in middleman holds the crypto.",
-      "",
-      kLedger([["Fee","5% – 10%, tiered"],["Minimum fee",fmtUSD(CONFIG.MIN_FEE)],["Minimum amount",fmtUSD(CONFIG.MIN_AMOUNT)],["Usually done in","under 10 minutes"]]).trimEnd(),
-    ].join("\n"))
-    .addFields(
-      {name:TICKET_ONE?"Payment Methods":`Payment Methods  ·  choose up to ${MAX_TICKET_METHODS}`,value:"PayPal · Cash App · Zelle · Interac · Venmo · Apple Pay · Google Pay · Skrill · Revolut · Bank · Wire · IBAN · UPI · Gift Card",inline:false},
-      {name:"Crypto",value:"BTC · ETH · SOL · LTC · USDT · USDC · XRP · BNB · ADA · DOGE · and more",inline:false},
-    ).setThumbnail(IMG.LOGO).setImage(IMG.BANNER).setFooter(kFoot("Staff never DM first"));
+      "Crypto to cash and back in minutes. Press **Exchange Now**, and an exchanger takes your private ticket. The built-in middleman can hold the crypto, so nobody goes first.",
+      "**Staff never DM first.** A DM is a scam.",
+      kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more"),
+      kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
+    ].join("\n")).setImage(BANNER_SLIM),"Konvert, Exchange and Autoswap. $800,000+ managed");
 }
 // The backup server (Konvert 2). BACKUP_INVITE_URL can change the link without touching the code; /postbackup link:... overrides it for one post.
 const BACKUP_INVITE="https://discord.gg/aD5hGD5UX8";
@@ -14837,8 +15394,8 @@ async function healExchangePanel(guild){
   const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b]+/g,"");
   let live=null;const dead=[];
   for(const m of msgs.values()){
-    const e=m.embeds&&m.embeds[0];
-    if(!e||e.title!=="Exchange with Konvert"||!(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)==="btn_exchange_now")))continue;
+    const e=postCard(m);
+    if(!e||e.title!==MAIN_TITLE||!msgButtons(m).includes("btn_exchange_now"))continue;
     if(m.author&&client.user&&m.author.id===client.user.id){if(!live)live=m;}
     else if(m.author&&m.author.bot&&!m.webhookId)dead.push(m);          // v40: the same panel from another bot: its app is gone, so nothing answers its buttons
   }
@@ -14854,9 +15411,9 @@ async function healExchangePanel(guild){
     if(!live)return did;
   }
   if(!live)return false;
-  const e=live.embeds[0];
-  if(flat(e.description)===flat(want.toJSON().description)&&(e.fields||[]).some(f=>f.name==="Payment Methods"))return did;       // already current
-  try{await live.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel for the one-method ticket flow");return true;}
+  const e=postCard(live),w=want.toJSON(),pic=u=>String(u||"").split("?")[0].split("/").pop();
+  if(flat(e.description).includes(flat(w.description))&&pic(e.image&&e.image.url)===pic(w.image.url))return did;       // already current (v75: the words and the picture)
+  try{await live.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel in its current form");return true;}
   catch(err){console.log("[panel] could not redraw the Exchange panel:",err.message);return did;}
 }
 async function healBackupPosts(guild){
@@ -14879,7 +15436,7 @@ async function healBackupPosts(guild){
   if(fixed)console.log(`[backup] made the Invite link clickable on ${fixed} post(s)`);
   return fixed;
 }
-const confirmRow=()=>new ActionRowBuilder().addComponents(kBtn("btn_confirm_ticket","Confirm & Open Ticket",ButtonStyle.Success),kBtn("btn_cancel_ticket","Cancel",ButtonStyle.Secondary));
+const confirmRow=()=>new ActionRowBuilder().addComponents(kBtn("btn_confirm_ticket","Open Ticket",ButtonStyle.Success),kBtn("btn_cancel_ticket","Cancel",ButtonStyle.Secondary));
 function supportEmbed(){
   return kEmbed("Support").setTitle("Support").setThumbnail(IMG.LOGO)
     .setDescription([
@@ -14942,8 +15499,8 @@ const linksRow=()=>[new ActionRowBuilder().addComponents(kLink("Follow on X",KON
 // as Konvert Swap, and its card carries the "Konvert Exchange" header. "$refreshposts all" (an owner asking) also swaps such copies from any other account.
 // A post with reactions is always left alone (they may hand out roles) and named in the report, with the command that replaces it.
 const POSTS_STYLE="v59c";
-const _houseCard=e=>/^Konvert Exchange\b/.test(String((e&&e.author&&e.author.name)||""));
-const _hasBtn=(m,id)=>(m.components||[]).some(r=>(r.components||[]).some(c=>(c.customId||c.custom_id)===id));
+const _houseCard=e=>!!(e&&e.panel)||/^Konvert Exchange\b/.test(String((e&&e.author&&e.author.name)||""));
+const _hasBtn=(m,id)=>msgButtons(m).includes(id);
 function _postInvite(m){
   for(const r of m.components||[])for(const c of r.components||[]){const u=cleanInvite(c.url);if(u)return u;}
   const fs=(m.embeds&&m.embeds[0]&&m.embeds[0].fields)||[];
@@ -14994,7 +15551,7 @@ async function healPublicPosts(guild,opts){
       const olds=[];
       for(const m of msgs.values()){
         if(!m||!m.author||seen.has(m.id))continue;
-        const e=m.embeds&&m.embeds[0];if(!e)continue;
+        const e=postCard(m);if(!e)continue;
         const p=_findPost(e,m);if(!p)continue;
         seen.add(m.id);
         if(m.author.id===client.user.id){
@@ -15036,9 +15593,7 @@ function mainButtons(){
   )];
 }
 function step1Embed(){
-  if(TICKET_ONE)return kEmbed().setTitle("Step 1 · Choose Your Payment Method").setThumbnail(IMG.LOGO)
-    .setDescription(`${kHero("Pick the one you use")}\nChoose your payment method below and its exchangers are pinged.\n\nNeed another one later? Press **Add Method** inside your ticket.\n${kNote("Gift Card, Buy For You and Custom Exchange are chosen on their own.")}\n\u200b`)
-    .setFooter(kFoot("Step 1 of 3"));
+  if(TICKET_ONE)return kPanel(kEmbed().setAuthor(null).setTitle("Choose Your Payment Method").setDescription(`Its exchangers are called right away.\n${kSmall("You can add more methods in your ticket.")}`));
   return kEmbed().setTitle("Step 1 · Choose Your Payment Method").setThumbnail(IMG.LOGO)
     .setDescription(`${kHero("One is fine. More is faster.")}\nChoose the payment method you use. **You can select more than one** (up to ${MAX_TICKET_METHODS}): exchangers for every method you pick are pinged at once, so the first one available can take your ticket.\n\nTick what works for you, then press **Select** (on desktop, click outside the menu).\n${kNote("Gift Card, Buy For You and Custom Exchange are chosen on their own.")}\n​`)
     .setFooter(kFoot("Step 1 of 3"));
@@ -15094,13 +15649,26 @@ function step2MultiEmbed(list){
 }
 function step2Embed(method,opts){
   if(Array.isArray(method)){if(method.length>1)return step2MultiEmbed(method);method=method[0];}
-  const m=getMethod(method);
-  if(method==="crypto"){return kEmbed().setTitle("Step 2 · Crypto to Crypto").setDescription(`${kHero("Send one coin, receive another")}\nFor example: send SOL, receive BTC.\n\nSelect your coins below.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"));}
-  if(method==="buyforyou")return kEmbed().setTitle("Buy For You").setDescription(`Tell us what you want us to purchase and we will handle it.\n\nDescribe the item, link, and amount in your ticket — a helper will reach out.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"));
-  if(method==="custom")return kEmbed().setTitle("Custom Exchange").setDescription(`Something unique? No problem.\n\nExplain what you need in your ticket and a helper will assist you.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"));
-  return kEmbed().setTitle(`Step 2 · ${m.label}`)
-    .setDescription(`${kHero("Choose your direction")}\n**Send Crypto → Get ${m.label}**\nYou send crypto and we pay you through ${m.label}.\n\n**Send ${m.label} → Get Crypto**\nYou pay through ${m.label} and we send crypto to your wallet.\n\n${!isSoloMethod(method)&&!(opts&&opts.noTip)?`${kNote(TICKET_ONE?`Only ${m.label} exchangers are pinged first. Press **Add Method** in your ticket any time to add more.`:`Tip: only ${m.label} exchangers are pinged. Add more methods to speed it up, and any of them can claim your ticket.`)}\n\n`:""}${minLine()}`)
-    .setFooter(kFoot("Step 2 of 3"));
+  const m=getMethod(method),min=kSmall(minShort()),card=(title,text)=>kPanel(kEmbed().setAuthor(null).setTitle(title).setDescription([text,min].filter(Boolean).join("\n")));
+  if(method==="crypto")return card("Crypto To Crypto","Pick the coin you send and the coin you want.");
+  if(method==="buyforyou")return card("Buy For You","We buy it for you. Say what it is, with the link and the price, in your ticket. How do you pay?");
+  if(method==="custom")return card("Custom Exchange","Something unique? Explain it in your ticket, and a helper takes it from there.");
+  return card(`${m.label}: Which Way?`,!TICKET_ONE&&!isSoloMethod(method)&&!(opts&&opts.noTip)?`Only ${m.label} exchangers are called. Add more methods and any of them can claim your ticket.`:"");
+}
+// v75: the last step shows the deal the way the ticket will: what you send, what you get. Nothing is sent or opened before the button.
+async function confirmCard(guild,rec,note){
+  const d=dealOf(rec),t={...rec,status:"open",review:true},pic=await headPic(guild,t).catch(()=>null),buf=pic&&pic.buf,fee=!d.gift&&d.fee!=null?`Fee ${fmtUSD(d.fee)}${rec.card&&rec.card.notes&&rec.card.notes.length?` (${rec.card.notes.join(", ")})`:""}. `:"";
+  const emb=kPanel(kEmbed("Review").setAuthor(null).setTitle(d.c2c?"Confirm Crypto To Crypto":"Confirm Your Exchange"),buf?`You send ${d.give} and get ${d.get}.`:"");
+  if(buf)emb.setImage("attachment://ticket.webp");
+  emb.setDescription([buf?"":`${dealHead(d)}\n${kLedger(dealRows(d,{rate:rec.card&&rec.card.rate,coinAmt:rec.card&&rec.card.coinAmt}))}`.trimEnd(),note||"",kSmall(`${fee}Your exchanger confirms the final amount in your ticket.`)].filter(Boolean).join("\n"));
+  return {embeds:[emb],components:[confirmRow()],files:buf?[{attachment:buf,name:"ticket.webp"}]:[]};
+}
+// What an exchange costs for this person: one place for the last step and for the ticket itself (v75: the last step used to leave out a VIP or tag discount)
+async function ticketQuote(guild,uid,method,direction,amountUSD){
+  const vip=isVipVolume(getUserVolume(uid)),tag=isKonvTag(uid,guild&&guild.members&&guild.members.cache?guild.members.cache.get(uid):null),c2c=method==="crypto",gift=method==="giftcard";let dual=null;
+  if(state.dualPromo&&state.dualPromo.active&&Date.now()<state.dualPromo.expiresAt&&await isDualMember(uid))dual=state.dualPromo.feePercent;      // (the offer for members of both servers)
+  const feeUSD=c2c?Math.max(amountUSD*0.02,3):gift?0:dual!=null?Math.max(amountUSD*(dual/100),0):calcFeeWithTag(amountUSD,direction,vip,tag);
+  return {c2c,gift,feeUSD,net:gift?amountUSD:amountUSD-feeUSD,rate:gift?null:c2c?2:dual!=null?dual:feeRate(amountUSD,direction,vip),notes:dual!=null?["Dual-member rate"]:[...(vip?["VIP rate"]:[]),...(tag?["KONV tag discount"]:[])]};
 }
 
 const RATES_CHANNEL_ID=process.env.RATES_CHANNEL_ID||null;
@@ -15278,77 +15846,6 @@ async function exchangeCardPng(d){
   });
   return cv.encode("png",PRICE_PNG);
 }
-// ── v63: the middleman's deposit picture ──────────────────────────────────────────────────────────────────────────────────
-// While a deal waits for the payment, its card carries a picture in the same style as the Exchange Complete card (assets/mm-card.png: that design with
-// the frame left empty): a QR code of the deposit address, the coin's logo, the amount to send, the network and the address. Every figure on it is the
-// one the card's text says (the same functions make both), and the QR holds the address only. The text stays the place to copy from.
-// No drawing library: the card keeps its small QR code instead, as before.
-// v72: 2508 x 1412 like the Exchange Complete card; the QR code, the line and the four rows of text are all centred in the frame's height.
-const MMP={W:1672,H:941,qr:{x:128,y:474.67,s:268,pad:16},div:{x:440,y0:497,y1:721,w:2.6,color:"#b4bed1"},col:{x:484,r:1540},
-  label:{wt:600,px:26,ls:3.5,y:512,color:"#b5bfd4"},amount:{wt:700,px:84,min:52,ls:-2,y:602,color:"#ffffff"},usd:{wt:400,px:44,color:"#b5bfd4"},logo:{s:72,y:535.5},
-  net:{wt:600,px:34,y:662,label:"#b5bfd4",value:"#ffffff"},addr:{wt:600,px:30,min:18,y:718,edge:"#ffffff",mid:"#8f98ad",label:"#b5bfd4"},
-  foot:{wt:600,px:25,ls:3.5,y:865,color:"#a6aec4",dot:"#8c2fed",r:4.5,gap:28,cx:836}};
-let _mmpBase=null;const _mmpCache=new Map(),_mmpLogo=new Map();
-async function mmDepositPng(e){
-  try{
-    const lib=priceLib();if(!lib||!e||!e.address||!e.needRaw)return null;
-    if(_qrLib===undefined){try{_qrLib=require("qrcode");}catch{_qrLib=null;}}
-    if(!_qrLib||typeof _qrLib.create!=="function")return null;
-    const exact=mmRivals(e).length>0,shown=mmMoney(e,e.needRaw),m=/^(.*) \((\$[^)]*)\)$/.exec(shown);
-    const amountT=exact?`${mmFmtUnits(e.needRaw,e.decimals,e.dp)} ${e.coin}`:(m?m[1]:shown),usdT=exact?(e.usd>0?fmtUSD(e.usd):""):(m?m[2]:"");
-    const chain=MM_CHAINS[e.chain]||{name:String(e.chain||"")},netT=e.contract?(MM_NET_NAME[e.chain]||chain.name):chain.name;
-    const key=[e.id,e.address,amountT,usdT,netT].join("|");
-    if(_mmpCache.has(key))return _mmpCache.get(key);
-    if(!_mmpBase)_mmpBase=await lib.loadImage(fs.readFileSync(path.join(__dirname,"assets","mm-card.png")));
-    const {cv,ctx}=picSheet(lib,_mmpBase,MMP.W,MMP.H);
-    ctx.textBaseline="alphabetic";ctx.textAlign="left";
-    const set=(wt,px,ls)=>{ctx.font=`${wt} ${px}px KxInter${wt}`;ctx.letterSpacing=`${ls||0}px`;};
-    const width=(t,wt,px,ls)=>{set(wt,px,ls);return ctx.measureText(t).width-(ls&&t.length?ls:0);};
-    const put=(t,wt,px,ls,x,y,color)=>{set(wt,px,ls);ctx.fillStyle=color;ctx.fillText(t,x,y);return x+width(t,wt,px,ls);};
-    const round=(x,y,w,h,r)=>{ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();};
-    // the QR code: dark squares on a white tile, the address and nothing else. Its squares are whole pixels, so every phone reads it at once
-    const Q=MMP.qr,qm=_qrLib.create(String(e.address),{errorCorrectionLevel:"M"}).modules,n=qm.size,k=cv.width/MMP.W,qx=Math.round(Q.x*k),qy=Math.round(Q.y*k),qs=Math.round(Q.s*k),cell=Math.floor((qs-2*Q.pad*k)/n),off=Math.round((qs-cell*n)/2);
-    ctx.save();ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle="#ffffff";round(qx,qy,qs,qs,22*k);ctx.fill();
-    ctx.fillStyle="#0b0a1a";
-    for(let r=0;r<n;r++)for(let c=0;c<n;c++)if(qm.get(r,c))ctx.fillRect(qx+off+c*cell,qy+off+r*cell,cell,cell);
-    ctx.restore();
-    ctx.lineCap="round";ctx.lineWidth=MMP.div.w;ctx.strokeStyle=MMP.div.color;ctx.beginPath();ctx.moveTo(MMP.div.x,MMP.div.y0);ctx.lineTo(MMP.div.x,MMP.div.y1);ctx.stroke();
-    const X=MMP.col.x,R=MMP.col.r;
-    put("SEND EXACTLY",MMP.label.wt,MMP.label.px,MMP.label.ls,X,MMP.label.y,MMP.label.color);
-    // the coin's logo (the files in assets/coins; a stablecoin's carries its network), then the amount and what it is worth, smaller when long
-    let ax=X;
-    const lk=mmEmoKey(e);
-    if(!_mmpLogo.has(lk)){const b=coinPng(lk);_mmpLogo.set(lk,b?await lib.loadImage(b).catch(()=>null):null);}
-    const logo=_mmpLogo.get(lk);
-    if(logo){ctx.drawImage(logo,X,MMP.logo.y,MMP.logo.s,MMP.logo.s);ax=X+MMP.logo.s+22;}
-    let apx=MMP.amount.px,upx=MMP.usd.px;
-    const fits=()=>width(amountT,MMP.amount.wt,apx,MMP.amount.ls)+(usdT?18+width(`(${usdT})`,MMP.usd.wt,upx):0)<=R-ax;
-    while(!fits()&&apx>MMP.amount.min){apx-=2;upx=Math.max(28,Math.round(MMP.usd.px*apx/MMP.amount.px));}
-    const shiftY=Math.round((MMP.amount.px-apx)*0.35);
-    const aEnd=put(amountT,MMP.amount.wt,apx,MMP.amount.ls,ax,MMP.amount.y-shiftY,MMP.amount.color);
-    if(usdT&&fits())put(`(${usdT})`,MMP.usd.wt,upx,0,aEnd+18,MMP.amount.y-shiftY,MMP.usd.color);
-    // the network
-    const nx=put("Network  ",MMP.net.wt,MMP.net.px,0,X,MMP.net.y,MMP.net.label);
-    put(netT,MMP.net.wt,MMP.net.px,0,nx,MMP.net.y,MMP.net.value);
-    // the address: the first and last six characters bright (what people check), the middle quieter; smaller when long
-    const A=String(e.address),head=A.slice(0,6),tail=A.length>12?A.slice(-6):"",mid=A.slice(6,A.length-tail.length);
-    const toW=px=>width("To  ",MMP.addr.wt,px);
-    let px=MMP.addr.px;while(px>MMP.addr.min&&toW(px)+width(A,MMP.addr.wt,px)>R-X)px-=1;
-    let x=put("To  ",MMP.addr.wt,px,0,X,MMP.addr.y,MMP.addr.label);
-    x=put(head,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.edge);x=put(mid,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.mid);put(tail,MMP.addr.wt,px,0,x,MMP.addr.y,MMP.addr.edge);
-    // the line under the card: KONVERT MIDDLEMAN • MM-0069 • DETECTED AUTOMATICALLY
-    const F=MMP.foot,bits=["KONVERT MIDDLEMAN",String(e.id||"").toUpperCase(),"DETECTED AUTOMATICALLY"].filter(Boolean),ws=bits.map(b=>width(b,F.wt,F.px,F.ls));
-    let fx=F.cx-(ws.reduce((s,w)=>s+w,0)+(bits.length-1)*(2*F.gap+2*F.r))/2;
-    bits.forEach((b,i)=>{
-      put(b,F.wt,F.px,F.ls,fx,F.y,F.color);fx+=ws[i];
-      if(i<bits.length-1){fx+=F.gap+F.r;ctx.beginPath();ctx.arc(fx,F.y-9,F.r,0,Math.PI*2);ctx.fillStyle=F.dot;ctx.fill();fx+=F.r+F.gap;}
-    });
-    const png=await cv.encode("png",PRICE_PNG);
-    if(_mmpCache.size>=24)_mmpCache.delete(_mmpCache.keys().next().value);
-    _mmpCache.set(key,png);
-    return png;
-  }catch(err){console.log("[mm] deposit picture could not be drawn:",String(err&&err.message||err).slice(0,160));return null;}
-}
 // What one completed exchange looks like on the card
 async function vouchCardPng(guild,data){
   const d=dealOf({method:data.methodValue||data.method,direction:data.direction,coin:data.coin,recvCoin:data.recvCoin,amountUSD:data.amountUSD,feeUSD:data.feeUSD});
@@ -15525,27 +16022,12 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   for(const [id,t] of Object.entries(tickets)){if(t.userId===user.id&&t.status==="open"&&!guild.channels.cache.has(id)){tickets[id].status="closed";tickets[id].closedAt=Date.now();ghostCleaned=true;}}
   if(ghostCleaned){_mem.tickets=tickets;save("tickets",tickets);}
   if(openTickets.length>=3){await interaction.editReply({content:`You already have **${openTickets.length}** open tickets. Please complete or close one before opening another.`,embeds:[],components:[]});return null;}
-  const _clientVol=getUserVolume(user.id),_isVip=isVipVolume(_clientVol);
-  const _tagMember=guild&&guild.members&&guild.members.cache?guild.members.cache.get(user.id):null;
-  const _hasTag=isKonvTag(user.id,_tagMember);
-  // Check dual-server promo
-  let _dualPromoActive=false;
-  let _dualPromoFee=null;
-  if(state.dualPromo&&state.dualPromo.active&&Date.now()<state.dualPromo.expiresAt){
-    const _inSecond=await isDualMember(user.id);
-    if(_inSecond){_dualPromoActive=true;_dualPromoFee=state.dualPromo.feePercent;}
-  }
-  const _isC2C=method==="crypto";
-  const _isGiftCard=method==="giftcard";
-  const feeUSD=_isC2C?Math.max(amountUSD*0.02,3):_isGiftCard?0:_dualPromoActive?Math.max(amountUSD*(_dualPromoFee/100),0):calcFeeWithTag(amountUSD,direction,_isVip,_hasTag);
-  const rate=_isC2C?2:_isGiftCard?null:feeRate(amountUSD,direction,_isVip);
-  const receiveU=_isGiftCard?amountUSD:amountUSD-feeUSD;
-  let coinAmt=null;
+  const _q=await ticketQuote(guild,user.id,method,direction,amountUSD),_isC2C=_q.c2c,feeUSD=_q.feeUSD,receiveU=_q.net;      // (v75)
   const _pricePromise=(!_isC2C&&direction==="send")?Promise.race([Promise.resolve().then(()=>getPrice(coin)).catch(()=>null),new Promise(r=>setTimeout(()=>r(null),2000))]):Promise.resolve(null);      // v58: looked up while the channel is being made, not before
   const rec={userId:user.id,userTag:user.tag,method:accepted[0],...(multi.length?{methods:multi}:{}),direction,coin,recvCoin:recvCoin||null,amountUSD,feeUSD,walletInfo,notes:notes||"",status:"open",claimSystem:true,createdAt:Date.now()};
   const d=dealOf(rec);              // the deal, worded once and used on every card of this ticket
-  const _rateShown=_isGiftCard?null:(_dualPromoActive?_dualPromoFee:rate);
-  let _coinAmt=null;
+  // v75: the picture on the first card is made while the channel is being made
+  const _ready=(async()=>{const _cp=await _pricePromise.catch(()=>null);rec.card={notes:_q.notes,rate:_q.rate,coinAmt:_cp?(receiveU/_cp).toFixed(6):null};await headPic(guild,rec).catch(()=>null);})();
   const perms=[{id:guild.roles.everyone,deny:[PermissionFlagsBits.ViewChannel]},{id:user.id,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]}];
   if(CONFIG.STAFF_ROLE&&guild.roles.cache.has(CONFIG.STAFF_ROLE))perms.push({id:CONFIG.STAFF_ROLE,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory,PermissionFlagsBits.ManageChannels]});
   const mRoleIds=rolesForMethods(accepted);          // the exchanger role of every method the ticket accepts
@@ -15558,30 +16040,19 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   let ch;
   try{ch=await guild.channels.create({name:ticketChannelName(rec,user.username.replace(/[^a-z0-9]/gi,"").toLowerCase().slice(0,4)),type:ChannelType.GuildText,parent:CONFIG.TICKET_CATEGORY||null,topic:d.hero,permissionOverwrites:perms});}
   catch(err){await interaction.editReply({content:`Failed to create ticket: ${err.message}`,embeds:[],components:[]});return null;}
-  // Any discount that applies is named under the deal
-  const _feeNotes=[];
-  if(_dualPromoActive)_feeNotes.push("Dual-member rate");
-  else{if(_isVip)_feeNotes.push("VIP rate");if(_hasTag)_feeNotes.push("KONV tag discount");}
-  {const _cp=await _pricePromise.catch(()=>null);if(_cp){coinAmt=(receiveU/_cp).toFixed(6);_coinAmt=coinAmt;}}
-  rec.card={notes:_feeNotes,rate:_rateShown,coinAmt:_coinAmt};      // what the ticket card needs to be drawn again when the ticket's methods change
-  const ticketEmbed=buildTicketCard(rec,{hint:true});
-  const rulesEmbed=kEmbed("Safety","warn")
-    .setTitle(`Stay Safe`)
-    .setDescription([
-      `**1.** Exchangers only go first up to the limit in their name, like **Up To $50**. Above it the middleman holds the crypto, so nobody goes first.`,
-      `**2.** Staff never DM you first, not even <@${BOSS_ID}>. Anyone who does is a scammer. Check people with ${_gcmd("verify")}.`,
-      "**3.** Keep every message and payment detail in this ticket."].join("\n"))
-    .setFooter(kFoot("Type $mm for the middleman"));
-  const btns=claimRow(rec);
-  const _panel=await ch.send({content:`<@${user.id}>`,embeds:[ticketEmbed,rulesEmbed],components:[btns]});
   const pingIds=[...mRoleIds];
   if(CONFIG.STAFF_ROLE&&!pingIds.includes(CONFIG.STAFF_ROLE))pingIds.push(CONFIG.STAFF_ROLE);
-  rec.panelMessageId=_panel.id;rec.cardMessageId=_panel.id;          // on record before anyone is pinged, so the first exchanger to press Claim always finds the ticket
-  {const t0=Object.keys(_mem.tickets||{}).length>0?{..._mem.tickets}:load("tickets");t0[ch.id]=rec;_mem.tickets=t0;save("tickets",t0);}
-  if(pingIds.length){            // one line that pings the exchanger role of EVERY method the ticket accepts (named in the allow-list, so it never depends on a default)
-    await ch.send({content:`**New ticket**  ·  ${d.hero}  ·  ${pingIds.map(r=>`<@&${r}>`).join(" ")}`,allowedMentions:{roles:pingIds}}).catch(e=>console.error("[ticket] couldn't ping the exchangers:",e.message));
-    warnUnpingable(guild,pingIds);
+  await _ready;
+  // v75: one message: the first card calls the client and the exchangers. The ticket is on record before it goes out, so the first exchanger to press Claim always finds it.
+  const t0=Object.keys(_mem.tickets||{}).length>0?{..._mem.tickets}:load("tickets");t0[ch.id]=rec;_mem.tickets=t0;save("tickets",t0);
+  const {key:_k,...head}=await headPayload(guild,rec);
+  const _panel=await mmSend(ch,{...head,content:[`<@${user.id}>`,pingIds.map(r=>`<@&${r}>`).join(" ")].filter(Boolean).join("  \u00B7  "),allowedMentions:{users:[user.id],roles:pingIds}},"first card");
+  if(!_panel){                                                        // (it could not be posted, twice: no half a ticket is left behind)
+    delete t0[ch.id];_mem.tickets=t0;save("tickets",t0);await ch.delete().catch(()=>{});
+    await interaction.editReply({content:"I couldn't open the ticket just now. Please try again in a moment.",embeds:[],components:[]}).catch(()=>{});return null;
   }
+  rec.panelMessageId=_panel.id;rec.cardMessageId=_panel.id;save("tickets",_mem.tickets);
+  warnUnpingable(guild,pingIds);
   const _noRole=accepted.filter(v=>!isSoloMethod(v)&&v!=="crypto"&&!(CONFIG.ROLES&&CONFIG.ROLES[v])).map(methodLabel);          // methods nobody can be pinged for (their ROLE_* setting is empty)
   log(guild,`TICKET: #${ch.name} | ${user.tag} | ${d.hero}${multi.length?` | pinged ${mRoleIds.length} method role(s)`:""}${_noRole.length?` | no exchanger role set for ${_noRole.join(", ")}`:""}`);
   return ch;
@@ -15597,14 +16068,26 @@ async function transcriptLines(channel){
     if(!added||page.size<100)break;
     before=[...page.values()].reduce((a,m)=>!a||(m.createdTimestamp||0)<(a.createdTimestamp||0)?m:a,null).id;
   }
-  const flat=s=>String(s||"").replace(/\s+/g," ").trim();
-  return [...all.values()].sort((a,b)=>(a.createdTimestamp||0)-(b.createdTimestamp||0)).map(m=>{
+  const flat=s=>String(s||"").replace(/\s+/g," ").trim(),line=(at,who,text)=>[at,`[${new Date(at).toISOString()}] ${who}: ${text}`];
+  // v75: the live card replaces itself, and some steps only change it, so what the cards said before comes from the message log: each step once (the payment address is one of them)
+  const gone=[];
+  try{
+    for(const [,r] of await MMDB.list(`lg:${channel.id}:`)){
+      if(!r||r.k!=="bot"||!r.m||!(r.v||[]).length)continue;const here=all.has(String(r.m));let was=null;
+      (here?r.v.slice(0,-1):r.v).forEach((v,i,l)=>{
+        const x=flat(v.x).replace(/^(?:\(file: [^)]*\) )?\[(?:card|embed)\] /,""),h=/#{2,3} .+/.exec(String(v.x)),k=h?h[0]:x.slice(0,60);if(!x||(k===was&&i<l.length-1))return;was=k;
+        gone.push(line(v.at||r.at||0,`Konvert card (${here?"before it changed":"replaced since"})`,x.slice(0,900)));
+      });
+    }
+  }catch{}
+  return [...all.values()].map(m=>{
     const bits=[];
     if(m.content)bits.push(m.content);
+    {const t=[];v2Walk(v2IsPanel(m)?(m.components||[]).map(c=>c&&typeof c.toJSON==="function"?c.toJSON():c):[],c=>{if(c.type===10&&c.content)t.push(flat(c.content));});if(t.length)bits.push(`[card] ${t.join(" | ").slice(0,900)}`);}
     for(const e of m.embeds||[]){const d=e.data||e,t=[d.title,d.description,...(d.fields||[]).map(f=>`${f.name}: ${f.value}`)].map(flat).filter(Boolean).join(" | ");if(t)bits.push(`[card] ${t.slice(0,900)}`);}
     if(m.attachments&&typeof m.attachments.values==="function")for(const a of m.attachments.values())bits.push(`[file] ${a.url||a.name||"attachment"}`);
-    return `[${new Date(m.createdTimestamp||Date.now()).toISOString()}] ${(m.author&&(m.author.tag||m.author.username))||"unknown"}: ${bits.join(" ")||"(no text)"}`;
-  }).join("\n");
+    return line(m.createdTimestamp||Date.now(),(m.author&&(m.author.tag||m.author.username))||"unknown",bits.join(" ")||"(no text)");
+  }).concat(gone.slice(-300)).sort((a,b)=>a[0]-b[0]).map(x=>x[1]).join("\n");
 }
 const _closedChannels=new Set();
 async function doCloseTicket(channel,guild,closedBy,reason){
@@ -15641,12 +16124,9 @@ async function sendReceiptDM(clientUserId,exchangerId,ticketData,tradeCount,tota
     const png=await Promise.race([vouchCardPng(g,{clientId:clientUserId,exchangerId,method:methodLabel(ticketData.method),methodValue:ticketData.method,feeUSD:fee,amountUSD:ticketData.amountUSD,direction:ticketData.direction,coin:ticketData.coin,recvCoin:ticketData.recvCoin||null,at:ticketData.completedAt||Date.now()}).catch(()=>null),
       new Promise(r=>{const t=setTimeout(()=>r(null),XC.ms);if(t.unref)t.unref();})]);      // (v62: the client's own Exchange Complete picture; the banner when it can't be made)
     await clientUser.send({embeds:[kEmbed("Receipt","ok").setTitle("Exchange Complete")
-      .setDescription(`${dealHead(d)}\n${kLedger([["Receipt ID",tradeId],...dealRows(d,{final:true})])}Your exchange is verified and complete. This is your official receipt.`)
-      .addFields(
-        {name:"Date",value:`<t:${Math.floor((ticketData.completedAt||Date.now())/1000)}:F>`,inline:true},{name:"Exchanger",value:`<@${exchangerId}>`,inline:true},
-        {name:"Your Tier",value:`**${tier.label}**`,inline:true},{name:"Total Exchanges",value:`**${tradeCount}**`,inline:true},{name:"Total Volume",value:`**${fmtUSD(totalVolume)}**`,inline:true},
-        {name:nextT?`Next Tier · ${nextT.label}`:"Top Tier",value:nextT?`${fmtUSD(Math.max(nextT.min-totalVolume,0))} away`:"You're at the top. Thank you.",inline:true},
-      ).setImage(png?"attachment://exchange-complete.png":IMG.DEAL).setFooter(kFoot("Keep this receipt for your records")).setTimestamp()],
+      .setDescription([`**${d.hero}**, with <@${exchangerId}>${d.fee>0?`. The fee was ${fmtUSD(d.fee)}.`:"."}`,`You're **${tier.label}** now: ${nExchanges(tradeCount)}, **${fmtUSD(totalVolume)}** in total.${nextT?` ${fmtUSD(Math.max(nextT.min-totalVolume,0))} more to **${nextT.label}**.`:""}`,
+        kSmall(`Receipt ${tradeId}  \u00B7  <t:${Math.floor((ticketData.completedAt||Date.now())/1000)}:f>`)].join("\n"))
+      .setImage(png?"attachment://exchange-complete.png":IMG.DEAL)],
       ...(png?{files:[{attachment:png,name:"exchange-complete.png"}]}:{})});
     return true;
   }catch(e){console.log("[receipt DM]",e.message);return false;}
@@ -15959,21 +16439,6 @@ async function badgeOf(member,kind){
   const r=exchangerRecord(member.id);
   return art("badge",{id:member.id,name:await xcName(member.guild,member.id,"Exchanger"),avatar:await faceBuf(member),kind,facts:kind==="staff"&&!r.n?[]:_bfacts(r),line:kind==="staff"&&!r.n?staffTitle(member):_bline(r),foot:"Same account, same seal, even if the name changes."},{ms:3500});
 }
-let BADGE_MS=3000;
-// The claim card with the claimer's badge on it. It never holds a claim up for more than a few seconds, and the card goes out without it if it can't be made.
-async function withBadge(payload,member){
-  try{
-    const kind=staffKind(member);if(!kind||!payload||!payload.embeds||!payload.embeds[0])return payload;
-    const b=await Promise.race([badgeOf(member,kind),new Promise(r=>{const t=setTimeout(()=>r(null),BADGE_MS);if(t.unref)t.unref();})]);if(!b)return payload;
-    payload.embeds[0].setImage("attachment://exchanger.png");
-    return {...payload,files:[...(payload.files||[]),{attachment:b,name:"exchanger.png"}]};
-  }catch(e){console.log("[badge]",e.message);return payload;}
-}
-async function sendBadged(ch,payload,member){
-  const p=await withBadge(payload,member);let sent=await ch.send(p).catch(()=>null);
-  if(!sent&&p!==payload){payload.embeds[0].setImage(null);sent=await ch.send(payload).catch(()=>null);}      // the picture was refused: the card goes out without it
-  return sent;
-}
 // Who is this account, going by its ID, its roles and the bot's own lists (never by its name)
 async function whoIs(guild,user){
   const U=`<@${user.id}>`,SCAM="If they say they are staff, it's a scam. Staff never DM you first.",DEAL="Even then, only deal inside a Konvert ticket. Staff never DM you first.";
@@ -15986,7 +16451,9 @@ async function whoIs(guild,user){
   if(roles&&roles.has(SCAMMER_ROLE_ID))return {ok:false,kind:"alert",title:"MARKED AS A SCAMMER",line:"Do not deal with this account",say:`${U} is **marked as a scammer** on this server. Don't deal with them.`,foot:"Don't send them anything."};
   if(kind==="exchanger"&&isSuspended(user.id))return {ok:false,kind:"alert",title:"EXCHANGER ON HOLD",line:"J is reviewing this exchanger right now",say:`${U} is an exchanger, but J is **reviewing them right now**. Don't start a deal with them.`,foot:"Already in a ticket with them? Wait for J before you send anything."};
   if(kind)return {ok:true,kind,member,say:`${U} is a **real Konvert ${kind==="staff"?"staff member":"exchanger"}**.`,foot:DEAL};
-  const look=tgLooks([user.username,user.globalName,member&&member.nickname].filter(Boolean));
+  const _im=member?await imLook(member).catch(()=>null):null,look=tgLooks([user.username,user.globalName,member&&member.nickname].filter(Boolean))||(_im&&_im.pic?_im.who:_im&&_im.limit?"a Konvert exchanger":null);
+  if(look&&_im&&_im.pic)return {ok:false,kind:"alert",title:"IMPERSONATOR",line:`Uses the picture of ${look}`,say:`${U} is **not** ${look}. They use the same picture.`,foot:"Block them and don't send anything."};
+  if(look&&_im&&_im.limit&&!_im.look)return {ok:false,kind:"alert",title:"NOT AN EXCHANGER",line:"The name shows a go-first limit, but this is no exchanger",say:`${U} is **not** a Konvert exchanger, whatever the name says.`,foot:"Don't send them anything."};
   if(look)return {ok:false,kind:"alert",title:"IMPERSONATOR",line:`The name is made to look like ${look}`,say:`${U} is **not** ${look}. The name is made to look like it.`,foot:"Block them and don't send anything."};
   if(guild&&!member)return {ok:false,kind:"none",line:"This account isn't even in the Konvert server",say:`${U} is **not Konvert staff**, and isn't even in this server.`,foot:SCAM};
   return {ok:false,kind:"none",line:"A regular member. They don't work for Konvert.",say:`${U} is **not Konvert staff**. They are a regular member.`,foot:SCAM};
@@ -16337,7 +16804,7 @@ async function givenPayload(guild,prize,ids,total,again){
 // ── v74: small things that every restart used to forget ──
 // Price alerts, exchange passes, the mine's waiting time, saved addresses, the fee mode, the live feed, the both-servers promo and a running giveaway. They only lived
 // in memory, so each new version of the bot wiped them. Now they are in the database ("konvert_small"), looked at every few seconds and written when something changed.
-const KEEP_KEYS=["alerts","passes","cooldowns","exchangerWallets","personalWallets","feeMode","feedChannel","feedEnabled","dualPromo"],KEEP_ROW="konvert_small";
+const KEEP_KEYS=["alerts","passes","cooldowns","exchangerWallets","personalWallets","feeMode","feedChannel","feedEnabled","dualPromo","exLimits","exLimitAsk"],KEEP_ROW="konvert_small";
 let _keepLast=null,_keepOn=false,_keepBusy=false,_giveEnd=null;
 function keepPack(){
   const o={},old=Date.now()-3*60*60*1000;for(const k of KEEP_KEYS)o[k]=state[k]===undefined?null:state[k];
@@ -16618,17 +17085,15 @@ async function completeTrade(interaction,ticket,tickets){
     if(await doCloseTicket(interaction.channel,interaction.guild,interaction.user,"Exchange completed")===false)return;
     setTimeout(()=>interaction.channel.delete().catch(()=>{}),2000);
   };
-  const _vRow=new ActionRowBuilder().addComponents(
-    kLink("Vouch Here",VOUCH_LINK),
-    kBtn("skip_vouch","Close Now",ButtonStyle.Secondary)
-  );
-  const _vPrompt=kEmbed("Ticket","ok")
-    .setTitle(`Exchange Complete`)
-    .setDescription([kHero(dealOf(ticket).hero),`Thanks, <@${ticket.userId}>. A quick vouch in <#${VOUCH_POST_CHANNEL}> helps others trade safely.`,
-      kNote(_receipt?"Your receipt is in your DMs.":"Your DMs are closed, so there is no receipt. `/myexchanges` shows it any time.")].join("\n\n"))
-    .setFooter(kFoot("This ticket closes in 90 seconds"));
+  const _vRow=new ActionRowBuilder().addComponents(kLink("Vouch Here",VOUCH_LINK),kBtn("skip_vouch","Close Now",ButtonStyle.Secondary));
+  const _mmE=ticket.mmId?_mmCache.get(ticket.mmId):null,_mmDone=_mmE&&_mmE.state==="released"?_mmE:null;
+  const _vPrompt=kEmbed("Ticket","ok").setAuthor(null).setTitle("Exchange Complete")
+    .setDescription([...(_mmDone?[`${mmMoney(_mmDone,(_mmDone.out||{}).sentRaw||(_mmDone.out||{}).amountRaw||_mmDone.gotRaw||"0")} released${mmDestText(_mmDone,false).replace(/^To /," to ")}${(_mmDone.out||{}).txid?`  \u00B7  ${mmTxLink(_mmDone,_mmDone.out.txid)}`:""}`]:[]),
+      `Thank you, <@${ticket.userId}>. A quick vouch in <#${VOUCH_POST_CHANNEL}> helps others trade safely.`,
+      `-# ${_receipt?"Your receipt is in your DMs.":"Your DMs are closed: /myexchanges shows your receipt any time."} This ticket closes in 90 seconds.`].join("\n"));
+  if(_mmDone){_vPrompt.setImage(MM_VAULT("released"));_vPrompt.data.kx={alt:"Funds released"};}else strip(_vPrompt,"done");
   // Post publicly so the client actually sees it (btn_done defers ephemerally)
-  await interaction.channel.send({content:`<@${ticket.userId}>`,embeds:[_vPrompt],components:[_vRow]}).catch(()=>{});
+  {const _last=await interaction.channel.send({content:`<@${ticket.userId}>`,embeds:[_vPrompt],components:[_vRow],allowedMentions:{users:[ticket.userId]}}).catch(()=>null);if(_last)await liveSet(interaction.channel,_last,"end");}
   // Quiet confirmation for whoever triggered it
   if(!interaction._fake){try{await interaction.editReply({content:"Exchange marked complete.",embeds:[],components:[]});}catch{}}
   // Store _postOnce on channel so the Close Now button can call it directly
@@ -16982,6 +17447,7 @@ const OP_HELP=[
   "`$rescan MM-0050` · look for a payment again · `$mm close MM-0050 confirm` · close a deal",
   "`$mm doctor` (in a ticket) · what the middleman knows about it",
   "`$mm btc <address>` / `$mm ltc <address>` · use your own address instead (you release by hand)",
+  "`$limit @exchanger 500` · the most they go first for (`none`: always the middleman) · `$limit @exchanger` · what they have now",
   "`$handoff` (in a ticket) · take the exchanger off while the middleman keeps the client's crypto · the next claimer finishes it · `$handoff force` if they pressed I Sent The Payment",
   "",
   "**Reports**",
@@ -17955,7 +18421,8 @@ client.on(Events.MessageCreate,async message=>{
     // Konvert's built-in server middleman bot: "$mm", "$mm help", or a transaction ID pasted while a deposit is awaited
     if(await mmGlobalCommand(message,ticket||null).catch(err=>{console.error("[mm] owner command:",err.message);return false;}))return;       // owner tools that work anywhere: $mm wallet, deals, send, sweep, close, history
     if(ticket&&ticket.status==="open"&&message.attachments&&message.attachments.size)payShotSeen(message,ticket).catch(err=>console.error("[pay] picture:",err&&err.message));      // v71
-    if(ticket&&ticket.status==="open"&&!message.author.bot)try{mmSaidSent(message,ticket);}catch(err){console.error("[mm] said sent:",err&&err.message);}      // v73
+    if(ticket&&ticket.status==="open"&&!message.author.bot)try{if(!turnSaid(message,ticket))mmSaidSent(message,ticket);liveTalk(message,ticket);}catch(err){console.error("[mm] said sent:",err&&err.message);}
+    if(ticket&&ticket.status==="open")trickMessage(message,ticket).catch(err=>console.error("[trick]",err&&err.message));      // v75: a known trick is answered at once      // v73 (v75: the same for a ticket without the middleman)
     if(ticket&&ticket.status==="open"&&!message.author.bot&&message.content&&message.content.length>=43)txlMessage(message,ticket).catch(err=>console.error("[tx]",err&&err.message));      // v73
     if(ticket&&ticket.status==="open"&&await mmMessage(message,ticket))return;
     // Payment method prompts
@@ -17979,6 +18446,7 @@ client.on(Events.MessageCreate,async message=>{
       if(!_clDm){const _clNote=await message.channel.send({content:_clMsg,allowedMentions:{parse:[]}}).catch(()=>null);if(_clNote)setTimeout(()=>_clNote.delete().catch(()=>{}),6000);}
       return;
     }
+    if(/^\s*\$limit\b/i.test(message.content||"")&&await limitCommand(message).catch(err=>{console.error("[limits]",err&&err.message);return true;}))return;      // v75 (owners)
     // $handoff — OWNERS ONLY (v60): the exchanger is taken off while the built-in middleman keeps holding the client's crypto; whoever claims next takes the deal over.
     // Nothing held: the same as $unclaim. `$handoff force`: also when the exchanger pressed I Sent The Payment. The owner is told by DM when it can't be done.
     {const _ho=message.content.trim().match(/^\$handoff(?:\s+(force))?\s*$/i);
@@ -18314,7 +18782,9 @@ async function ownerRoleWatch(before,after){
 }
 client.on(Events.GuildMemberUpdate,async(oldMember,newMember)=>{
   ownerRoleWatch(oldMember,newMember).catch(()=>{});                  // v73
+  if(newMember&&newMember.guild&&newMember.guild.id===CONFIG.GUILD_ID)limitAsk(newMember,"name").catch(err=>console.error("[limits]",err&&err.message));      // v75
   if(newMember&&(!oldMember||oldMember.nickname!==newMember.nickname||(oldMember.user&&newMember.user&&(oldMember.user.username!==newMember.user.username||oldMember.user.globalName!==newMember.user.globalName))))tgMemberCheck(newMember,"changed their name").catch(()=>{});      // v48
+  else if(newMember&&oldMember&&!oldMember.partial&&(oldMember.avatar||null)!==(newMember.avatar||null))tgMemberCheck(newMember,"changed their picture").catch(()=>{});      // v75
   try{
     if(!newMember||!newMember.guild)return;
     if(newMember.guild.id!==CONFIG.GUILD_ID)return;
@@ -18336,6 +18806,8 @@ client.on(Events.UserUpdate,async(oldUser,newUser)=>{
     if(oldUser){
       if(oldUser.username!==newUser.username)await alertNameChange(guild,newUser.id,"username",oldUser.username,newUser.username);
       else if((oldUser.globalName||null)!==(newUser.globalName||null))await alertNameChange(guild,newUser.id,"display name",oldUser.globalName||oldUser.username,newUser.globalName||newUser.username);
+      const _nm=oldUser.username!==newUser.username||(oldUser.globalName||null)!==(newUser.globalName||null);
+      if(_nm||(oldUser.avatar||null)!==(newUser.avatar||null))tgMemberCheck(member,_nm?"changed their name":"changed their picture").catch(()=>{});      // v75
     }
     const pg=newUser.primaryGuild||null;
     const hasKonv=!!(pg&&pg.identityEnabled&&pg.identityGuildId===CONFIG.GUILD_ID);
@@ -19028,7 +19500,7 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(interaction.customId==="select_method"){
         const _vals=interaction.values||[],_picked=TICKET_ONE?pickedMethods(_vals).slice(0,1):pickedMethods(_vals),method=(_vals.length===1&&_vals[0]==="crypto")?"crypto":_picked[0];
         if(!method)return interaction.update({embeds:[step1Embed()],components:methodPickRows()});
-        if(method==="crypto"){const c2cCoins=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","POL","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","NEAR","ARB","OP","CAKE","INJ","RUNE","KAVA"];const coinOpts=c2cCoins.map(c=>new StringSelectMenuOptionBuilder().setLabel(c).setValue(c).setDescription(`Exchange ${c}`));return interaction.update({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor(kAuthor()).setTitle(`Step 2 · Crypto to Crypto`).setDescription(`Select the coin you are **sending** and the coin you want to **receive** below.\n\n${minLine()}`).setFooter(kFoot("Step 2 of 3"))],components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_send").setPlaceholder("Select coin you are SENDING...").addOptions(coinOpts)),new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_recv").setPlaceholder("Select coin you want to RECEIVE...").addOptions(coinOpts))]});}
+        if(method==="crypto"){const c2cCoins=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","POL","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","NEAR","ARB","OP","CAKE","INJ","RUNE","KAVA"];const coinOpts=c2cCoins.map(c=>new StringSelectMenuOptionBuilder().setLabel(c).setValue(c).setDescription(`Exchange ${c}`));return interaction.update({embeds:[step2Embed("crypto")],components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_send").setPlaceholder("Select coin you are SENDING...").addOptions(coinOpts)),new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_recv").setPlaceholder("Select coin you want to RECEIVE...").addOptions(coinOpts))]});}
         return interaction.update({embeds:[step2Embed(_picked)],components:step2Rows(_picked)});
       }
       if(interaction.customId==="sel_claimmethod"){await claimTicket(interaction,{method:interaction.values[0],fromPicker:true});return;}
@@ -19049,12 +19521,12 @@ client.on(Events.InteractionCreate,async interaction=>{
         const _c2cCoins=["BTC","ETH","SOL","LTC","USDT","USDC","XRP","BNB","ADA","DOGE","MATIC","AVAX","DOT","LINK","TRX","SHIB","UNI","ATOM","NEAR","ARB","OP","CAKE","INJ","RUNE","KAVA"];const coinOpts=_c2cCoins.map(c=>new StringSelectMenuOptionBuilder().setLabel(c).setValue(c).setDescription(`Exchange ${c}`));
         const components=[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_send").setPlaceholder(sel.send?`Sending: ${sel.send}`:"Select coin you are SENDING...").addOptions(coinOpts)),new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("c2c_recv").setPlaceholder(sel.recv?`Receiving: ${sel.recv}`:"Select coin you want to RECEIVE...").addOptions(coinOpts))];
         if(both)components.push(new ActionRowBuilder().addComponents(kBtn("btn_c2c_confirm",`Confirm: ${sel.send} → ${sel.recv}`,ButtonStyle.Success)));
-        return interaction.update({embeds:[new EmbedBuilder().setColor(CONFIG.COLOR).setAuthor(kAuthor()).setTitle(`Step 2 · Crypto to Crypto`).setDescription(both?`${kHero(`${sel.send} \u2192 ${sel.recv}`)}\nBoth coins selected. Press **Confirm** to continue.`:`**Sending:** ${sel.send||"\u2014"}\n**Receiving:** ${sel.recv||"\u2014"}\n\nSelect both coins and a confirm button will appear.`).setFooter(kFoot("Step 2 of 3"))],components});
+        return interaction.update({embeds:[both?kPanel(kEmbed().setAuthor(null).setTitle("Crypto To Crypto").setDescription(`${kHero(`${sel.send} \u2192 ${sel.recv}`)}\n${kSmall(minShort())}`)):step2Embed("crypto")],components});
       }
     }
 
     if(interaction.isButton()){
-      if(interaction.customId==="btn_exchange_now"){await interaction.deferReply({flags:64}).catch(()=>{});const bl=load("blacklist");if(bl[interaction.user.id]&&!isOwner(interaction.user.id,interaction.member))return interaction.editReply({content:"You are blacklisted from Konvert."});return interaction.editReply({embeds:[step1Embed()],components:methodPickRows(),flags:64});}
+      if(interaction.customId==="btn_exchange_now"){await interaction.deferReply({flags:64}).catch(()=>{});const bl=load("blacklist");if(bl[interaction.user.id]&&!isOwner(interaction.user.id,interaction.member))return interaction.editReply({content:"You are blacklisted from Konvert."});return interaction.editReply({embeds:[step1Embed()],components:methodPickRows()});}
       if(interaction.customId.startsWith("btn_more__")||interaction.customId.startsWith("btn_nomore__")){      // one method picked: add more, or carry on with it
         const keep=interaction.customId.startsWith("btn_nomore__"),cur=pickedMethods(parseMethodTag(interaction.customId.slice((keep?"btn_nomore__":"btn_more__").length)));
         if(!cur.length||cur.some(isSoloMethod))return interaction.update({embeds:[step1Embed()],components:methodPickRows()});
@@ -19154,8 +19626,8 @@ client.on(Events.InteractionCreate,async interaction=>{
         return interaction.reply({content:`You are in! **${count}** ${count===1?"person has":"people have"} entered. Good luck!`,flags:64});
       }
 
-      if(interaction.customId==="btn_confirm_ticket"){if(!interaction.deferred&&!interaction.replied)await interaction.deferUpdate().catch(()=>{});const pending=state.pending[interaction.user.id];if(!pending)return interaction.editReply({content:"Session expired. Please start again.",embeds:[],components:[]});delete state.pending[interaction.user.id];const ch=await createTicket(interaction,pending.method,pending.direction,pending.rawAmt,pending.coin,pending.walletInf,pending.notes,pending.recvCoin||null,pending.methods||null);const _pinged=pingedNote(pending);if(ch)return interaction.editReply({content:`Ticket opened \u2192 <#${ch.id}>${_pinged}`,embeds:[],components:[new ActionRowBuilder().addComponents(kLink("Open Ticket",`https://discord.com/channels/${interaction.guild.id}/${ch.id}`))]});return;}
-      if(interaction.customId==="btn_cancel_ticket"){delete state.pending[interaction.user.id];return interaction.update({content:"Cancelled. Click Exchange Now to start again.",embeds:[],components:[]});}
+      if(interaction.customId==="btn_confirm_ticket"){if(!interaction.deferred&&!interaction.replied)await interaction.deferUpdate().catch(()=>{});const pending=state.pending[interaction.user.id];if(!pending)return interaction.editReply({content:"Session expired. Please start again.",embeds:[],components:[]});delete state.pending[interaction.user.id];const ch=await createTicket(interaction,pending.method,pending.direction,pending.rawAmt,pending.coin,pending.walletInf,pending.notes,pending.recvCoin||null,pending.methods||null);const _pinged=pingedNote(pending);if(ch)return interaction.editReply({content:`Your ticket: <#${ch.id}>${_pinged}`,embeds:[],attachments:[],components:[new ActionRowBuilder().addComponents(kLink("Go To Ticket",`https://discord.com/channels/${interaction.guild.id}/${ch.id}`))]});return;}
+      if(interaction.customId==="btn_cancel_ticket"){delete state.pending[interaction.user.id];return interaction.update({content:"Cancelled. Press Exchange Now to start again.",embeds:[],attachments:[],components:[]});}
 
       if(interaction.customId==="btn_support_ticket"){
         const modal=new ModalBuilder().setCustomId("modal_support").setTitle("Open a Support Ticket");
@@ -19166,9 +19638,11 @@ client.on(Events.InteractionCreate,async interaction=>{
       if(interaction.customId==="btn_report"){
         const _rt=(Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets"))[interaction.channel.id];
         if(!_rt||_rt.status!=="open")return interaction.reply({content:"This ticket is no longer open.",flags:64});
-        if(interaction.user.id!==_rt.userId)return interaction.reply({content:"Only the client of this ticket can flag it.",flags:64});
+        const _rx=_rt.claimedBy===interaction.user.id;              // v75: the exchanger can call J about a client too
+        if(interaction.user.id!==_rt.userId&&!_rx)return interaction.reply({content:"Only the client or the exchanger of this ticket can flag it.",flags:64});
         if(!_rt.claimedBy)return interaction.reply({content:"No exchanger has claimed this ticket yet.",flags:64});
-        if(_rt.reported)return interaction.reply({content:"This ticket is already flagged. J will step in.",flags:64});
+        if(_rt.reported||(_rx&&_rt.clientFlag))return interaction.reply({content:"This ticket is already flagged. J will step in.",flags:64});
+        if(_rx)return interaction.showModal(new ModalBuilder().setCustomId("modal_report").setTitle("Flag This Client").addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId("inp_reason").setLabel("What is the client doing?").setStyle(TextInputStyle.Paragraph).setMinLength(10).setMaxLength(500).setRequired(true).setPlaceholder("J reads this and comes to the ticket. Nobody sends anything until then."))));
         const _rm=new ModalBuilder().setCustomId("modal_report").setTitle("Flag Ticket");
         _rm.addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId("inp_reason").setLabel("What went wrong?").setStyle(TextInputStyle.Paragraph).setMinLength(10).setMaxLength(500).setRequired(true).setPlaceholder("Describe what happened. The exchanger is frozen until J reviews this.")));
         return interaction.showModal(_rm);
@@ -19189,6 +19663,9 @@ client.on(Events.InteractionCreate,async interaction=>{
         await interaction.deferReply({flags:64});
         return interaction.editReply({content:await payShotAsk(interaction.channel,payer,payee,_pp),allowedMentions:{parse:[]}});
       }
+      if(interaction.customId.startsWith("btn_imp__")){await impButton(interaction);return;}      // v75
+      if(interaction.customId.startsWith("btn_lim__")){await limitButton(interaction);return;}      // v75
+      if(interaction.customId==="btn_isent"){await turnButton(interaction);return;}      // v75
       if(interaction.customId==="btn_hopin"){await hopIn(interaction);return;}
       if(interaction.customId==="btn_checkin_ok"){await answerCheckin(interaction);return;}
       if(interaction.customId.startsWith("btn_riskclear__")||interaction.customId.startsWith("btn_riskfreeze__")){await handleRiskButton(interaction);return;}
@@ -19299,6 +19776,7 @@ client.on(Events.InteractionCreate,async interaction=>{
         const _mtk=_mt[interaction.channel.id];
         // Re-check everything: state may have changed while the form was open
         if(!_mtk||_mtk.status!=="open")return interaction.editReply({content:"This ticket is no longer open."});
+        if(_mtk.claimedBy&&interaction.user.id===_mtk.claimedBy)return interaction.editReply({content:await flagClient(interaction,_mtk,interaction.fields.getTextInputValue("inp_reason").trim().slice(0,500))});      // v75
         if(interaction.user.id!==_mtk.userId)return interaction.editReply({content:"Only the client of this ticket can flag it."});
         if(!_mtk.claimedBy)return interaction.editReply({content:"No exchanger has claimed this ticket yet."});
         if(_mtk.reported)return interaction.editReply({content:"This ticket is already flagged. J will step in."});
@@ -19337,12 +19815,9 @@ client.on(Events.InteractionCreate,async interaction=>{
         const rawAmt=parseAmount(interaction.fields.getTextInputValue("c2c_amount"));
         if(isNaN(rawAmt)||rawAmt<=0)return interaction.editReply("Please enter a valid amount, for example 200.");
         if(!aboveMinimum(rawAmt))return interaction.editReply(minAmountText());
-        const fee=Math.max(rawAmt*0.02,3),rate=2;
         state.pending[interaction.user.id]={method:"crypto",direction:"send",rawAmt,coin:sendCoin,walletInf:"C2C — staff will confirm wallet in ticket",notes:"",recvCoin};
-        const d=dealOf({method:"crypto",direction:"send",coin:sendCoin,recvCoin,amountUSD:rawAmt,feeUSD:fee});
-        return interaction.editReply({embeds:[kEmbed("Review").setTitle("Confirm Crypto to Crypto Exchange")
-          .setDescription(`${dealHead(d)}\n${kLedger(dealRows(d,{rate}))}Press **Confirm & Open Ticket** to continue. Amounts are estimates until your exchanger confirms them in the ticket.`)
-          .setFooter(kFoot("Step 3 of 3  ·  Wallet addresses are confirmed inside your ticket"))],components:[confirmRow()]});
+        const q=await ticketQuote(interaction.guild,interaction.user.id,"crypto","send",rawAmt);
+        return interaction.editReply(await confirmCard(interaction.guild,{userId:interaction.user.id,method:"crypto",direction:"send",coin:sendCoin,recvCoin,amountUSD:rawAmt,feeUSD:q.feeUSD,card:{notes:q.notes,rate:q.rate}}));
       }
 
       if(interaction.customId.startsWith("modal_amount__")){
@@ -19356,17 +19831,13 @@ client.on(Events.InteractionCreate,async interaction=>{
         if(!aboveMinimum(rawAmt))return interaction.editReply(minAmountText());
         if(!coin)return interaction.editReply("Please enter a coin, for example BTC, ETH or SOL.");
         // any coin accepted — ticket opens regardless
-        const fee=calcFee(rawAmt,direction),rate=feeRate(rawAmt,direction);
+        const q=await ticketQuote(interaction.guild,interaction.user.id,method,direction,rawAmt);
         let coinAmt=null;
-        if(direction==="send"){try{const coinPrice=await getPrice(coin);if(coinPrice&&rawAmt-fee>0)coinAmt=((rawAmt-fee)/coinPrice).toFixed(6);}catch{}}
+        if(direction==="send"&&!q.gift&&q.net>0)coinAmt=await Promise.race([Promise.resolve().then(()=>getPrice(coin)).then(v=>v?(q.net/v).toFixed(6):null).catch(()=>null),new Promise(r=>setTimeout(()=>r(null),2000))]);
         const _mx=methods.length>1?{methods}:{};          // several methods: the ticket will accept any of them
         state.pending[interaction.user.id]={method,..._mx,direction,rawAmt,coin,walletInf,notes};
-        const d=dealOf({method,..._mx,direction,coin,amountUSD:rawAmt,feeUSD:fee});
-        const _openTo=methods.length>1?`Open to **${joinOr(methods.map(methodLabel))}** exchangers. All of them are pinged when your ticket opens, and whoever claims it sets the method.\n\n`:"";
-        const _minNote=!isSoloMethod(method)&&rawAmt*rate/100<CONFIG.MIN_FEE?`${kNote(`The ${fmtUSD(CONFIG.MIN_FEE)} minimum fee applies to every exchange.`)}\n\n`:"";          // the minimum fee, not the rate, is what is charged
-        return interaction.editReply({embeds:[kEmbed("Review").setTitle("Confirm Your Exchange")
-          .setDescription(`${dealHead(d)}\n${kLedger(dealRows(d,{rate,coinAmt}))}${_openTo}${_minNote}Press **Confirm & Open Ticket** to continue. Amounts are estimates until your exchanger confirms them in the ticket.`)
-          .setFooter(kFoot("Step 3 of 3  ·  Wallet details are handled inside your ticket"))],components:[confirmRow()]});
+        const _openTo=methods.length>1?`Open to **${joinOr(methods.map(methodLabel))}** exchangers. Whoever claims it sets the method.`:"";
+        return interaction.editReply(await confirmCard(interaction.guild,{userId:interaction.user.id,method,..._mx,direction,coin,recvCoin:null,amountUSD:rawAmt,feeUSD:q.feeUSD,card:{notes:q.notes,rate:q.rate,coinAmt}},_openTo));
       }
 
     }
@@ -19795,6 +20266,7 @@ client.once(Events.ClientReady,async()=>{
     // $remind's countdowns (every minute; survive restarts)
     setTimeout(()=>remindLoad().catch(e=>console.error("[remind] load:",e.message)).finally(()=>setInterval(()=>remindTick().catch(e=>console.error("[remind]",e.message)),60*1000)),15*1000);
     setTimeout(()=>sweepUnclaimed(guild).catch(()=>{}),35*1000);
+    setTimeout(()=>limitStart(guild).catch(e=>console.error("[limits]",e.message)),55*1000);setInterval(()=>limitStart(guild).catch(e=>console.error("[limits]",e.message)),15*60*1000);      // v75: the go-first limits an owner approved
     // The built-in middleman bot: every 5 seconds while a deal waits for a deposit, every 20 seconds otherwise (survives restarts: the deals live in Postgres);
     // the wallet is checked against the deals every hour, and once at start-up together with payout recovery and the backup reminder
     setInterval(()=>mmTick().catch(e=>console.error("[mm] sweep:",e.message)),MM_FAST_MS);
