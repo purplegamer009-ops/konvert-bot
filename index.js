@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75d";
+const BOT_VERSION="v75e";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -15517,7 +15517,7 @@ function payIconSync(guild){
 }
 // The methods in rows of three, icon and name (a name never leaves its icon at the end of a line), and the ones without a picture in one small line. No icons at all: the plain list.
 function payLines(){
-  const nb=x=>x.replace(/ /g,"\u00A0"),name=k=>PAY_NAME[k]||methodLabel(k),has=PAY_ORDER.filter(k=>PAY_EMO[k]),rest=PAY_ORDER.filter(k=>!PAY_EMO[k]),L=[];
+  const nb=x=>x.replace(/ /g,"\u00A0"),name=k=>PAY_NAME[k]||methodLabel(k),all=PAY_ORDER.filter(k=>PAY_EMO[k]),has=all.length>3&&all.length%3===1?all.slice(0,-1):all,rest=PAY_ORDER.filter(k=>!has.includes(k)),L=[];      // (one that would stand alone in the last row goes to the small line)
   if(!has.length)return kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more");
   for(let i=0;i<has.length;i+=3)L.push(has.slice(i,i+3).map(k=>{const e=PAY_EMO[k];return `<${e.animated?"a":""}:${e.name}:${e.id}>\u00A0${nb(name(k))}`;}).join("\u2003"));
   return [...L,"",kSmall(rest.length?`Also ${rest.map(name).join(", ")} and more`:"And more")].join("\n");
