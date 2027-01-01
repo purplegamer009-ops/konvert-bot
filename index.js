@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75";
+const BOT_VERSION="v75b";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -3525,7 +3525,7 @@ async function tgMemberCheck(member,how){
     if(kind==="exchanger"&&!L.look&&!(L.pic&&L.pic.kind!=="exchanger"))return;                    // (one of ours: only looking like J, the bot or staff is a question)
     const sig=[...names,(member.avatar||member.user.avatar)||""].join("|").toLowerCase(),key="imp:"+member.id,had=await MMDB.get(key).catch(()=>null),fresh=Date.now()-imMade(member.id)<30*86400000;
     if(had&&(had.ok||had.sig===sig))return;                                                         // (said once for this name and picture · an owner said it's fine)
-    const why=L.twin?"same name and same picture":L.pic?"same picture":L.look?"the name":L.limit?"a go-first limit in the name, but no exchanger":"same name, on a new account",loud=!!(L.look||L.pic||L.limit||(L.name&&fresh));
+    const why=L.twin?"same name and same picture":L.pic?"same picture":L.look?"the name":L.limit?"an exchanger's deposit in the name, but no exchanger":"same name, on a new account",loud=!!(L.look||L.pic||L.limit||(L.name&&fresh));
     log(member.guild,`IMPERSONATOR?: <@${member.id}> ${how} | ${names.join(" / ")} | looks like ${L.who} (${why})${loud?"":" | name only, owners not called"}`);
     console.log(`[guard] possible impersonator ${member.id} (${names.join(" / ")}) ${how}: looks like ${L.who} (${why})`);
     if(!loud)return;
@@ -11097,7 +11097,7 @@ const _remindAt=new Map();
 const _money=n=>"$"+Number(n).toLocaleString("en-US",{maximumFractionDigits:2});
 const _CLAIM_PERMS={ViewChannel:true,SendMessages:true,ReadMessageHistory:true,AttachFiles:true,EmbedLinks:true};
 
-// Reads the go-first limit from an exchanger's display name, e.g. "Tye - Up To $50"
+// Reads the amount from an exchanger's display name, e.g. "Tye - Up To $50": the deposit they paid in. Up to it a client can send first, covered.
 function parseExchangerLimit(member){
   const name=String((member&&(member.displayName||(member.user&&member.user.username)))||"");
   if(/mm\s*always|use\s*mm|always\s*mm/i.test(name))return {mm:true,amount:0};
@@ -11111,7 +11111,7 @@ function parseExchangerLimit(member){
   }
   return null;
 }
-// ── v75: the go-first limit is J's to give ──
+// ── v75: what counts as an exchanger's deposit is J's to say ──
 // The limit stands in an exchanger's name, and they write their name themselves. Raising it used to work at once, and with it a big ticket needed no middleman any more (also for somebody who
 // got into an exchanger's account). Now a higher limit counts only after an owner approved it, with one tap in the DMs; until then the old one counts. Lower counts at once, "Use MM Always" too,
 // and an owner who changes the name himself approves it that way. The limits of the day this started are approved as they are.
@@ -11138,8 +11138,8 @@ async function limitAsk(member,how){
   const by=how==="name"?await nickBy(member):null;
   if(by&&by!==uid&&(PERMANENT_OWNER_IDS.includes(by)||CONFIG.OWNER_IDS.includes(by))){limitSet(uid,l.shown,by);log(member.guild,`LIMIT: <@${uid}> ${limWord(l.amount)} -> ${limWord(l.shown)} | set by <@${by}> in the name`);return "set";}
   const r=exchangerRecord(uid),rows=[new ActionRowBuilder().addComponents(kBtn(`btn_lim__ok__${uid}__${l.shown}`,`Approve ${_money(l.shown)}`,ButtonStyle.Success),kBtn(`btn_lim__no__${uid}__${l.shown}`,l.amount>0?`Keep ${_money(l.amount)}`:"Don't Approve",ButtonStyle.Secondary))];
-  mmAlertOwners({embeds:[kEmbed("Security","warn").setTitle("New Go-First Limit?").setDescription([`<@${uid}> ${l.amount>0?`raised their limit from **${_money(l.amount)}** to **${_money(l.shown)}**`:`wrote a limit of **${_money(l.shown)}** in their name`}${by&&by!==uid?` (<@${by}> changed the name)`:""}.`,
-    `${l.amount>0?`Until you approve it, **${_money(l.amount)}** counts`:"Until you approve it, they have none"}: anything above uses the middleman.`,kSmall(r.n?`${nExchanges(r.n)}, ${formatVolumeShort(r.vol)} handled.`:"No completed exchange yet.")].join("\n"))],components:rows});
+  mmAlertOwners({embeds:[kEmbed("Security","warn").setTitle("New Exchanger Deposit?").setDescription([`<@${uid}> ${l.amount>0?`raised the deposit in their name from **${_money(l.amount)}** to **${_money(l.shown)}**`:`wrote a deposit of **${_money(l.shown)}** in their name`}${by&&by!==uid?` (<@${by}> changed the name)`:""}.`,
+    `**Only approve it if you really have that deposit.** Clients send first up to it. Until then ${l.amount>0?`**${_money(l.amount)}** counts`:"they have none"}, and anything above uses the middleman.`,kSmall(r.n?`${nExchanges(r.n)}, ${formatVolumeShort(r.vol)} handled.`:"No completed exchange yet.")].join("\n"))],components:rows});
   log(member.guild,`LIMIT ASKED: <@${uid}> ${limWord(l.amount)} -> ${limWord(l.shown)}${by?` | name changed by <@${by}>`:""}`);
   return "asked";
 }
@@ -11160,22 +11160,22 @@ async function limitButton(interaction){
   const [,act,uid,raw]=String(interaction.customId).split("__"),amt=Number(raw)||0,guild=client.guilds.cache.get(CONFIG.GUILD_ID)||interaction.guild||client.guilds.cache.first();
   const me=guild?await guild.members.fetch(interaction.user.id).catch(()=>null):null;if(!isOwner(interaction.user.id,me))return interaction.reply({content:"Owners only.",flags:64});
   await interaction.deferUpdate().catch(()=>{});
-  const ok=Number(((state.exLimits||{})[uid]||{}).a)||0,who=interaction.user.username||interaction.user.id,end=text=>interaction.editReply({embeds:[kEmbed("Security",act==="ok"?"ok":"mute").setTitle("Go-First Limit").setDescription(text)],components:[]}).catch(()=>{});
+  const ok=Number(((state.exLimits||{})[uid]||{}).a)||0,who=interaction.user.username||interaction.user.id,end=text=>interaction.editReply({embeds:[kEmbed("Security",act==="ok"?"ok":"mute").setTitle("Exchanger Deposit").setDescription(text)],components:[]}).catch(()=>{});
   if(act==="ok"){
     if(ok>=amt-0.005)return end(`<@${uid}> already has **${_money(ok)}**.`);
     limitSet(uid,amt,interaction.user.id);log(guild,`LIMIT: <@${uid}> ${limWord(ok)} -> ${limWord(amt)} | approved by ${who}`);
-    client.users.fetch(uid).then(u=>u.send({content:`Your go-first limit is **${_money(amt)}** now. It counts from your next claim.`})).catch(()=>{});
-    return end(`<@${uid}> goes first up to **${_money(amt)}** now. Approved by ${who}.`);
+    client.users.fetch(uid).then(u=>u.send({content:`Your deposit counts as **${_money(amt)}** now, from your next claim.`})).catch(()=>{});
+    return end(`<@${uid}> has a **${_money(amt)}** deposit now: clients send first up to that. Approved by ${who}.`);
   }
   state.exLimitAsk={...(state.exLimitAsk||{}),[uid]:{a:amt,at:Date.now(),no:true}};log(guild,`LIMIT KEPT: <@${uid}> ${limWord(ok)} (wanted ${limWord(amt)}) | by ${who}`);
-  client.users.fetch(uid).then(u=>u.send({content:`${BOSS} kept your go-first limit at **${ok>0?_money(ok):"none"}**. Please change your name back, so clients don't see **${_money(amt)}** there.`})).catch(()=>{});
-  return end(`<@${uid}> stays at **${ok>0?_money(ok):"no limit"}**. Decided by ${who}.`);
+  client.users.fetch(uid).then(u=>u.send({content:`${BOSS} kept your deposit at **${ok>0?_money(ok):"none"}**. Please change your name back, so clients don't see **${_money(amt)}** there.`})).catch(()=>{});
+  return end(`<@${uid}> stays at **${ok>0?_money(ok):"no deposit"}**. Decided by ${who}.`);
 }
-// $limit @exchanger [amount | none] (owners): look at it or set it
+// $limit @exchanger [amount | none] (owners; $deposit is the same): look at it or set it
 async function limitCommand(message){
-  const m=/^\$limit\s+<@!?(\d+)>(?:\s+\$?([\d,]+(?:\.\d+)?|none|0))?\s*$/i.exec(String(message.content||"").trim());if(!m||!message.guild||!isOwner(message.author.id,message.member))return false;
+  const m=/^\$(?:limit|deposit)\s+<@!?(\d+)>(?:\s+\$?([\d,]+(?:\.\d+)?|none|0))?\s*$/i.exec(String(message.content||"").trim());if(!m||!message.guild||!isOwner(message.author.id,message.member))return false;
   const mem=await message.guild.members.fetch(m[1]).catch(()=>null),now=Number(((state.exLimits||{})[m[1]]||{}).a)||0;let text;
-  if(m[2]){const a=/^none$/i.test(m[2])?0:parseFloat(m[2].replace(/,/g,""))||0;limitSet(m[1],a,message.author.id);log(message.guild,`LIMIT: <@${m[1]}> ${limWord(now)} -> ${limWord(a)} | set by ${message.author.tag}`);text=a>0?`<@${m[1]}> may go first up to **${_money(a)}**. Their name has to say it too (**Up To ${_money(a)}**).`:`<@${m[1]}> has no go-first limit now: every ticket of theirs uses the middleman.`;}
+  if(m[2]){const a=/^none$/i.test(m[2])?0:parseFloat(m[2].replace(/,/g,""))||0;limitSet(m[1],a,message.author.id);log(message.guild,`LIMIT: <@${m[1]}> ${limWord(now)} -> ${limWord(a)} | set by ${message.author.tag}`);text=a>0?`<@${m[1]}> has a **${_money(a)}** deposit now: clients send first up to that. Their name has to say it too (**Up To ${_money(a)}**).`:`<@${m[1]}> has no deposit now: every ticket of theirs uses the middleman.`;}
   else{const l=mem?limitOf(mem):null;text=`<@${m[1]}>: approved **${now>0?_money(now):"none"}**, the name says **${!l?"nothing":l.mm?"Use MM Always":_money(l.shown||l.amount)}**. To change it: \`$limit @exchanger 500\`, or \`none\`.`;}
   message.delete().catch(()=>{});
   if(!await message.author.send({content:text}).then(()=>true).catch(()=>false)){const n=await message.channel.send({content:text,allowedMentions:{parse:[]}}).catch(()=>null);if(n)setTimeout(()=>n.delete().catch(()=>{}),8000);}
@@ -11183,13 +11183,13 @@ async function limitCommand(message){
 }
 function describeLimit(lim){      // v33: plain words, no bold (the claim card keeps its one bold line for the thing to do)
   if(lim&&lim.mm)return {limitText:"Use MM Always",rule:`They always use the middleman, so nobody goes first.`};
-  if(lim)return {limitText:_money(lim.amount),rule:`They go first up to ${_money(lim.amount)}.`};
-  return {limitText:"Not listed",rule:`They have no go-first limit listed. Ask them first.`};
+  if(lim)return {limitText:_money(lim.amount),rule:`Their deposit covers you up to ${_money(lim.amount)}.`};
+  return {limitText:"Not listed",rule:`They have no deposit listed, so the middleman holds the crypto.`};
 }
 
 // ---- Mandatory middleman: one rule, asked again on every claim ----
 let TICKET_ONE=true;      // opening a ticket asks for ONE payment method; more are added later with the Add Method button
-let MM_STRICT=true;       // an exchanger with no go-first limit in their name always uses the middleman, like "Use MM Always"
+let MM_STRICT=true;       // an exchanger with no deposit in their name always uses the middleman, like "Use MM Always"
 let MM_AUTO=true;         // a claim that needs the middleman STARTS it by itself: no "Claim with Middleman" step, nobody confirms anything, no Use Middleman button
 // What an exchanger already has out on their other open tickets: open, claimed by them, not held by the middleman, channel still there
 // v48: is this ticket's money protected by the middleman right now? Only then does it carry no go-first risk.
@@ -11214,7 +11214,7 @@ function exchangerExposure(tickets,guild,userId,exceptId){
   return {held,count,list};
 }
 // Does this claim need the middleman? Asked fresh on EVERY claim, and again when the exchanger confirms a middleman claim.
-//   owners are trusted and never need it · "Use MM Always" · no go-first limit listed (MM_STRICT) · the ticket is above the limit
+//   owners are trusted and never need it · "Use MM Always" · no deposit listed (MM_STRICT) · the ticket is above the deposit
 //   · the ticket plus everything already open on their other tickets is above the limit
 // Returns {needs, reason (what the client is told), warn (what the exchanger is told)}.
 function mmGate({userId,owner,chId,tickets,guild,lim,amt,forced}){
@@ -11222,14 +11222,14 @@ function mmGate({userId,owner,chId,tickets,guild,lim,amt,forced}){
   if(owner)return {needs:false};
   if(lim&&lim.mm)return {needs:true,reason:"This exchanger always uses a middleman.",warn:"Your name says **Use MM Always**."};
   if(!lim){
-    if(MM_STRICT&&amt>0)return {needs:true,reason:"This exchanger has no go-first limit listed, so a middleman is required.",warn:"Your name has no go-first limit, so this ticket uses the middleman. Put your limit in your name (for example **Up To $50**), and it counts as soon as J approved it."};
+    if(MM_STRICT&&amt>0)return {needs:true,reason:"This exchanger has no deposit listed, so a middleman is required.",warn:"Your name shows no deposit, so this ticket uses the middleman. Paid one? Put it in your name (for example **Up To $50**), and it counts as soon as J approved it."};
     return {needs:false};
   }
-  if(amt>lim.amount+0.005)return {needs:true,reason:`This exchange is above their **${_money(lim.amount)}** go-first limit.`,warn:`This ticket (**${_money(amt)}**) is above your **${_money(lim.amount)}** limit.`};
+  if(amt>lim.amount+0.005)return {needs:true,reason:`This exchange is above their **${_money(lim.amount)}** deposit.`,warn:`This ticket (**${_money(amt)}**) is above your **${_money(lim.amount)}** deposit.`};
   const {held,list}=exchangerExposure(tickets,guild,userId,chId);
   if(held+amt>lim.amount+0.005){
     const where=list.slice(0,3).map(x=>`<#${x.cid}> (${_money(x.amt)})`).join(", ")+(list.length>3?` and ${list.length-3} more`:"");      // v48: which tickets still count, so "I didn't unclaim it" is obvious
-    return {needs:true,reason:`They're at their **${_money(lim.amount)}** go-first limit across other tickets.`,warn:`You still have **${_money(held)}** open in ${where}. With this ticket that is **${_money(held+amt)}**, over your **${_money(lim.amount)}** limit. Close or \`$unclaim\` a ticket you're done with to free it up.`};
+    return {needs:true,reason:`Their **${_money(lim.amount)}** deposit is already used in other tickets.`,warn:`You still have **${_money(held)}** open in ${where}. With this ticket that is **${_money(held+amt)}**, over your **${_money(lim.amount)}** deposit. Close or \`$unclaim\` a ticket you're done with to free it up.`};
   }
   return {needs:false};
 }
@@ -11357,6 +11357,7 @@ const STRIP_SAY={ask:["Middleman","Don't send yet","Don't send yet"],coin:["Coin
   "short-c":["Deposit is short, step 3 of 5","Send the rest","Don't pay yet"],"short-e":["Deposit is short, step 3 of 5","Don't pay yet","Send the rest"],"check-c":["Secured, step 4 of 5","Check, then release","Wait"],"check-e":["Secured, step 4 of 5","Wait","Check, then release"],
   "address-c":["Payout, step 5 of 5","All done","Paste your address"],"address-e":["Payout, step 5 of 5","Paste your address","All done"],"refund-c":["Refund, step 5 of 5","Say where it goes","Don't pay"],"refund-e":["Refund, step 5 of 5","Don't pay","Say where it goes"],
   sending:["Payout, step 5 of 5. On its way, nothing to do"],parked:["Secured, step 4 of 5. The crypto is safe here, just wait"],hold:["On hold. Don't send anything until J says so"],off:["Cancelled. Nothing is held, don't send anything"],
+  "first-x":["Client first, step 1 of 3","Send first","Don't send yet"],"second-x":["Exchanger's turn, step 2 of 3","Wait","Check, then send"],
   "first-e":["Exchanger first, step 1 of 3","Don't send yet","Send first"],"second-c":["Client's turn, step 2 of 3","Check, then send","Wait"],"first-c":["Client first, step 1 of 3","Send first","Wait"],"second-e":["Owner's turn, step 2 of 3","Wait","Check, then send"],
   agree:["Agree first, step 1 of 3. Don't send until you both agree here"],finish:["Last step, 3 of 3","Did it all arrive?","All done"],done:["Done. Exchange complete"]};
 const stripUrl=k=>`https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/steps/${k}.webp?v=1`;
@@ -11380,13 +11381,21 @@ async function liveDrop(ch){
   const m=await ch.messages.fetch(l.id).catch(()=>null);if(m)await m.delete().catch(()=>{});
 }
 // ── who sends first (a ticket without the middleman) ──
-// An exchanger goes first up to the limit in their name; with an owner the client goes first. The card says it, holds the other person back, and turns when the first one says "sent".
-//   t.turn = {by, at}: the first payment was marked as sent
+// THE CLIENT sends first. "Up To $50" in an exchanger's name is the deposit they paid in: up to that much the client is covered, above it the middleman holds the crypto (mmGate, turnCovered).
+// With an owner the client sends first too. The card says it, holds the other person back, and turns when the client says "sent".
+//   t.turn = {by, at, first}: the first payment was marked as sent · t.cover = {amt, lim, at}: the deposit covers this ticket (looked at when the card comes up)
 function turnOf(t){
   if(!t||!t.claimedBy)return null;
   const d=dealOf(t);if(d.plain||d.gift)return null;
   const own=!!t.ownerClaim,part=uid=>uid===t.userId?{amt:d.amount>0?d.amount:null,name:d.giveName,pay:!d.c2c&&t.direction==="send"}:{amt:d.net,name:d.getName,pay:!d.c2c&&t.direction==="receive",about:!d.c2c&&t.direction==="send"&&t.card&&t.card.coinAmt?`${+Number(t.card.coinAmt).toFixed(4)||t.card.coinAmt} ${d.getName}`:""};
-  return {own,first:own?t.userId:t.claimedBy,second:own?t.claimedBy:t.userId,part};
+  const first=t.turn?t.turn.first||(own?t.userId:t.claimedBy):t.userId;      // (v75 had it the wrong way round for a morning: where the exchanger had sent already, it stays the client's turn)
+  return {own,first,second:first===t.userId?t.claimedBy:t.userId,part};
+}
+// Does the deposit in the exchanger's name cover what the client sends here, together with everything else they have open? (Owners don't need one.)
+function turnCovered(t,ch){
+  if(t.ownerClaim)return true;
+  const lim=Number(t.claimLimit&&t.claimLimit.amount)||0,amt=parseFloat(t.amountUSD)||0;
+  return lim>0&&amt+exchangerExposure(_mem.tickets,ch&&ch.guild,t.claimedBy,ch&&ch.id).held<=lim+0.005;
 }
 const turnWords=p=>p.amt==null?`the agreed **${p.name}**`:p.pay?`**${fmtUSD(p.amt)} ${p.name}**`:`**${fmtUSD(p.amt)} of ${p.name}**${p.about?` (about ${p.about})`:""}`;
 // What somebody has to post so they can be paid
@@ -11408,27 +11417,46 @@ function turnPayload(t,ch,o={}){
   const A=`<@${T.first}>`,B=`<@${T.second}>`,a=T.part(T.first),b=T.part(T.second),p=payTicketSafe(t),payee=p?payPeople(t).payee:null;
   if(note)L.push(note);
   if(!t.turn){
-    const lim=t.claimLimit&&t.claimLimit.amount;
-    L.push(`1. ${A} sends ${turnWords(a)} to ${B}.`,`2. ${B} checks that it arrived, then sends ${turnWords(b)}.`,`**${B}, don't send anything yet.** Post your **${payWhere(t,a)}** here.`);
-    L.push(T.own?`-# ${X} is a Konvert owner, so it's safe to go first. Want the crypto held anyway? Press Use Middleman.`:`-# ${lim?`${X} goes first up to ${fmtUSD(lim).replace(/\.00$/,"")}. `:""}Want the crypto held instead? Press Use Middleman.`);
-    return {embeds:[strip(kEmbed("Ticket").setAuthor(null).setTitle(T.own?"The Client Goes First":"The Exchanger Goes First").setDescription(L.join("\n")),T.own?"first-c":"first-e")],components:[row(kBtn("btn_isent","I Sent It",ButtonStyle.Success),mm)]};
+    const lim=Number(t.claimLimit&&t.claimLimit.amount)||0,to=savedFor(t,a,T.second);
+    L.push(`1. ${A} sends ${turnWords(a)} to ${B}${a.pay&&p?`, as **Friends and Family**${p===PAY_SAFE.venmo?" (**Turn on for purchases** off)":""}, from your balance`:""}.`,`2. ${B} checks that it arrived, then sends ${turnWords(b)}.`,`**${B}, don't send anything yet.**${to?"":` Post your **${payWhere(t,a)}** here.`}`);
+    if(to)L.push(`The address ${B} saved with me:\n\`\`\`${to}\`\`\``);
+    L.push(T.own?`-# ${X} is a Konvert owner, so it's safe to go first. Want the crypto held anyway? Press Use Middleman.`:`-# ${X} has a ${fmtUSD(lim).replace(/\.00$/,"")} deposit with Konvert, so you're covered. Want the crypto held instead? Press Use Middleman.`);
+    return {embeds:[strip(kEmbed("Ticket").setAuthor(null).setTitle("The Client Goes First").setDescription(L.join("\n")),T.own?"first-c":"first-x")],components:[row(kBtn("btn_isent","I Sent It",ButtonStyle.Success),mm)]};
   }
+  const cf=T.first===t.userId;      // the client sent first: the normal order
   L.push(`${A} says ${turnWords(a)} is sent.`);
-  if(a.pay&&p&&payee===T.second)L.push(`${B}, open **your own ${p.name}** and check:`,paySafeSteps(p,A,payShotUrl(t,ch&&ch.guild&&ch.guild.id,ch&&ch.id)));
+  if(a.pay&&p&&payee===T.second)L.push(`${B}, open **your own ${p.name}** and check:`,paySafeSteps(p,A,payShotUrl(t,ch&&ch.guild&&ch.guild.id,ch&&ch.id),false,cf?A:null));
   else if(a.pay)L.push(`${B}, open **your own ${a.name}**. Is it really there?`);
   else L.push(`${B}, look in your own wallet. Got a transaction link? Paste it here and I check it for you.`);
-  const addr=savedFor(t,b,T.second===t.userId?T.first:T.second);
-  L.push(`**${a.pay&&p&&payee===T.second?"All true? Then":"It's there? Then"} send ${turnWords(b).replace(/\*\*/g,"")} to ${A}${b.pay&&p?", as Friends and Family, from your balance, and post a screenshot":""}.**${a.pay&&p&&payee===T.second?` ${PAY_SAFE_WARN.replace(/\*\*/g,"")}`:""}`);
+  const addr=savedFor(t,b,T.first);      // (the one who gets paid next is the one who sent first)
+  L.push(`**${a.pay&&p&&payee===T.second?"All true? Then":"It's there? Then"} send ${turnWords(b).replace(/\*\*/g,"")} to ${A}${b.pay&&p?", as Friends and Family, from your balance, and post a screenshot":""}.${cf?" Then press Mark Complete.":""}**${a.pay&&p&&payee===T.second?` ${PAY_SAFE_WARN.replace(/\*\*/g,"")}`:""}`);
   if(addr)L.push(`The address ${A} saved with me:\n\`\`\`${addr}\`\`\``);
-  if(b.pay&&p)L.push(`-# ${A}, press Mark Complete only when it's in your own balance, as Friends and Family, and sent from ${B}'s own account.`);
-  else L.push(`-# Not there? Don't send.${a.pay?" A screenshot or an email can be faked.":""}`,`-# ${A}, press Mark Complete when your part arrived.`);
-  return {embeds:[strip(kEmbed("Ticket","warn").setAuthor(null).setTitle("Check It, Then Send").setDescription(L.join("\n")),T.own?"second-e":"second-c")],
+  L.push(`-# Not there? Don't send.${a.pay?" A screenshot or an email can be faked.":""}`);
+  if(cf)L.push(`-# ${A}, ${b.pay||!Object.keys((t.addrs||{})[T.first]||{}).length?`post your **${payWhere(t,b)}** here if you haven't.`:"just wait."}${T.own?"":" I ask you when it's sent."}`);
+  else if(b.pay&&p)L.push(`-# ${A}, press Mark Complete only when it's in your own balance, as Friends and Family, and sent from ${B}'s own account.`);
+  else L.push(`-# ${A}, press Mark Complete when your part arrived.`);
+  return {embeds:[strip(kEmbed("Ticket","warn").setAuthor(null).setTitle("Check It, Then Send").setDescription(L.join("\n")),T.own?"second-e":T.first===t.userId?"second-x":"second-c")],
     components:[row(doneButton(),p?kBtn("btn_payshot",t.payShot?"Ask Again":"Ask For Screenshot",ButtonStyle.Secondary):null)]};
+}
+// This ticket needs the middleman and none is running: nobody sends, and one button starts it
+async function mmNeededCard(ch,note,ping=[]){
+  const t=mmTicketOf(ch.id),sent=await mmSend(ch,{...(ping.length?{content:ping.map(u=>`<@${u}>`).join(" ")}:{}),embeds:[strip(mmK("warn").setTitle("Middleman Needed").setDescription([note?`-# ${note}`:"",t&&t.mmReason||"","**So the middleman holds the crypto here. Nobody sends anything yet.**"].filter(Boolean).join("\n")),"off")],components:[new ActionRowBuilder().addComponents(kBtn("mm_start","Use Middleman",ButtonStyle.Success))],allowedMentions:{users:ping}},"middleman needed card");
+  if(sent)await liveSet(ch,sent,"stopped");
+  return sent;
 }
 // Puts the card at the bottom. o.ping = who is called, o.note = one small line about what just happened
 async function turnPost(ch,o={}){
   const t=ch&&mmTicketOf(ch.id);if(!turnWanted(t))return null;
-  const ping=[...new Set((o.ping||[]).filter(Boolean))];
+  const ping=[...new Set((o.ping||[]).filter(Boolean))],T0=turnOf(t);
+  // nobody is told to send first without cover: what the deposit doesn't cover (any more) goes through the middleman
+  if(T0&&!t.turn&&!(t.cover&&t.live&&t.live.k==="turn")){
+    if(!turnCovered(t,ch)){
+      const lim=Number(t.claimLimit&&t.claimLimit.amount)||0;
+      mmSaveTicket(ch.id,x=>{delete x.cover;x.mmRequired=true;x.mmReason=lim?`This exchange is above what their **${_money(lim)}** deposit covers.`:"This exchanger has no deposit listed.";});
+      return mmNeededCard(ch,o.note||"",ping);
+    }
+    mmSaveTicket(ch.id,x=>{x.cover={amt:parseFloat(x.amountUSD)||0,lim:Number(x.claimLimit&&x.claimLimit.amount)||0,at:Date.now()};});
+  }
   const sent=await mmSend(ch,{...(ping.length?{content:ping.map(u=>`<@${u}>`).join(" ")}:{}),...turnPayload(t,ch,o),allowedMentions:{users:ping}},"ticket card");
   if(sent){mmSaveTicket(ch.id,x=>{x.claimMessageId=sent.id;});await liveSet(ch,sent,"turn");}
   return sent;
@@ -11440,7 +11468,7 @@ async function turnEdit(ch){
 // The first payment is marked as sent (the button, or the person says so in the chat): the card turns, and the other one is called
 async function turnSent(ch,uid,how){
   const t=mmTicketOf(ch.id),T=turnOf(t);if(!T||t.turn||!turnWanted(t))return false;
-  mmSaveTicket(ch.id,x=>{x.turn={by:uid,at:Date.now(),how};});
+  mmSaveTicket(ch.id,x=>{x.turn={by:uid,at:Date.now(),how,first:T.first};});
   trickOver(ch).catch(()=>{});
   await turnPost(ch,{ping:[T.second]});
   log(ch.guild,`FIRST PAYMENT: #${ch.name} | ${uid} says it is sent (${how}) | next: ${T.second}`);
@@ -11463,6 +11491,31 @@ function turnSaid(message,ticket){
   if(!said&&!(mmHasPic(message)&&T.part(T.first).pay))return false;
   turnSent(message.channel,message.author.id,said?"said so":"picture").catch(err=>console.error("[turn]",err&&err.message));
   return true;
+}
+// ── v75b: tickets that were told the wrong order ──
+// For a morning the card said that the exchanger sends first. Every ticket that still stands there gets the right card, and both are called, once. What was counted against an exchanger for
+// saying "you send first" (they were right) is taken off again.
+async function turnFixAll(guild){
+  const fixed=[],eased=[];
+  for(const [cid,t] of Object.entries(_mem.tickets||{})){
+    if(!t||t.status!=="open"||!t.claimedBy)continue;const ch=guild&&guild.channels&&guild.channels.cache.get(cid);if(!ch)continue;
+    try{
+      const by=t.riskByKind;
+      if(by&&by.first>0&&!t.firstOk){
+        const was=t.riskScore||0;by.first=0;t.riskScore=riskScore(by);t.riskNotes=(t.riskNotes||[]).filter(x=>!/asked the client to send first/.test(String(x)));
+        if(!hasRealEvidence(by)&&(t.riskLevel==="watch"||t.riskLevel==="caution")){
+          t.riskLevel=null;delete t.alertedRank;delete t.clientHeld;const h=_mem.holds&&_mem.holds[t.claimedBy];if(h&&h.level==="caution"&&h.channelId===cid){delete _mem.holds[t.claimedBy];save("holds",_mem.holds);}
+        }
+        t.firstOk=1;save("tickets",_mem.tickets);eased.push(`#${ch.name} ${was} -> ${t.riskScore||0}${t.riskLevel?` (still ${t.riskLevel})`:""}`);
+      }
+      if(t.ownerClaim||t.turn||t.cover||!t.live||t.live.k!=="turn"||!turnWanted(t)||!turnOf(t))continue;
+      if(t.said)delete t.said.first;
+      await trickOver(ch).catch(()=>{});
+      if(await turnPost(ch,{ping:[t.userId,t.claimedBy],note:"Correction: the client sends first here. Did somebody send already? Write it here before anything else is sent."}))fixed.push(`#${ch.name}`);
+    }catch(err){console.error(`[turn] correction in #${ch.name}:`,err&&err.message);}
+  }
+  console.log(`[turn] the client sends first · corrected: ${fixed.join(", ")||"no ticket"}${eased.length?` · marks for "you send first" taken off: ${eased.join(", ")}`:""}`);
+  return {fixed,eased};
 }
 // ── the live card stays in sight ── when people talk a lot, it comes back down below them (never in the middle of a chat: it waits for a quiet moment)
 const LIVE_AFTER=10,LIVE_GAP_MS=90*1000;let LIVE_CALM_MS=6*1000;
@@ -11655,7 +11708,7 @@ async function claimTicket(interaction,opts={}){
   const amt=parseFloat(ticket.amountUSD)||0;
   const gate=mmGate({userId:interaction.user.id,owner,chId:ch.id,tickets,guild:interaction.guild,lim,amt,forced:!!ticket.mmForced});
   const _wait=gate.needs&&_lo&&_lo.wait&&!ticket.mmForced;if(_lo&&_lo.wait)limitAsk(interaction.member,"claim").catch(()=>{});
-  const mmReason=gate.reason||null,warnText=_wait?`Your **${_money(_lo.shown)}** limit isn't approved by ${BOSS} yet${_lo.amount>0?`, so **${_money(_lo.amount)}** still counts`:""}. ${BOSS} was asked.`:gate.warn||null;
+  const mmReason=gate.reason||null,warnText=_wait?`Your **${_money(_lo.shown)}** deposit isn't approved by ${BOSS} yet${_lo.amount>0?`, so **${_money(_lo.amount)}** still counts`:""}. ${BOSS} was asked.`:gate.warn||null;
   const needsMm=!!gate.needs;
 
   // Step 1 for a middleman claim: the exchanger has to knowingly opt in
@@ -11677,7 +11730,7 @@ async function claimTicket(interaction,opts={}){
   ticket.claimLimit=(!owner&&lim)?(lim.mm?{mm:true}:{amount:lim.amount}):null;
   if(owner)ticket.ownerClaim=true;else delete ticket.ownerClaim;   // owners are trusted: no limits, no middleman wording
   if(needsMm){ticket.mmRequired=true;ticket.mmReason=mmReason;if(MM_AUTO)delete ticket.mmPending;else ticket.mmPending=true;}
-  const _note=ticket.headNote;delete ticket.headNote;delete ticket.turn;delete ticket.live;
+  const _note=ticket.headNote;delete ticket.headNote;delete ticket.turn;delete ticket.live;delete ticket.cover;
   await interaction.deferUpdate().catch(()=>{});
   if(!needsMm||MM_AUTO){
     try{
@@ -12138,7 +12191,7 @@ async function handoffClaim(channel,ticket,tickets,{by=null,force=false}={}){
   // the claim goes; the deal stays linked to the ticket for the next claim (the payment method stays as it is: the deal says how the client is paid)
   const staleMsgs=[ticket.claimMessageId,ticket.completionMessageId,ticket.checkinMessageId,ticket.payCardId,ticket.live&&ticket.live.id].filter(Boolean),hoppers=Object.keys(ticket.hoppedIn||{});
   for(const k of ["claimedBy","claimedAt","claimLimit","ownerClaim","reported","mmRequired","mmPending","mmPendingUntil","mmConfirmedAt","mmReason","claimMessageId",
-    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged","payCardId","payShot","paySafe","live","turn"])delete ticket[k];
+    "completionPending","completionRequestedAt","completionMessageId","checkinAt","checkinSentAt","checkinMessageId","checkinAnswered","hoppedIn","nudged","payCardId","payShot","paySafe","live","turn","cover"])delete ticket[k];
   ticket.passed={...(ticket.passed||{}),[prev]:Date.now()};          // they can't take it back (an owner can)
   ticket.mmHandoff={id:x.id,from:prev,at:Date.now(),by};
   resetSafetyFields(ticket);_safety.delete(channel.id);
@@ -12200,7 +12253,7 @@ async function releaseClaim(channel,ticket,tickets,{by=null,title=null,lead=null
   delete ticket.mmRequired;delete ticket.mmPending;delete ticket.mmPendingUntil;delete ticket.mmConfirmedAt;delete ticket.mmReason;delete ticket.claimMessageId;
   delete ticket.completionPending;delete ticket.completionRequestedAt;delete ticket.completionMessageId;
   delete ticket.checkinAt;delete ticket.checkinSentAt;delete ticket.checkinMessageId;delete ticket.checkinAnswered;
-  delete ticket.hoppedIn;delete ticket.nudged;delete ticket.payCardId;delete ticket.payShot;delete ticket.paySafe;delete ticket.live;delete ticket.turn;mmResetTicket(ticket);
+  delete ticket.hoppedIn;delete ticket.nudged;delete ticket.payCardId;delete ticket.payShot;delete ticket.paySafe;delete ticket.live;delete ticket.turn;delete ticket.cover;mmResetTicket(ticket);
   delete ticket.after;                                              // v48: the "what next?" choice goes with the claim
   const relabel=unlockTicketMethod(ticket);                         // a several-method ticket accepts all its methods again
   resetSafetyFields(ticket);_safety.delete(channel.id);
@@ -13131,15 +13184,15 @@ const _STEER=[    // [pattern, points, what it means, tag, ignore-if]  -- every 
   [/\b(?:skip|no\s+need\s+for|don'?t\s+need|do\s+not\s+need|forget|ignore|avoid|bypass|not\s+(?:using|use|need))\s+(?:the\s+|a\s+|an\s+|any\s+)?(?:mm|middle\s*man|escrow)\b/,40,"pushed to skip the middleman","mm"],
   [/\b(?:mm|middle\s*man|escrow)\s+(?:(?:isn'?t|is\s+not|not|aint)\s+(?:needed|necessary|required)|(?:is\s+)?(?:unnecessary|pointless|a\s+waste))\b|\bno\s+(?:mm|middle\s*man|escrow)\s+(?:needed|necessary|required)\b/,40,"pushed to skip the middleman","mm"],
   [/\b(?:do|doing|go|going|proceed|proceeding|trade|trading|exchange|exchanging|send|sending|deal|dealing|work|working|swap|swapping)\b[^.?!]{0,25}\bwithout\s+(?:the\s+|a\s+|an\s+|any\s+)?(?:mm|middle\s*man|escrow)\b/,40,"pushed to skip the middleman","mm",/\b(?:won'?t|can'?t|cannot|never|not|don'?t|do\s+not|refuse|unless|only)\b/],
-  [/\btrust\s+me\b(?:(?!\bi(?:'ll|ll|\s+will|\s+am|'m|m)\b)[^.?!]){0,25}\b(?:send|pay)\s+first\b/,40,"pressured the client to send first"]
+  [/\btrust\s+me\b(?:(?!\bi(?:'ll|ll|\s+will|\s+am|'m|m)\b)[^.?!]){0,25}\b(?:send|pay)\s+first\b/,40,"pressured the client to send first","first"]
 ];
-// underLimit: the exchanger is within their go-first limit, so "no middleman needed" is simply true
+// underLimit: the exchanger's deposit covers this ticket, so "no middleman needed" and "you send first" are simply true
 function analyzeExchangerText(raw,{underLimit=false}={}){
   const s=String(raw||""),t=_norm(s);
   let best={pts:0,why:null};
   const take=(pts,why)=>{if(pts>best.pts)best={pts,why};};
   for(const [re,pts,why,tag,unless] of _STEER){
-    if(tag==="mm"&&underLimit)continue;
+    if((tag==="mm"||tag==="first")&&underLimit)continue;
     if(_live(t,re)&&!(unless&&unless.test(t)))take(pts,why);
   }
   String(s).replace(/https?:\/\/([^\s/<>)]+)([^\s<>)]*)/gi,(m,h,p)=>{
@@ -13723,7 +13776,8 @@ async function handleRiskButton(interaction){
 
 // ═══ v75: the tricks ═════════════════════════════════════════════════════════════════════════════════════════════════════════════
 // A known trick is answered at once, in one short card, for the person it is aimed at. The card never calls anybody a scammer: it says what to do. Each kind comes once per ticket.
-//   · "you send first" from the one who goes first            · "send it to my address" while the middleman waits for the crypto
+//   · the client wants the exchanger to send first             · "send it to my address" while the middleman waits for the crypto
+//   · "you pay first" from the one who still has to put the crypto into the middleman
 //   · passwords, codes, access to a device                    · an extra fee before the money comes
 //   · a different address than the one they gave before (also when an old message is edited)
 //   · from whoever pays by PayPal, Zelle...: "I paid too much, send the rest back" · "it says pending" · "my brother pays" · "as goods and services" · "check your email"
@@ -13741,12 +13795,12 @@ const _FIRST_YOU=[
   _R(`\\b(?:send|pay|transfer)\\b${_G}{0,40}\\b(?:then|and\\s+then|n\\s+then|after\\s+that|and)\\s+(?:i|i'll|ill|we|we'll|i\\s+will)\\b\\s*(?:(?:will|then|can|just)\\s+)*(?:send|pay|release|transfer)\\b`)
 ];
 const _FIRST_NO=/\b(?:i|we)\s*(?:don'?t|dont|never|can'?t|cant|cannot|won'?t|wont|am\s+not|'m\s+not|ain'?t|not)\s+(?:(?:going\s+to|gonna|really|usually|ever)\s+)*(?:go|send|pay|going|sending|paying)\b[^.?!]{0,12}\bfirst\b/;
-// The exchanger (who sends first) wants the client to send first
-function asksFirst(raw){
-  const t=_norm(raw);if(!t||t.length>400)return false;
+// Somebody wants the other one to send first. plain: only when it is said outright ("I release it once you paid" is simply how the middleman works)
+function asksFirst(raw,plain){
+  const t=_norm(raw).replace(/^(?:(?:no|nah|nope|naw|sorry|bro|bruh|man)[\s,]+)+(?=\S)/,"");if(!t||t.length>400)return false;      // ("no you send first")
   if(_FIRST_NO.test(t)||/^(?:(?:sorry|no|nah|bro)[\s,]+)*(?:never|not)\s+(?:going|sending|paying)\s+first\b/.test(t))return true;
   if(/\b(?:i|i'll|ill|i'm|im|we|we'll|let\s+me|wants?\s+me\s+to)\s+(?:(?:will|can|am|always|usually|going\s+to|gonna|to)\s+)*(?:go|send|pay|going|sending|paying)\b[^.?!]{0,15}\bfirst\b/.test(t))return false;      // "I go first, then you send"
-  return _FIRST_YOU.some(re=>_live(t,re));
+  return _FIRST_YOU.some((re,i)=>(!plain||i<3)&&_live(t,re));
 }
 // "send it straight to me", "my wallet instead" while the crypto belongs to the middleman
 const _DIRECT=/\b(?:send|pay|transfer|deposit|drop)\b[^.?!]{0,30}\b(?:direct(?:ly)?\b|straight\b|to\s+me\b|to\s+my\s+(?:wallet|address|addy|addr)\b|to\s+(?:this|that)\s+(?:wallet|address|addy|one)\b|(?:here|this\s+one|my\s+(?:wallet|address|addy))\s+instead\b)/;
@@ -13786,7 +13840,8 @@ function trickCard(kind,o){
   const to=`<@${o.to}>`,by=`<@${o.by}>`,pay=o.pay||"the app",card=(title,text,tone,...b)=>({content:to,embeds:[kEmbed("Safety",tone||"warn").setAuthor(null).setTitle(title).setDescription(text)],components:b.length?[new ActionRowBuilder().addComponents(...b)]:[],allowedMentions:{users:[o.to]}});
   const mm=kBtn("mm_start","Use Middleman",ButtonStyle.Success);
   switch(kind){
-    case "first":return card("Don't Send First",`**${to}, don't send anything yet.** ${by} sends first in this exchange.\nThey still want you to go first? Press **Use Middleman**, or **Flag Ticket** on the first card.`,"bad",mm);
+    case "first":return card("Don't Send First",`**${to}, don't send anything yet.** ${by} sends first in this exchange: your deposit covers them.\nThey don't want to? Press **Use Middleman**, or **Flag Ticket** on the first card.`,"bad",mm);
+    case "early":return card("Don't Pay Yet",`**${to}, don't pay anything yet**, whatever ${by} says.\nFirst the crypto goes into the middleman. Pay when my card says **Funds Secured**.`,"bad");
     case "direct":return card("Only The Address On My Card",`**${to}, don't send to any other address**, whoever posts it and whatever the reason.\n-# The crypto is only safe when my card says Funds Secured.`,"bad");
     case "secret":return card("Never Share That",`**${to}, never give anybody a password, a code, a recovery phrase or access to your device.** No exchange needs it.`,"bad");
     case "fee":return card("No Extra Fee",`**${to}, don't pay anything on top.** The fee is already in the amount, and nothing has to be paid to release your money.`,"bad");
@@ -13797,19 +13852,18 @@ function trickCard(kind,o){
     case "pend":return card("Pending Is Not Paid",`**${to}, wait until it's in your balance.** A payment that is pending or on hold can still be cancelled.`);
     case "mail":return card("An Email Is Not A Payment",`**${to}, open ${pay} itself.** Only the balance there counts. Emails and screenshots can be faked.`);
     case "away":return {embeds:[kEmbed("Safety","warn").setAuthor(null).setTitle("Stay In This Ticket").setDescription("Keep everything here. In DMs, on another app or in another server nobody can protect either of you.")],allowedMentions:{parse:[]}};
-    case "later":return {embeds:[kEmbed("Safety").setAuthor(null).setDescription(`${to}, that address is for later. ${by} sends first, and this ticket says when it's your turn.`)],allowedMentions:{parse:[]}};
   }
   return null;
 }
 const TRICK_STAY_MS=60*60*1000,_trickAt=new Map();let TRICK_GAP_MS=15*1000;
 async function trickSay(ch,t,kind,o){
-  if(Date.now()-(_trickAt.get(ch.id)||0)<TRICK_GAP_MS&&!["first","direct","addr","secret"].includes(kind))return null;      // (never a wall of cards: the small ones wait their turn)
+  if(Date.now()-(_trickAt.get(ch.id)||0)<TRICK_GAP_MS&&!["first","early","direct","addr","secret"].includes(kind))return null;      // (never a wall of cards: the small ones wait their turn)
   const said=t.said||{};if(kind==="addr"?(said.addr||0)>=3:said[kind])return null;
   v2Put(_trickAt,ch.id,Date.now(),500);
   mmSaveTicket(ch.id,x=>{x.said={...(x.said||{}),[kind]:kind==="addr"?((x.said||{}).addr||0)+1:Date.now()};});
   const p=trickCard(kind,o);if(!p)return null;
   const m=await mmSayTemp(ch,p,TRICK_STAY_MS);
-  if(m&&["first","direct","later"].includes(kind))mmSaveTicket(ch.id,x=>{x.saidMsg={...(x.saidMsg||{}),[kind]:m.id};});      // (these are over when the first payment is there)
+  if(m&&["first","early","direct"].includes(kind))mmSaveTicket(ch.id,x=>{x.saidMsg={...(x.saidMsg||{}),[kind]:m.id};});      // (these are over when the first payment is there)
   log(ch.guild,`TRICK: #${ch.name} | ${kind} | by <@${o.by}> | told <@${o.to}>${o.text?` | ${String(o.text).replace(/`/g,"'").replace(/\s+/g," ").slice(0,120)}`:""}`);
   return m;
 }
@@ -13836,10 +13890,12 @@ async function trickMessage(message,t){
   if(A&&A.save)mmSaveTicket(ch.id,x=>{const m=x.addrs=x.addrs||{};m[uid]={...(m[uid]||{}),[A.fam]:{a:A.now,m:message.id,at:Date.now()}};});
   if(A&&A.was&&!(e&&inYet)&&!t.completionPending)return say("addr",{was:A.was,now:A.now});
   const secret=asksSecret(text);if(secret&&!(t.method==="interac"&&/password/.test(secret)))return say("secret");
-  // the one who goes first wants the other one to go first
-  if(free&&T&&!t.turn&&uid===T.first&&!T.own&&asksFirst(text)){
-    if(ex&&safetyApplies(t)&&Date.now()-(t.firstAskAt||0)>60*1000){mmSaveTicket(ch.id,x=>{x.firstAskAt=Date.now();});riskEvent(message.guild,ch,mmTicketOf(ch.id)||t,"first",40,"Exchanger asked the client to send first").catch(err=>console.error("[safety]",err&&err.message));}
-    return say("first");
+  // the client sends first here, and wants the exchanger to do it instead (an exchanger who says "you send first" is right)
+  if(free&&T&&!t.turn&&!ex&&uid===T.first&&!T.own&&asksFirst(text))return say("first");
+  // the middleman still waits for the crypto, and the one who has to put it in wants to be paid before that
+  if(mmOn&&!inYet&&uid===coinGiver(t,e)&&asksFirst(text,true)){
+    if(ex&&safetyApplies(t)&&Date.now()-(t.firstAskAt||0)>60*1000){mmSaveTicket(ch.id,x=>{x.firstAskAt=Date.now();});riskEvent(message.guild,ch,mmTicketOf(ch.id)||t,"first",40,"Exchanger wanted to be paid before the funds were secured").catch(err=>console.error("[safety]",err&&err.message));}
+    return say("early");
   }
   // the crypto belongs to the middleman, and somebody offers another address for it
   if(mmOn&&!inYet){const D=coinGiver(t,e),foreign=addrsIn(text).some(x=>!tgBotAddr(x.addr));if(uid!==D&&(foreign||_live(_norm(text),_DIRECT))){if(D===other)return say("direct");}}
@@ -13854,7 +13910,6 @@ async function trickMessage(message,t){
     }
   }
   if(leadsAway(text))return say("away");
-  if(free&&T&&!t.turn&&uid===T.first&&!T.own&&addrsIn(text).some(x=>!tgBotAddr(x.addr)))return say("later");
   return null;
 }
 const TRICK_SAY={over:"wanted money back for an overpayment",third:"said that somebody else pays",goods:"wanted to pay as Goods and Services",mail:"pointed to an email as proof"};
@@ -14563,7 +14618,7 @@ const v2IsPanel=m=>{try{return !!(m&&m.flags&&typeof m.flags.has==="function"&&m
 function v2Foot(t){const x=String(t||"").replace(/^Konvert(?: Exchange)?(?:\s+·\s+|$)/,"").trim();return !x||/^(?:Step \d+ of \d+\b.*|Done|Built-in server middleman bot.*)$/.test(x)?"":x;}
 function v2Card(e,rows){
   const k=e.kx||{},C=[],L=[],F=Array.isArray(e.fields)?e.fields:[];
-  for(const u of [e.image&&e.image.url,...(Array.isArray(k.more)?k.more:[])])if(u)C.push({type:12,items:[{media:{url:String(u)},...(k.alt?{description:String(k.alt).slice(0,1000)}:{})}]});
+  for(const u of [e.image&&e.image.url,...(Array.isArray(k.more)?k.more:[])])if(u)C.push({type:12,items:[{media:{url:String(u)}}]});      // (no description: Discord puts an "ALT" badge on the picture, right over the client's light, and the words under it say the same)
   if(e.title)L.push(`### ${e.url?`[${e.title}](${e.url})`:e.title}`);
   if(e.description)L.push(String(e.description));
   for(let i=0;i<F.length;i++){                                       // fields: small ones that stood next to each other share a line
@@ -14778,7 +14833,7 @@ function _gExchanging(c){
     "## How an exchange works",
     `**1.**  Get a quote with ${_gcmd("estimate")} or ${_gcmd("fee")}. The minimum amount is $${CONFIG.MIN_AMOUNT}, with a $${CONFIG.MIN_FEE} minimum fee per exchange`,
     `**2.**  Open a ticket in ${ex} and choose your payment method. ${TICKET_ONE?"Need another one later? Press **Add Method** inside your ticket":"Select more than one to speed it up: the first exchanger online for any can take it"}`,
-    "**3.**  An exchanger claims it. Their go-first limit is in their name (like **Up To $50**). Above it, the middleman bot holds the crypto",
+    "**3.**  An exchanger claims it. The deposit they paid in is in their name (like **Up To $50**): up to that you send first and you're covered. Above it, the middleman bot holds the crypto",
     "**4.**  Follow the last card in your ticket. A green light: it's your turn. A red light: don't send",
     "",
     "## Before you exchange",
@@ -14900,7 +14955,7 @@ function _gSafety(c){
     "**A red light in your ticket means don't send.** Only send when your own light is green, whatever anybody writes.",
     `**Only send to addresses confirmed in your ticket.** Never to anything sent over DMs (${_gcmd("wallets")}).`,
     "**Pay from your own balance**, not a linked card or bank. Cards can be refused or cost extra.",
-    "**Respect the go-first limit** in your exchanger's name. Above it, or if it says **Use MM Always**, the middleman bot holds the crypto.",
+    "**Look at the deposit in your exchanger's name** (like **Up To $50**). Up to it you send first and you're covered. Above it, or if it says **Use MM Always**, the middleman bot holds the crypto.",
     "**Record the whole process** from start to finish.",
     `**Something wrong?** Flag it in your ticket right away with ${_gcmd("dispute")}. Please only use it for real problems.`,
     `**Need a human?** Open a support ticket in ${sup}.`,
@@ -14909,7 +14964,7 @@ function _gSafety(c){
 function _gExchangers(){
   return [_gembed([
     "# Exchanger Tools",
-    "For exchangers. Your go-first limit stands in your display name (like **Up To $50**), and a higher one counts once J approved it. Above it, the middleman bot holds the crypto.",
+    "For exchangers. Your deposit stands in your display name (like **Up To $50**), and a higher one counts once J approved it. Up to it the client sends first. Above it, the middleman bot holds the crypto.",
     "",
     "## Your wallets",
     _gline("setmywallet","save a wallet address (BTC, ETH, SOL, LTC, USDT-BNB or USDT-ETH)"),
@@ -15071,7 +15126,7 @@ function guideOverview(c,who){
     kHero("Stay safe"),
     "**Staff never DM first.** Block anyone who does.",
     "**Stay in your ticket.** Never pay or send anywhere else.",
-    "**Above your exchanger's go-first limit,** the middleman bot holds the crypto.",
+    "**Above the deposit in your exchanger's name,** the middleman bot holds the crypto.",
     `${_gcmd("help")} then pick **Stay Safe**  —  all the rules`,
   ].join("\n"));
   const cmds=new EmbedBuilder().setColor(CONFIG.COLOR).setDescription([
@@ -16453,7 +16508,7 @@ async function whoIs(guild,user){
   if(kind)return {ok:true,kind,member,say:`${U} is a **real Konvert ${kind==="staff"?"staff member":"exchanger"}**.`,foot:DEAL};
   const _im=member?await imLook(member).catch(()=>null):null,look=tgLooks([user.username,user.globalName,member&&member.nickname].filter(Boolean))||(_im&&_im.pic?_im.who:_im&&_im.limit?"a Konvert exchanger":null);
   if(look&&_im&&_im.pic)return {ok:false,kind:"alert",title:"IMPERSONATOR",line:`Uses the picture of ${look}`,say:`${U} is **not** ${look}. They use the same picture.`,foot:"Block them and don't send anything."};
-  if(look&&_im&&_im.limit&&!_im.look)return {ok:false,kind:"alert",title:"NOT AN EXCHANGER",line:"The name shows a go-first limit, but this is no exchanger",say:`${U} is **not** a Konvert exchanger, whatever the name says.`,foot:"Don't send them anything."};
+  if(look&&_im&&_im.limit&&!_im.look)return {ok:false,kind:"alert",title:"NOT AN EXCHANGER",line:"The name shows an exchanger's deposit, but this is no exchanger",say:`${U} is **not** a Konvert exchanger, whatever the name says.`,foot:"Don't send them anything."};
   if(look)return {ok:false,kind:"alert",title:"IMPERSONATOR",line:`The name is made to look like ${look}`,say:`${U} is **not** ${look}. The name is made to look like it.`,foot:"Block them and don't send anything."};
   if(guild&&!member)return {ok:false,kind:"none",line:"This account isn't even in the Konvert server",say:`${U} is **not Konvert staff**, and isn't even in this server.`,foot:SCAM};
   return {ok:false,kind:"none",line:"A regular member. They don't work for Konvert.",say:`${U} is **not Konvert staff**. They are a regular member.`,foot:SCAM};
@@ -17447,7 +17502,7 @@ const OP_HELP=[
   "`$rescan MM-0050` · look for a payment again · `$mm close MM-0050 confirm` · close a deal",
   "`$mm doctor` (in a ticket) · what the middleman knows about it",
   "`$mm btc <address>` / `$mm ltc <address>` · use your own address instead (you release by hand)",
-  "`$limit @exchanger 500` · the most they go first for (`none`: always the middleman) · `$limit @exchanger` · what they have now",
+  "`$limit @exchanger 500` · their deposit: clients send first up to it (`none`: always the middleman) · `$limit @exchanger` · what they have now",
   "`$handoff` (in a ticket) · take the exchanger off while the middleman keeps the client's crypto · the next claimer finishes it · `$handoff force` if they pressed I Sent The Payment",
   "",
   "**Reports**",
@@ -18446,7 +18501,7 @@ client.on(Events.MessageCreate,async message=>{
       if(!_clDm){const _clNote=await message.channel.send({content:_clMsg,allowedMentions:{parse:[]}}).catch(()=>null);if(_clNote)setTimeout(()=>_clNote.delete().catch(()=>{}),6000);}
       return;
     }
-    if(/^\s*\$limit\b/i.test(message.content||"")&&await limitCommand(message).catch(err=>{console.error("[limits]",err&&err.message);return true;}))return;      // v75 (owners)
+    if(/^\s*\$(?:limit|deposit)\b/i.test(message.content||"")&&await limitCommand(message).catch(err=>{console.error("[limits]",err&&err.message);return true;}))return;      // v75 (owners)
     // $handoff — OWNERS ONLY (v60): the exchanger is taken off while the built-in middleman keeps holding the client's crypto; whoever claims next takes the deal over.
     // Nothing held: the same as $unclaim. `$handoff force`: also when the exchanger pressed I Sent The Payment. The owner is told by DM when it can't be done.
     {const _ho=message.content.trim().match(/^\$handoff(?:\s+(force))?\s*$/i);
@@ -20294,6 +20349,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBanners(guild).catch(e=>console.log("[banner] heal:",e.message)),22*1000);
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
+    setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here
