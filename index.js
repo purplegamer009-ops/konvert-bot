@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75e";
+const BOT_VERSION="v75f";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -12547,7 +12547,52 @@ async function ticketAccessSlash(interaction,verb){
 
 // ── Several payment methods: the ticket's side ───────────────────────────────────────────────────────────────
 // The exchanger roles of some payment methods (the ones that are set up, each once)
+// ── v75f: the exchanger role of every payment method ──
+// The settings name one role per method. When such a role is deleted or made anew, its old id stays behind: the ticket then "calls" @unknown-role, nobody hears it, and the exchangers of that method
+// can't even see the ticket. So a role from the settings only counts while it exists on the server. Otherwise the server's own role for the method takes its place: the one from its role list
+// (Dec 28 2026), else the one that carries the name ("PayPal Verified...", "Bank Exchanger"). Looked at when the bot starts, when a role is made, renamed or deleted, and before every new ticket.
+const ROLE_KNOWN={paypal:"1477150671793946725",cashapp:"1477150580836143125",zelle:"1477150747324977216",revolut:"1478401995583918101",skrill:"1478401945373900951",interac:"1477150822881038508",
+  iban:"1477150894104645713",venmo:"1477411240518226002",applepay:"1477411310441467924",chime:"1486041364423639163",upi:"1487512993842331740",bank:"1495124133208395846",giftcard:"1495124188464156863",
+  wire:"1495124243258806414",googlepay:"1495124288137723924"};
+const ROLE_WORDS={giftcard:["giftcard","gc"],googlepay:["googlepay","gpay"],interac:["interac","etransfer"],wire:["wiretransfer","wire"],bank:["banktransfer","bank"]};
+const _roleSet={roles:{...CONFIG.ROLES},STAFF_ROLE:CONFIG.STAFF_ROLE,EXCHANGER_ROLE:CONFIG.EXCHANGER_ROLE,HELPER_ROLE:CONFIG.HELPER_ROLE,said:"",told:""};
+function roleByName(guild,v){
+  const W=ROLE_WORDS[v]||[v];
+  return [...guild.roles.cache.values()].filter(r=>{const n=String(r.name||"").toLowerCase().replace(/[^a-z0-9]/g,"");return !r.managed&&W.some(w=>n.startsWith(w)&&/^(?:verified|exchanger|exchange|handler|upto|usemm)/.test(n.slice(w.length)));}).sort((a,b)=>(b.position||0)-(a.position||0))[0]||null;
+}
+function syncMethodRoles(guild){
+  if(!guild||!guild.roles||!guild.roles.cache||!(guild.roles.cache.size>1))return null;
+  const has=id=>!!id&&guild.roles.cache.has(id),name=id=>{const r=id&&guild.roles.cache.get(id);return r?r.name:"";},L=[],none=[];
+  for(const v of Object.keys(_roleSet.roles)){
+    const set=_roleSet.roles[v],id=has(set)?set:has(ROLE_KNOWN[v])?ROLE_KNOWN[v]:(roleByName(guild,v)||{}).id||null;
+    CONFIG.ROLES[v]=id;
+    if(!id)none.push(v);
+    L.push(`${v} = ${id?name(id):"nobody"}${id&&id===set?"":set?" (the one in the settings is gone)":" (none in the settings)"}`);
+  }
+  // these three carry rights, so nothing is guessed here: a dead one is simply not called or asked for any more
+  const R=["STAFF_ROLE","EXCHANGER_ROLE","HELPER_ROLE"].map(k=>{const set=_roleSet[k];CONFIG[k]=has(set)?set:null;return `${k} = ${CONFIG[k]?name(set):set?"gone from the server":"not set"}`;});
+  const line=`${L.join(" · ")} · ${R.join(" · ")}`;
+  if(line!==_roleSet.said){_roleSet.said=line;console.log(`[roles] who is called: ${line}`);}
+  return {none,line};
+}
 const rolesForMethods=list=>[...new Set((list||[]).map(v=>CONFIG.ROLES&&CONFIG.ROLES[v]).filter(Boolean))];
+// An open ticket nobody was called for, because its role was dead when it was opened: that role gets in now and is called, once
+async function recallOpen(guild){
+  const done=[];
+  for(const [cid,t] of Object.entries(_mem.tickets||{})){
+    if(!t||t.status!=="open"||t.claimedBy||t.recalled||Date.now()-(t.createdAt||0)>36*3600*1000)continue;
+    const ch=guild.channels.cache.get(cid);if(!ch||!ch.permissionOverwrites)continue;
+    const miss=rolesForMethods(ticketMethods(t)).filter(r=>!ch.permissionOverwrites.cache.has(r));if(!miss.length)continue;
+    try{
+      for(const r of miss)await ch.permissionOverwrites.edit(r,{ViewChannel:true,ReadMessageHistory:true,SendMessages:false});
+      mmSaveTicket(cid,x=>{x.recalled=Date.now();});
+      const sent=await ch.send({content:`${miss.map(r=>`<@&${r}>`).join(" ")} this ticket is open: press **Claim Ticket** above to take it.`,allowedMentions:{roles:miss}});
+      if(sent)done.push(`#${ch.name} (${miss.map(r=>(guild.roles.cache.get(r)||{}).name).join(", ")})`);
+    }catch(err){console.error(`[roles] #${ch.name} couldn't be called again:`,err&&err.message);}
+  }
+  if(done.length)console.log(`[roles] called again for open tickets: ${done.join(", ")}`);
+  return done;
+}
 // "Exchangers for Cash App, Venmo and Zelle were pinged." for the client who just opened a ticket (nothing when no method has an exchanger role set)
 function pingedNote(p){
   const list=pickedMethods([p&&p.method,...((p&&p.methods)||[])]),names=list.filter(v=>CONFIG.ROLES&&CONFIG.ROLES[v]).map(methodLabel);
@@ -16175,6 +16220,7 @@ function closerRoleSeen(role){
 }
 client.on(Events.GuildRoleCreate,role=>closerRoleSeen(role));
 client.on(Events.GuildRoleUpdate,(_old,role)=>closerRoleSeen(role));
+for(const ev of [Events.GuildRoleCreate,Events.GuildRoleUpdate,Events.GuildRoleDelete])client.on(ev,(a,b)=>{const g=(b&&b.guild)||(a&&a.guild);if(g&&g.id===CONFIG.GUILD_ID)try{syncMethodRoles(g);}catch(err){console.error("[roles]",err&&err.message);}});      // v75f
 client.on(Events.GuildRoleDelete,role=>{try{if(role&&_closerId&&role.id===_closerId){console.log("[closer] the Ticket Closer role was deleted");closerRemember(null);}}catch{}});
 
 async function createTicket(interaction,method,direction,amountUSD,coin,walletInfo,notes,recvCoin,methods){
@@ -16200,7 +16246,9 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   const _ready=(async()=>{const _cp=await _pricePromise.catch(()=>null);rec.card={notes:_q.notes,rate:_q.rate,coinAmt:_cp?(receiveU/_cp).toFixed(6):null};await headPic(guild,rec).catch(()=>null);})();
   const perms=[{id:guild.roles.everyone,deny:[PermissionFlagsBits.ViewChannel]},{id:user.id,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]}];
   if(CONFIG.STAFF_ROLE&&guild.roles.cache.has(CONFIG.STAFF_ROLE))perms.push({id:CONFIG.STAFF_ROLE,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory,PermissionFlagsBits.ManageChannels]});
-  const mRoleIds=rolesForMethods(accepted);          // the exchanger role of every method the ticket accepts
+  try{syncMethodRoles(guild);}catch(err){console.error("[roles]",err&&err.message);}
+  let mRoleIds=rolesForMethods(accepted);          // the exchanger role of every method the ticket accepts
+  if(!mRoleIds.length&&!isSoloMethod(accepted[0])&&CONFIG.EXCHANGER_ROLE)mRoleIds=[CONFIG.EXCHANGER_ROLE];      // v75f: no role for this method: the general exchanger role hears about it, never nobody
   for(const rid of mRoleIds)if(rid!==CONFIG.STAFF_ROLE&&guild.roles.cache.has(rid))perms.push({id:rid,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.ReadMessageHistory],deny:[PermissionFlagsBits.SendMessages]});
   // Helpers take custom / buy-for-you orders (the embed pings them), so they have to be able to see the channel
   if((method==="custom"||method==="buyforyou")&&CONFIG.HELPER_ROLE&&guild.roles.cache.has(CONFIG.HELPER_ROLE))addOverwrite(perms,{id:CONFIG.HELPER_ROLE,allow:[PermissionFlagsBits.ViewChannel,PermissionFlagsBits.SendMessages,PermissionFlagsBits.ReadMessageHistory]});
@@ -16211,6 +16259,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   try{ch=await guild.channels.create({name:ticketChannelName(rec,user.username.replace(/[^a-z0-9]/gi,"").toLowerCase().slice(0,4)),type:ChannelType.GuildText,parent:CONFIG.TICKET_CATEGORY||null,topic:d.hero,permissionOverwrites:perms});}
   catch(err){await interaction.editReply({content:`Failed to create ticket: ${err.message}`,embeds:[],components:[]});return null;}
   const pingIds=[...mRoleIds];
+  if((method==="custom"||method==="buyforyou")&&CONFIG.HELPER_ROLE&&!pingIds.includes(CONFIG.HELPER_ROLE))pingIds.push(CONFIG.HELPER_ROLE);      // v75f: they take these orders, so they are called too
   if(CONFIG.STAFF_ROLE&&!pingIds.includes(CONFIG.STAFF_ROLE))pingIds.push(CONFIG.STAFF_ROLE);
   await _ready;
   // v75: one message: the first card calls the client and the exchangers. The ticket is on record before it goes out, so the first exchanger to press Claim always finds it.
@@ -16223,6 +16272,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   }
   rec.panelMessageId=_panel.id;rec.cardMessageId=_panel.id;save("tickets",_mem.tickets);
   warnUnpingable(guild,pingIds);
+  {const _heard=_panel.mentions&&_panel.mentions.roles?_panel.mentions.roles.size:0;console.log(`[ticket] #${ch.name} opened (${accepted.join(", ")}): called ${pingIds.map(r=>(guild.roles.cache.get(r)||{}).name||r).join(", ")||"nobody"} · Discord confirms ${_heard} of ${pingIds.length}`);}      // v75f
   const _noRole=accepted.filter(v=>!isSoloMethod(v)&&v!=="crypto"&&!(CONFIG.ROLES&&CONFIG.ROLES[v])).map(methodLabel);          // methods nobody can be pinged for (their ROLE_* setting is empty)
   log(guild,`TICKET: #${ch.name} | ${user.tag} | ${d.hero}${multi.length?` | pinged ${mRoleIds.length} method role(s)`:""}${_noRole.length?` | no exchanger role set for ${_noRole.join(", ")}`:""}`);
   return ch;
@@ -20465,6 +20515,15 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>altSweep(guild).catch(e=>console.log("[alt]",e.message)),40*1000);      // v75c
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
+    try{syncMethodRoles(guild);}catch(err){console.error("[roles]",err&&err.message);}      // v75f: who is called for which payment method
+    setTimeout(()=>recallOpen(guild).catch(e=>console.error("[roles] call again:",e.message)),26*1000);
+    setTimeout(async()=>{      // (what Discord made of the first card of the tickets that are open now: were the roles in it really called?)
+      for(const [cid,t] of Object.entries(_mem.tickets||{}).filter(([,t])=>t&&t.status==="open"&&t.panelMessageId).slice(-12)){
+        const ch=guild.channels.cache.get(cid);if(!ch)continue;const m=await client.rest.get(`/channels/${cid}/messages/${t.panelMessageId}`).catch(()=>null);if(!m)continue;
+        const ids=[...JSON.stringify([m.content,m.components]).matchAll(/<@&(\d+)>/g)].map(x=>x[1]);
+        console.log(`[ticket] #${ch.name} (${ticketMethods(t).join(", ")}${t.claimedBy?", claimed":""}) · ${(Number(m.flags)||0)&32768?"panel":"classic"} · roles in it: ${ids.map(i=>(guild.roles.cache.get(i)||{}).name||i+" DOES NOT EXIST").join(", ")||"none"} · Discord called ${(m.mention_roles||[]).length} · roles that see it: ${[...ch.permissionOverwrites.cache.values()].filter(o=>o.type===0&&o.id!==guild.id&&o.allow.has(PermissionFlagsBits.ViewChannel)).map(o=>(guild.roles.cache.get(o.id)||{}).name||o.id).join(", ")}`);
+      }
+    },12*1000);
     setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
