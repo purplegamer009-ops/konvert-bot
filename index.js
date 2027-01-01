@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75c";
+const BOT_VERSION="v75d";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -14776,7 +14776,7 @@ async function altSweep(guild){
         if(!m.author||m.author.id!==client.user.id||!altIn(m))continue;
         R.seen++;
         const ok=await altTake(m).catch(err=>{if(R.bad<5)console.log(`[alt] ${ch.name?"#"+ch.name:"a DM"}: ${String(err&&err.message).slice(0,200)}`);return false;});
-        if(ok){R.off++;const k=ch.name?"#"+ch.name:"DMs";R.where[k]=(R.where[k]||0)+1;}else{R.bad++;if(R.bad>=12&&!R.off){console.log("[alt] stopped: Discord takes none of these changes");return R;}}
+        if(ok){R.off++;if(R.off===1||R.off%25===0)console.log(`[alt] ${R.off} done so far (way ${_alt.way||"panel"}, now in ${ch.name?"#"+ch.name:"a DM"})`);const k=ch.name?"#"+ch.name:"DMs";R.where[k]=(R.where[k]||0)+1;}else{R.bad++;if(R.bad>=12&&!R.off){console.log("[alt] stopped: Discord takes none of these changes");return R;}}
         await _mmSleep(ALT_PAUSE_MS);
       }
       if(old||page.size<100)break;
@@ -15476,8 +15476,9 @@ async function registerCommands(){
 
 // ── v75c: the payment icons ──
 // PayPal, Cash App, Zelle... with this server's own pictures: the server emoji that carries the name of the method, else the icon of the exchanger role for it. Each one is copied once into the
-// bot's own emojis (kp_...), so the panel stays whole when somebody tidies up the server's. A method without a picture stands there with its name alone.
-const PAY_ROWS=[["paypal","cashapp","zelle"],["interac","venmo","applepay"],["googlepay","revolut","bank"],["giftcard"]],PAY_NAME={bank:"Bank",giftcard:"Gift Cards"};
+// bot's own emojis (kp_...), so the panel stays whole when somebody tidies up the server's. Bank and gift cards have a plain symbol of their own (assets/pay). What has no picture is named in the
+// small line under the icons; an emoji with its name on the server moves it up to the others at the next start.
+const PAY_ORDER=["paypal","cashapp","zelle","venmo","applepay","interac","revolut","skrill","upi","bank","iban","giftcard","googlepay","chime","wire"],PAY_OWN=["bank","giftcard"],PAY_NAME={bank:"Bank",giftcard:"Gift Cards",iban:"IBAN",wire:"wire transfer"};
 const PAY_WORDS={paypal:["paypal","pp"],cashapp:["cashapp","cash"],interac:["interac","etransfer"],applepay:["applepay","apay"],googlepay:["googlepay","gpay"],bank:["banktransfer","bank"],giftcard:["giftcard","giftcards","gift"]};
 const PAY_EMO={},_payEmo={busy:null,last:null};
 // The emoji of a list that fits a method best: its exact name first, then a name that starts or ends with it, then one that has it inside
@@ -15496,28 +15497,30 @@ function payIconSync(guild){
     try{
       const appId=(client.application&&client.application.id)||(client.user&&client.user.id),res=await client.rest.get(`/applications/${appId}/emojis`),have=new Map((Array.isArray(res)?res:((res&&res.items)||[])).map(x=>[x.name,x]));
       const own=await client.rest.get(`/guilds/${guild.id}/emojis`).catch(()=>null),list=Array.isArray(own)?own:[...guild.emojis.cache.values()];
-      for(const key of PAY_ROWS.flat()){
+      for(const key of PAY_ORDER){
         const e=payEmoFind(key,list),role=guild.roles.cache.get(CONFIG.ROLES[key]),src=e?{tag:String(e.id).slice(-6),url:`https://cdn.discordapp.com/emojis/${e.id}.${e.animated?"gif":"png"}?size=128`,type:e.animated?"gif":"png",from:`emoji ${e.name}`}
-          :role&&role.icon?{tag:String(role.icon).replace(/[^A-Za-z0-9]/g,"").slice(-6),url:`https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.png?size=128`,type:"png",from:`icon of the role ${role.name}`}:null;
+          :role&&role.icon?{tag:String(role.icon).replace(/[^A-Za-z0-9]/g,"").slice(-6),url:`https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.png?size=128`,type:"png",from:`icon of the role ${role.name}`}
+          :PAY_OWN.includes(key)?{tag:"own1",file:path.join(__dirname,"assets","pay",key+".png"),type:"png",from:"its own symbol"}:null;
         if(!src){none.push(key);continue;}
         const name=`kp_${key}_${src.tag}`;let em=have.get(name);
         if(!em)try{
-          const r=await fetch(src.url),b=r&&r.ok?Buffer.from(await r.arrayBuffer()):null;if(!b||!b.length||b.length>MM_EMO_MAX_BYTES)throw new Error(`no picture (HTTP ${r&&r.status})`);
+          const r=src.file?null:await fetch(src.url),b=src.file?fs.readFileSync(src.file):r&&r.ok?Buffer.from(await r.arrayBuffer()):null;if(!b||!b.length||b.length>MM_EMO_MAX_BYTES)throw new Error(`no picture (HTTP ${r&&r.status})`);
           em=await client.rest.post(`/applications/${appId}/emojis`,{body:{name,image:`data:image/${src.type};base64,${b.toString("base64")}`}});
         }catch(err){said.push(`${key}: copy failed (${String(err&&err.message||err).slice(0,80)})`);if(e)em={id:e.id,name:e.name,animated:e.animated};}
         if(em&&em.id){PAY_EMO[key]={id:String(em.id),name:em.name||name,animated:!!em.animated};said.push(`${key} from ${src.from}`);}else none.push(key);
       }
       _payEmo.last={said,none,names:list.map(x=>x.name)};
-      console.log(`[icons] payment icons: ${Object.keys(PAY_EMO).length} of ${PAY_ROWS.flat().length} · ${said.join(" · ")}${none.length?` · no picture for ${none.join(", ")} · the server's emojis: ${list.map(x=>x.name).join(" ").slice(0,1500)}`:""}`);
+      console.log(`[icons] payment icons: ${Object.keys(PAY_EMO).length} of ${PAY_ORDER.length} · ${said.join(" · ")}${none.length?` · no picture for ${none.join(", ")} · the server's emojis: ${list.map(x=>x.name).join(" ").slice(0,1500)}`:""}`);
     }catch(err){console.log("[icons] payment icons:",String(err&&err.message||err).slice(0,200));}
     return Object.keys(PAY_EMO).length;
   })().finally(()=>{_payEmo.busy=null;});
 }
-// The methods in rows of icon and name (a name never leaves its icon at the end of a line), or the plain list when there are no icons at all
+// The methods in rows of three, icon and name (a name never leaves its icon at the end of a line), and the ones without a picture in one small line. No icons at all: the plain list.
 function payLines(){
-  const nb=x=>x.replace(/ /g,"\u00A0"),one=k=>{const e=PAY_EMO[k];return `${e?`<${e.animated?"a":""}:${e.name}:${e.id}>\u00A0`:""}${nb(PAY_NAME[k]||methodLabel(k))}`;};
-  if(!Object.keys(PAY_EMO).length)return kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more");
-  return PAY_ROWS.map((r,i)=>[...r.map(one),...(i===PAY_ROWS.length-1?[nb("and more")]:[])].join("\u2003")).join("\n");
+  const nb=x=>x.replace(/ /g,"\u00A0"),name=k=>PAY_NAME[k]||methodLabel(k),has=PAY_ORDER.filter(k=>PAY_EMO[k]),rest=PAY_ORDER.filter(k=>!PAY_EMO[k]),L=[];
+  if(!has.length)return kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more");
+  for(let i=0;i<has.length;i+=3)L.push(has.slice(i,i+3).map(k=>{const e=PAY_EMO[k];return `<${e.animated?"a":""}:${e.name}:${e.id}>\u00A0${nb(name(k))}`;}).join("\u2003"));
+  return [...L,"",kSmall(rest.length?`Also ${rest.map(name).join(", ")} and more`:"And more")].join("\n");
 }
 // v75: slim: the banner, one line on what it is, one on how it works, the facts in small print, the buttons · v75c: with a free line between its parts
 const MAIN_TITLE="Exchange with Konvert",BANNER_SLIM="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-slim.webp?v=1";
@@ -15528,7 +15531,7 @@ function mainEmbed(){
       "Crypto to cash and back in minutes. Press **Exchange Now**, and an exchanger takes your private ticket. The built-in middleman can hold the crypto, so nobody goes first.",
       "","**Staff never DM first.** A DM is a scam.",
       "",payLines(),
-      "",kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
+      kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
     ].join("\n")).setImage(BANNER_SLIM),"Konvert, Exchange and Autoswap. $800,000+ managed");
 }
 // The backup server (Konvert 2). BACKUP_INVITE_URL can change the link without touching the code; /postbackup link:... overrides it for one post.
