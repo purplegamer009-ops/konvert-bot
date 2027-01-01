@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75b";
+const BOT_VERSION="v75c";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -5187,7 +5187,7 @@ function mmCardV21(e,note,qr){
       B.push(kHero(`${held} held`),`<@${e.parked.from}> stepped away. The crypto stays here until a new exchanger claims this ticket.`,kSmall(`${D}, changed your mind? Press Help, then Cancel Deal.`));
     }else if(e.fiatSent){
       emb=mmEmb(e,p?"warn":"brand","Check Your Payment");
-      B.push(`${R} says ${mmPayLine(e)} is sent.`,...(p?[`${D}, open **your own ${p.name}** and check:`,paySafeSteps(p,R,payShotUrl(e),false,e.depositorId===e.exchangerId?R:null),`**All true? Press Release Funds.** If you don't check, it's your liability.`]
+      B.push(kHero(`${held} secured`),`${R} says ${mmPayLine(e)} is sent.`,...(p?[`${D}, open **your own ${p.name}** and check:`,paySafeSteps(p,R,payShotUrl(e),false,e.depositorId===e.exchangerId?R:null),`**All true? Press Release Funds.** If you don't check, it's your liability.`]
         :[`${D}, open **your own ${mmCheckWhere(e)}**. Is it really there?`,"**It's there? Press Release Funds.** It can't be undone."]),kSmall(PAY_FAKE));      // v71: PayPal and Venmo can be taken back
     }else{
       emb=mmEmb(e,"ok","Funds Secured");
@@ -11047,10 +11047,19 @@ async function mmRecover(){
   console.log(`[mm] startup recovery: ${sending} payout(s) were in flight and were picked up again${paid?` (${paid} already landed)`:""}${stuck?` · ${stuck} waiting on an owner`:""}`);
   return {sending,stuck,paid};
 }
+// v75c: "Check Your Payment" says how much is secured: the cards that stand in tickets right now get it too (an edit, nobody is called)
+async function mmSecuredRefresh(){
+  let n=0;
+  for(const e of [..._mmCache.values()])if(e&&e.state==="funded"&&e.fiatSent&&!e.rel&&!e.ref&&e.cardId){
+    const ch=await mmChannelOf(e).catch(()=>null);if(ch&&await mmPostCard(ch,e,{edit:true}).catch(()=>null))n++;
+  }
+  return n;
+}
 async function mmStartup(){
   mmEmojiSync().catch(err=>console.warn("[mm] emoji sync:",err.message));                  // the coin logos for the picker: made once in the background, nothing waits for them
   await mmOrphanSeed();
   try{await mmRecover();}catch(err){console.error("[mm] recovery:",err.message);}
+  await mmSecuredRefresh();
   try{await mmGhostCheck();}catch(err){console.error("[mm] deal money check:",err.message);}
   {const t=setTimeout(()=>mmGhostCheck().catch(err=>console.error("[mm] deal money check:",err.message)),11*60*1000);if(t.unref)t.unref();}      // the second look (a deal is only settled on two)
   try{await mmReconcile();}catch(err){console.error("[mm] balance check:",err.message);}
@@ -14676,7 +14685,7 @@ function v2Read(m){
   const mine=new Map([...(m.attachments?m.attachments.values():[])].map(a=>[a.name,1])),fix=c=>{
     const x={};for(const [k,v] of Object.entries(c))if(k!=="id"&&v!==undefined&&v!==null)x[k]=v;
     const url=u=>{const s=String((u&&u.url)||""),n=decodeURIComponent((s.split("?")[0].split("/").pop())||"");return {url:mine.has(n)?`attachment://${n}`:s};};
-    if(x.media)x.media=url(x.media);if(x.file)x.file=url(x.file);if(x.items)x.items=x.items.map(i=>({media:url(i.media),...(i.description?{description:i.description}:{})}));
+    if(x.media)x.media=url(x.media);if(x.file)x.file=url(x.file);if(x.items)x.items=x.items.map(i=>({media:url(i.media)}));
     if(x.accessory)x.accessory=fix(x.accessory);if(x.components)x.components=x.components.map(fix);return x;};
   try{return (m.components||[]).map(c=>fix(c&&typeof c.toJSON==="function"?c.toJSON():c));}catch{return [];}
 }
@@ -14721,11 +14730,68 @@ function v2Plan(o){
   if(o.method==="POST"&&(m=_v2RE.more.exec(r))){const k=V2.tok.get(m[1]);return fresh(k&&k.cid,b,(res,t)=>keep(res&&res.id,t));}
   return null;
 }
+// ── v75c: no ALT badges ──
+// A picture with a description wears an "ALT" badge in Discord's app, right on top of its corner. So no picture goes out with one: whatever the code above writes, it is taken off here, on every
+// request. And the pictures that were posted with one lose it once (altSweep).
+const _altOff=l=>Array.isArray(l)&&l.some(a=>a&&a.description)?l.map(a=>{if(!a||!a.description)return a;const x={...a};delete x.description;return x;}):l;
+function altFree(b){
+  if(!b||typeof b!=="object")return b;let o=b;
+  const a=_altOff(b.attachments);if(a!==b.attachments)o={...o,attachments:a};
+  if(b.data&&typeof b.data==="object"){const d=_altOff(b.data.attachments);if(d!==b.data.attachments)o={...o,data:{...b.data,attachments:d}};}
+  return o;
+}
+let ALT_PAUSE_MS=1200,ALT_MAX=6000;const ALT_FROM=Date.parse("2026-12-28T00:00:00Z"),_alt={way:0};      // (the day the first picture with a description was posted)
+const _altTree=m=>{try{return (m.components||[]).map(c=>c&&typeof c.toJSON==="function"?c.toJSON():c);}catch{return [];}};
+// How many pictures of this message wear the badge
+function altIn(m){let n=0;for(const a of (m&&m.attachments?m.attachments.values():[]))if(a&&a.description)n++;if(v2IsPanel(m))v2Walk(_altTree(m),c=>{if(c.type===12)n+=(c.items||[]).filter(i=>i&&i.description).length;});return n;}
+// Takes it off one message. The pictures stay the same files; only when Discord keeps the old description are they uploaded again without it. What comes back is checked.
+async function altTake(m){
+  const ask=(client.rest&&client.rest._ask)||(o=>client.rest.request(o)),send=(body,files)=>ask({method:"PATCH",fullRoute:`/channels/${m.channelId}/messages/${m.id}`,body:{...body,allowed_mentions:{parse:[]}},...(files?{files}:{})}),L=[...m.attachments.values()];
+  if(v2IsPanel(m)){
+    const tree=v2Read(m);if(!tree||!tree.length)return false;
+    await send({flags:V2_FLAG,components:tree,...(L.length?{attachments:L.map(a=>({id:a.id}))}:{})});v2Put(V2.tree,String(m.id),tree,900);return true;
+  }
+  const good=r=>!!r&&Array.isArray(r.attachments)&&r.attachments.length===L.length&&!r.attachments.some(a=>a.description);
+  for(const w of [1,2])if(!_alt.way||_alt.way===w){
+    const r=await send({attachments:L.map(a=>({id:a.id,description:w===1?"":null}))}).catch(err=>{if(v2Refused(err))return null;throw err;});
+    if(good(r)){_alt.way=w;return true;}
+  }
+  const files=[];for(const a of L){const r=await fetch(a.url);if(!r||!r.ok)return false;files.push({name:a.name,data:Buffer.from(await r.arrayBuffer())});}
+  if(good(await send({attachments:files.map((f,i)=>({id:String(i),filename:f.name}))},files))){_alt.way=3;return true;}
+  return false;
+}
+// Once: through the channels of the server and the owners' DMs, the bot's own messages since that day
+async function altSweep(guild){
+  if(!guild||!client.user)return null;
+  const mark=await dbGet("konvert_alt_off").catch(()=>null);if(mark&&mark.done)return null;
+  const R={seen:0,off:0,bad:0,where:{}},rooms=[...guild.channels.cache.values()].filter(c=>c&&[ChannelType.GuildText,ChannelType.GuildAnnouncement].includes(c.type)&&c.messages&&c.viewable!==false);
+  for(const id of CONFIG.OWNER_IDS||[]){const d=await client.users.fetch(id).then(u=>u.createDM()).catch(()=>null);if(d)rooms.push(d);}
+  for(const ch of rooms){
+    let before,n=0;
+    for(;n<ALT_MAX;){
+      const page=await ch.messages.fetch({limit:100,cache:false,...(before?{before}:{})}).catch(()=>null);if(!page||!page.size)break;
+      let old=false;
+      for(const m of page.values()){
+        n++;before=!before||BigInt(m.id)<BigInt(before)?m.id:before;if(m.createdTimestamp<ALT_FROM){old=true;continue;}
+        if(!m.author||m.author.id!==client.user.id||!altIn(m))continue;
+        R.seen++;
+        const ok=await altTake(m).catch(err=>{if(R.bad<5)console.log(`[alt] ${ch.name?"#"+ch.name:"a DM"}: ${String(err&&err.message).slice(0,200)}`);return false;});
+        if(ok){R.off++;const k=ch.name?"#"+ch.name:"DMs";R.where[k]=(R.where[k]||0)+1;}else{R.bad++;if(R.bad>=12&&!R.off){console.log("[alt] stopped: Discord takes none of these changes");return R;}}
+        await _mmSleep(ALT_PAUSE_MS);
+      }
+      if(old||page.size<100)break;
+    }
+  }
+  const tries=((mark&&mark.tries)||0)+1;await dbSet("konvert_alt_off",{done:!R.bad||tries>=3,tries,at:Date.now(),off:R.off}).catch(()=>{});      // (three starts are enough for one that can't be changed)
+  console.log(`[alt] badge taken off ${R.off} of ${R.seen} posted pictures${R.bad?`, ${R.bad} could not be changed`:""}${R.off?` · ${Object.entries(R.where).map(([k,v])=>`${k} ${v}`).join(", ").slice(0,900)}`:""}`);
+  return R;
+}
 const v2Refused=e=>!!e&&(e.status===400||e.code===50035||e.code===50006);
 function v2Install(rest){
   if(!rest||typeof rest.request!=="function"||rest._v2)return false;
-  const ask=rest.request.bind(rest);rest._v2=true;
+  const ask=rest.request.bind(rest);rest._v2=true;rest._ask=ask;
   rest.request=async o=>{
+    {const b=altFree(o&&o.body);if(o&&b!==o.body)o={...o,body:b};}      // v75c: no ALT badges
     let w=null;try{w=v2Plan(o);}catch(err){console.warn("[panel] left as it was:",err&&err.message);}
     if(!w)return ask(o);
     try{const r=await ask({...o,body:w.body});if(w.done){V2.out++;try{w.done(r);}catch{}}if(w.classic)V2.bad=0;return r;}
@@ -15408,16 +15474,61 @@ async function registerCommands(){
   }
 }
 
-// v75: slim: the banner, one line on what it is, one on how it works, the facts in small print, the buttons
+// ── v75c: the payment icons ──
+// PayPal, Cash App, Zelle... with this server's own pictures: the server emoji that carries the name of the method, else the icon of the exchanger role for it. Each one is copied once into the
+// bot's own emojis (kp_...), so the panel stays whole when somebody tidies up the server's. A method without a picture stands there with its name alone.
+const PAY_ROWS=[["paypal","cashapp","zelle"],["interac","venmo","applepay"],["googlepay","revolut","bank"],["giftcard"]],PAY_NAME={bank:"Bank",giftcard:"Gift Cards"};
+const PAY_WORDS={paypal:["paypal","pp"],cashapp:["cashapp","cash"],interac:["interac","etransfer"],applepay:["applepay","apay"],googlepay:["googlepay","gpay"],bank:["banktransfer","bank"],giftcard:["giftcard","giftcards","gift"]};
+const PAY_EMO={},_payEmo={busy:null,last:null};
+// The emoji of a list that fits a method best: its exact name first, then a name that starts or ends with it, then one that has it inside
+function payEmoFind(key,list){
+  let best=null;
+  for(const e of list||[]){
+    const n=String((e&&e.name)||"").toLowerCase().replace(/[^a-z0-9]/g,"");if(!n||e.available===false)continue;
+    (PAY_WORDS[key]||[key]).forEach((a,i)=>{const s=n===a?100-i*5:a.length>4&&(n.startsWith(a)||n.endsWith(a))?70-(n.length-a.length):a.length>4&&n.includes(a)?50-(n.length-a.length):0;if(s>0&&(!best||s>best.s))best={s,e};});
+  }
+  return best&&best.e;
+}
+function payIconSync(guild){
+  if(_payEmo.busy)return _payEmo.busy;
+  return _payEmo.busy=(async()=>{
+    const said=[],none=[];
+    try{
+      const appId=(client.application&&client.application.id)||(client.user&&client.user.id),res=await client.rest.get(`/applications/${appId}/emojis`),have=new Map((Array.isArray(res)?res:((res&&res.items)||[])).map(x=>[x.name,x]));
+      const own=await client.rest.get(`/guilds/${guild.id}/emojis`).catch(()=>null),list=Array.isArray(own)?own:[...guild.emojis.cache.values()];
+      for(const key of PAY_ROWS.flat()){
+        const e=payEmoFind(key,list),role=guild.roles.cache.get(CONFIG.ROLES[key]),src=e?{tag:String(e.id).slice(-6),url:`https://cdn.discordapp.com/emojis/${e.id}.${e.animated?"gif":"png"}?size=128`,type:e.animated?"gif":"png",from:`emoji ${e.name}`}
+          :role&&role.icon?{tag:String(role.icon).replace(/[^A-Za-z0-9]/g,"").slice(-6),url:`https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.png?size=128`,type:"png",from:`icon of the role ${role.name}`}:null;
+        if(!src){none.push(key);continue;}
+        const name=`kp_${key}_${src.tag}`;let em=have.get(name);
+        if(!em)try{
+          const r=await fetch(src.url),b=r&&r.ok?Buffer.from(await r.arrayBuffer()):null;if(!b||!b.length||b.length>MM_EMO_MAX_BYTES)throw new Error(`no picture (HTTP ${r&&r.status})`);
+          em=await client.rest.post(`/applications/${appId}/emojis`,{body:{name,image:`data:image/${src.type};base64,${b.toString("base64")}`}});
+        }catch(err){said.push(`${key}: copy failed (${String(err&&err.message||err).slice(0,80)})`);if(e)em={id:e.id,name:e.name,animated:e.animated};}
+        if(em&&em.id){PAY_EMO[key]={id:String(em.id),name:em.name||name,animated:!!em.animated};said.push(`${key} from ${src.from}`);}else none.push(key);
+      }
+      _payEmo.last={said,none,names:list.map(x=>x.name)};
+      console.log(`[icons] payment icons: ${Object.keys(PAY_EMO).length} of ${PAY_ROWS.flat().length} · ${said.join(" · ")}${none.length?` · no picture for ${none.join(", ")} · the server's emojis: ${list.map(x=>x.name).join(" ").slice(0,1500)}`:""}`);
+    }catch(err){console.log("[icons] payment icons:",String(err&&err.message||err).slice(0,200));}
+    return Object.keys(PAY_EMO).length;
+  })().finally(()=>{_payEmo.busy=null;});
+}
+// The methods in rows of icon and name (a name never leaves its icon at the end of a line), or the plain list when there are no icons at all
+function payLines(){
+  const nb=x=>x.replace(/ /g,"\u00A0"),one=k=>{const e=PAY_EMO[k];return `${e?`<${e.animated?"a":""}:${e.name}:${e.id}>\u00A0`:""}${nb(PAY_NAME[k]||methodLabel(k))}`;};
+  if(!Object.keys(PAY_EMO).length)return kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more");
+  return PAY_ROWS.map((r,i)=>[...r.map(one),...(i===PAY_ROWS.length-1?[nb("and more")]:[])].join("\u2003")).join("\n");
+}
+// v75: slim: the banner, one line on what it is, one on how it works, the facts in small print, the buttons · v75c: with a free line between its parts
 const MAIN_TITLE="Exchange with Konvert",BANNER_SLIM="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-slim.webp?v=1";
 function mainEmbed(){
   const money=v=>fmtUSD(v).replace(/\.00$/,"");
   return kPanel(kEmbed().setAuthor(null).setTitle(MAIN_TITLE)
     .setDescription([
       "Crypto to cash and back in minutes. Press **Exchange Now**, and an exchanger takes your private ticket. The built-in middleman can hold the crypto, so nobody goes first.",
-      "**Staff never DM first.** A DM is a scam.",
-      kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more"),
-      kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
+      "","**Staff never DM first.** A DM is a scam.",
+      "",payLines(),
+      "",kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
     ].join("\n")).setImage(BANNER_SLIM),"Konvert, Exchange and Autoswap. $800,000+ managed");
 }
 // The backup server (Konvert 2). BACKUP_INVITE_URL can change the link without touching the code; /postbackup link:... overrides it for one post.
@@ -15446,7 +15557,8 @@ async function healExchangePanel(guild){
   if(!ch||!ch.messages||typeof ch.isTextBased!=="function"||!ch.isTextBased())return false;
   let msgs;
   try{msgs=await ch.messages.fetch({limit:50});}catch{return false;}
-  const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b]+/g,"");
+  await payIconSync(guild).catch(()=>{});
+  const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b]+/g,""),lines=s=>String(s||"").trim().split("\n").length;
   let live=null;const dead=[];
   for(const m of msgs.values()){
     const e=postCard(m);
@@ -15467,7 +15579,7 @@ async function healExchangePanel(guild){
   }
   if(!live)return false;
   const e=postCard(live),w=want.toJSON(),pic=u=>String(u||"").split("?")[0].split("/").pop();
-  if(flat(e.description).includes(flat(w.description))&&pic(e.image&&e.image.url)===pic(w.image.url))return did;       // already current (v75: the words and the picture)
+  if(flat(e.description).includes(flat(w.description))&&lines(e.description)>=lines(w.description)&&!altIn(live)&&pic(e.image&&e.image.url)===pic(w.image.url))return did;       // already current (v75: the words and the picture)
   try{await live.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel in its current form");return true;}
   catch(err){console.log("[panel] could not redraw the Exchange panel:",err.message);return did;}
 }
@@ -20347,6 +20459,7 @@ client.once(Events.ClientReady,async()=>{
 
     // The new Konvert banner on posts that still show the old one (once per banner)
     setTimeout(()=>healBanners(guild).catch(e=>console.log("[banner] heal:",e.message)),22*1000);
+    setTimeout(()=>altSweep(guild).catch(e=>console.log("[alt]",e.message)),40*1000);      // v75c
     // Backup-server posts made before v15 get a clickable Invite link (once, shortly after the bot starts)
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
