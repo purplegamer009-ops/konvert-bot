@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75h";
+const BOT_VERSION="v75i";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -11310,6 +11310,19 @@ async function headDraw(channel){
   const {key:_k,...p}=h;await msg.edit({content:null,...p,attachments:[]});
   v2Put(_headSeen,msg.id,key,600);
 }
+// v75i: tickets that are open while the first card gets a new look: it is drawn again in place, once (nobody is called by that)
+const HEAD_LOOK="i";
+async function headHeal(guild){
+  let n=0;
+  for(const [cid,t] of Object.entries(_mem.tickets||{})){
+    if(!t||t.status!=="open"||!t.claimSystem||t.headLook===HEAD_LOOK||Date.now()-(t.createdAt||0)>4*864e5)continue;
+    const ch=guild.channels.cache.get(cid);if(!ch)continue;
+    await refreshPanel(ch,t);mmSaveTicket(cid,x=>{x.headLook=HEAD_LOOK;});n++;await new Promise(r=>setTimeout(r,HEAD_HEAL_MS));
+  }
+  if(n)console.log(`[panel] drew the first card of ${n} open ticket(s) again`);
+  return n;
+}
+let HEAD_HEAL_MS=800;
 // Strips the buttons off any confirmation message that is no longer relevant
 async function clearConfirmButtons(channel,ticket){
   for(const id of [ticket.completionMessageId,ticket.mmPending?ticket.claimMessageId:null,ticket.checkinAnswered?null:ticket.checkinMessageId]){
@@ -12699,9 +12712,15 @@ function headState(t){
   if(t.claimedBy)return {state:"claimed"};
   return {state:"open",say:"Don't send anything yet",right:t.method==="custom"||t.method==="buyforyou"?"Calling helpers":"Calling exchangers"};
 }
+// v75i: what the exchanger who takes it gets and what they send, in one line on the first picture. In dollars, because the coin's price moves until it is paid.
+function headJob(t){
+  const d=dealOf(t);if(d.plain||!(d.amount>0))return "";
+  const coinIn=d.c2c||t.direction==="receive",coinOut=d.c2c||!coinIn,name=n=>n==="Crypto"?"crypto":n,say=(usd,n,coin)=>coin?`${usd} in ${name(n)}`:d.gift?`a ${usd} ${n}`:`${usd} via ${n}`;
+  return `Gets ${say(fmtUSD(d.amount),d.giveName,coinIn)}, sends ${d.net!=null?say(fmtUSD(d.net),d.getName,coinOut):`${!coinOut&&d.gift?"a ":""}${name(d.getName)} as agreed here`}`;
+}
 const _headPics=new Map();
 async function headPic(guild,t){
-  const st=headState(t),who=st.state==="claimed"?await headWho(guild,t):null,sides=headSides(t),d={...sides,...(t.review?{la:sides.b?"YOU SEND":"YOU WANT",lb:"YOU GET"}:{}),...st,...(who?{who}:{})},key=JSON.stringify(d,(k,v)=>k==="face"?(v?"f":""):v),hit=_headPics.get(key);
+  const st=headState(t),who=st.state==="claimed"?await headWho(guild,t):null,sides=headSides(t),job=!t.review&&st.state==="open"?headJob(t):"",d={...sides,...(t.review?{la:sides.b?"YOU SEND":"YOU WANT",lb:"YOU GET"}:{big:true,...(job?{job}:{})}),...st,...(who?{who}:{})},key=JSON.stringify(d,(k,v)=>k==="face"?(v?"f":""):v),hit=_headPics.get(key);
   if(hit)return {buf:hit,key};
   const buf=await art("ticket",d,{ms:4000});if(buf)v2Put(_headPics,key,buf,60);return {buf,key};
 }
@@ -16268,7 +16287,7 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   if(openTickets.length>=3){await interaction.editReply({content:`You already have **${openTickets.length}** open tickets. Please complete or close one before opening another.`,embeds:[],components:[]});return null;}
   const _q=await ticketQuote(guild,user.id,method,direction,amountUSD),_isC2C=_q.c2c,feeUSD=_q.feeUSD,receiveU=_q.net;      // (v75)
   const _pricePromise=(!_isC2C&&direction==="send")?Promise.race([Promise.resolve().then(()=>getPrice(coin)).catch(()=>null),new Promise(r=>setTimeout(()=>r(null),2000))]):Promise.resolve(null);      // v58: looked up while the channel is being made, not before
-  const rec={userId:user.id,userTag:user.tag,method:accepted[0],...(multi.length?{methods:multi}:{}),direction,coin,recvCoin:recvCoin||null,amountUSD,feeUSD,walletInfo,notes:notes||"",status:"open",claimSystem:true,createdAt:Date.now()};
+  const rec={userId:user.id,userTag:user.tag,method:accepted[0],...(multi.length?{methods:multi}:{}),direction,coin,recvCoin:recvCoin||null,amountUSD,feeUSD,walletInfo,notes:notes||"",status:"open",claimSystem:true,headLook:HEAD_LOOK,createdAt:Date.now()};
   const d=dealOf(rec);              // the deal, worded once and used on every card of this ticket
   // v75: the picture on the first card is made while the channel is being made
   const _ready=(async()=>{const _cp=await _pricePromise.catch(()=>null);rec.card={notes:_q.notes,rate:_q.rate,coinAmt:_cp?(receiveU/_cp).toFixed(6):null};await headPic(guild,rec).catch(()=>null);})();
@@ -20545,12 +20564,7 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     try{syncMethodRoles(guild);}catch(err){console.error("[roles]",err&&err.message);}      // v75f: who is called for which payment method
     setTimeout(()=>recallOpen(guild).catch(e=>console.error("[roles] call again:",e.message)),26*1000);
-    setTimeout(async()=>{      // (once: the Chime picture, to make its tile)
-      try{
-        const r=guild.roles.cache.get(CONFIG.ROLES.chime);if(!r||!r.icon||fs.existsSync(payTile("chime")))return;const p=await fetch(`https://cdn.discordapp.com/role-icons/${r.id}/${r.icon}.png?size=128`);if(!p.ok)return;
-        const b=Buffer.from(await p.arrayBuffer()).toString("base64"),n=Math.ceil(b.length/6000);for(let i=0;i<n;i++)console.log(`[icondump] chime ${i+1}/${n} ${b.slice(i*6000,(i+1)*6000)}`);
-      }catch(err){console.log("[icondump]",err&&err.message);}
-    },15*1000);
+    setTimeout(()=>headHeal(guild).catch(e=>console.error("[panel] open tickets:",e.message)),28*1000);      // v75i
     setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
     setTimeout(()=>payIconSync().catch(()=>{}),1500);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);

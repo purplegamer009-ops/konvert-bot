@@ -626,7 +626,54 @@ module.exports=function studio(lib,dir){
     x.stroke();x.restore();
   }
   const tile=(x,X,Y,w,h,c,r=24)=>{x.fillStyle=rgba(c,0.13);rr(x,X,Y,w,h,r);x.fill();x.strokeStyle=rgba(c,0.55);x.lineWidth=2.5;rr(x,X+1.25,Y+1.25,w-2.5,h-2.5,r-1);x.stroke();};
+  // who has the ticket: name, how far they are good for, their seal
+  async function whoRow(x,who,TM,IW,Y,h,cy){
+    const K=KIND[who.kind]||KIND.exchanger,r=36,fx=TM+22+faceR(r),sr=40,sx=PNW-TM-20-sr*1.045;tile(x,TM,Y,IW,h,K.c,26);
+    await face(x,who.face||null,who.name,fx,cy,r,K.c);
+    const L=fx+faceR(r)+20,S=sealSpec(who.id),code=`SEAL ${S.code}`,cw=width(x,code,18,"KxInter700",2.2),max=sx-sr*1.045-20-cw-18-L;
+    const pw=who.pill?pillW(who.pill,17)+14:0,N=fit(x,who.name,35,20,"KxInter700",-0.4,max-44-pw),nw=text(x,N.t,N.px,"KxInter700",-0.4,L,cy-5,WHITE);
+    tick(x,L+nw+25,cy-17,13,K.c,"ok");
+    if(who.pill)await pill(x,who.pill,L+nw+50,cy-32,{px:17,fill:"rgba(255,255,255,0.13)",ink:"#dfe4f2"});
+    const Q=fit(x,who.line,25,15,"KxInter600",0,max);text(x,Q.t,Q.px,"KxInter600",0,L,cy+30,"#aab4ca");
+    medal(x,who.id,sx,cy,sr,await load("brand/k.png"));text(x,code,18,"KxInter700",2.2,sx-sr*1.045-16,cy+6.5,"#aab4ca","right");
+  }
+  // where the ticket stands: the light, what it means
+  function stateRow(x,d,TM,IW,Y,h,cy){
+    const k=d.state==="done"?"ok":d.state==="closed"?"off":d.state==="claimed"?"go":d.state==="review"?"wait":"stop",c=d.state==="done"?"#1fce7c":LAMP[k][0];tile(x,TM,Y,IW,h,c);
+    if(d.state==="done")tick(x,TM+44,cy,22,"#1fce7c","ok");else lamp(x,k,TM+44,cy,22);
+    const rw=d.right?width(x,d.right,25,"KxInter600",0)+30:0,T=fit(x,d.say||"",32,18,"KxInter700",-0.4,IW-86-26-rw);text(x,T.t,T.px,"KxInter700",-0.4,TM+86,cy+T.px*0.36,WHITE);
+    if(d.right)text(x,d.right,25,"KxInter600",0,PNW-TM-26,cy+9,"#c4cbdd","right");
+  }
+  // v75i: the first picture of a ticket, 1.6 times as high: both sides as large tiles, what the exchanger gets and sends in one line, then whether anybody may send (or who has the ticket)
+  async function ticketBig(d){
+    const TM=34,TY=26,IW=PNW-2*TM,who=d.state==="claimed"?d.who:null,two=!!d.b,gap=68,w=two?(IW-gap)/2:IW,th=two?(d.a.sub||d.b.sub?240:212):134,job=!who&&d.job?68:0,low=who?122:72,H=TY+th+12+(job?job+10:0)+low+24,{cv,x}=sheet(PNW,H);ground(x,PNW,H);
+    const g=x.createLinearGradient(TM,0,PNW-TM,0);g.addColorStop(0,"#9a6bff");g.addColorStop(1,"#38d0ff");
+    const r=41,S2=[d.a,d.b].filter(Boolean),vx=Math.min(...S2.map(s=>s.value?fit(x,s.value,two?74:60,28,"KxWide",-2.4,two?w-54:IW*0.46).px:99)),nx=Math.min(...S2.map(s=>s.name?fit(x,s.name,40,20,"KxInter700",-0.5,two||!s.value?w-28-2*r-20-20:IW*0.38).px:99));      // (both amounts and both names in one size)
+    const side=async(s,X,label,hot)=>{
+      const Y=TY,cy=two?Y+26+r:Y+th/2,L=X+28+2*r+20;
+      if(hot){const f=x.createLinearGradient(X,Y,X+w,Y+th);f.addColorStop(0,"rgba(124,77,255,0.34)");f.addColorStop(1,"rgba(56,208,255,0.16)");x.fillStyle=f;}else x.fillStyle="rgba(255,255,255,0.065)";
+      rr(x,X,Y,w,th,26);x.fill();x.strokeStyle=hot?g:"rgba(255,255,255,0.14)";x.lineWidth=hot?3:2;rr(x,X+1.5,Y+1.5,w-3,th-3,24.5);x.stroke();
+      await mark(x,s.mark,X+28+r,cy,r);
+      text(x,label||"",25,"KxInter700",2.6,L+1,cy-12,"#c4cbdd");
+      if(s.name)text(x,fit(x,s.name,nx,20,"KxInter700",-0.5,w).t,nx,"KxInter700",-0.5,L,cy+32,WHITE);
+      if(s.value)text(x,fit(x,s.value,vx,28,"KxWide",-2.4,w).t,vx,"KxWide",-vx*0.032,two?X+26:X+w-28,two?Y+130+vx*0.72:cy+vx*0.36,WHITE,two?"left":"right");
+      if(s.sub){const S=fit(x,s.sub,26,17,"KxInter600",0,w-56);text(x,S.t,S.px,"KxInter600",0,X+29,Y+219,"#b4bdd2");}
+    };
+    await side(d.a,TM,d.la);
+    if(two){
+      const cx=PNW/2,cy=TY+th/2;await side(d.b,TM+w+gap,d.lb,true);
+      x.fillStyle=g;x.beginPath();x.arc(cx,cy,29,0,TAU);x.fill();x.strokeStyle=INK;x.lineWidth=5.2;x.lineCap="round";x.lineJoin="round";x.beginPath();x.moveTo(cx-12,cy);x.lineTo(cx+12,cy);x.moveTo(cx+3,cy-9.5);x.lineTo(cx+12,cy);x.lineTo(cx+3,cy+9.5);x.stroke();
+    }
+    let Y=TY+th+12;
+    if(job){
+      const c="#8f63ff",l="EXCHANGER",lw=width(x,l,20,"KxInter700",2)+32,L=TM+15+lw+18,T=fit(x,d.job,32,17,"KxInter700",-0.4,PNW-TM-20-L);x.fillStyle=rgba(c,0.17);rr(x,TM,Y,IW,job,22);x.fill();x.strokeStyle=rgba(c,0.6);x.lineWidth=2.5;rr(x,TM+1.25,Y+1.25,IW-2.5,job-2.5,20.75);x.stroke();
+      x.fillStyle="#7c4dff";rr(x,TM+15,Y+job/2-19.5,lw,39,19.5);x.fill();text(x,l,20,"KxInter700",2,TM+15+lw/2+1,Y+job/2+7.2,WHITE,"center");text(x,T.t,T.px,"KxInter700",-0.4,L,Y+job/2+T.px*0.36,WHITE);Y+=job+10;
+    }
+    if(who)await whoRow(x,who,TM,IW,Y,low,Y+low/2);else stateRow(x,d,TM,IW,Y,low,Y+low/2);
+    return cv.encode("webp",92);
+  }
   async function ticket(d){
+    if(d.big)return ticketBig(d);
     const TM=40,IW=PNW-2*TM,who=d.state==="claimed"?d.who:null,sub=!!((d.a&&d.a.sub)||(d.b&&d.b.sub)),top=sub?170:146,H=top+(who?144:98),{cv,x}=sheet(PNW,H);ground(x,PNW,H);
     const g=x.createLinearGradient(TM,0,PNW-TM,0);g.addColorStop(0,"#9a6bff");g.addColorStop(1,"#38d0ff");
     const side=async(s,X,w,label)=>{
@@ -641,22 +688,7 @@ module.exports=function studio(lib,dir){
       const w=(IW-84)/2,cx=PNW/2,cy=80;await side(d.a,TM,w,d.la);await side(d.b,TM+w+84,w,d.lb);
       x.fillStyle=g;x.beginPath();x.arc(cx,cy,25,0,TAU);x.fill();x.strokeStyle=INK;x.lineWidth=4.6;x.lineCap="round";x.lineJoin="round";x.beginPath();x.moveTo(cx-10,cy);x.lineTo(cx+10,cy);x.moveTo(cx+2,cy-8);x.lineTo(cx+10,cy);x.lineTo(cx+2,cy+8);x.stroke();
     }else await side(d.a,TM,IW,d.la);
-    const Y=top,h=H-Y-22,cy=Y+h/2;
-    if(who){
-      const K=KIND[who.kind]||KIND.exchanger,r=36,fx=TM+22+faceR(r),sr=40,sx=PNW-TM-20-sr*1.045;tile(x,TM,Y,IW,h,K.c,26);
-      await face(x,who.face||null,who.name,fx,cy,r,K.c);
-      const L=fx+faceR(r)+20,S=sealSpec(who.id),code=`SEAL ${S.code}`,cw=width(x,code,18,"KxInter700",2.2),max=sx-sr*1.045-20-cw-18-L;
-      const pw=who.pill?pillW(who.pill,17)+14:0,N=fit(x,who.name,35,20,"KxInter700",-0.4,max-44-pw),nw=text(x,N.t,N.px,"KxInter700",-0.4,L,cy-5,WHITE);
-      tick(x,L+nw+25,cy-17,13,K.c,"ok");
-      if(who.pill)await pill(x,who.pill,L+nw+50,cy-32,{px:17,fill:"rgba(255,255,255,0.13)",ink:"#dfe4f2"});
-      const Q=fit(x,who.line,25,15,"KxInter600",0,max);text(x,Q.t,Q.px,"KxInter600",0,L,cy+30,"#aab4ca");
-      medal(x,who.id,sx,cy,sr,await load("brand/k.png"));text(x,code,18,"KxInter700",2.2,sx-sr*1.045-16,cy+6.5,"#aab4ca","right");
-    }else{
-      const k=d.state==="done"?"ok":d.state==="closed"?"off":d.state==="claimed"?"go":d.state==="review"?"wait":"stop",c=d.state==="done"?"#1fce7c":LAMP[k][0];tile(x,TM,Y,IW,h,c);
-      if(d.state==="done")tick(x,TM+44,cy,22,"#1fce7c","ok");else lamp(x,k,TM+44,cy,22);
-      const rw=d.right?width(x,d.right,25,"KxInter600",0)+30:0,T=fit(x,d.say||"",32,18,"KxInter700",-0.4,IW-86-26-rw);text(x,T.t,T.px,"KxInter700",-0.4,TM+86,cy+T.px*0.36,WHITE);
-      if(d.right)text(x,d.right,25,"KxInter600",0,PNW-TM-26,cy+9,"#c4cbdd","right");
-    }
+    const Y=top,h=H-Y-22,cy=Y+h/2;if(who)await whoRow(x,who,TM,IW,Y,h,cy);else stateRow(x,d,TM,IW,Y,h,cy);
     return cv.encode("webp",92);
   }
   // ── The address to pay, to point a phone at (v75): square, the coin in the middle. d = {n, bits: n*n characters 0 or 1, coin, file} ──
