@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75g";
+const BOT_VERSION="v75h";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -12674,7 +12674,7 @@ function ticketNextSteps(t){
 // "Maka - Up To $50" -> "Maka" (the limit has its own place)
 const LIMIT_TAIL=/\s*[|\-\u2013\u2014\u00B7:~([]*\s*(?:(?:goes?\s+)?up\s*to\b|use\s*mm\b|mm\s*always|always\s*mm|limit\b|\$\s*\d).*$/i;
 const shortName=n=>String(n||"").replace(LIMIT_TAIL,"").trim()||String(n||"");
-const payMark=v=>({sign:(methodLabel(v)||"?")[0].toUpperCase(),fill:METHOD_TINT[v]||"#4b5a78"}),coinMark=n=>({coin:saidCoin(n)||String(n||"?").toUpperCase().split(/\s+/)[0].slice(0,10)});
+const payMark=v=>({pay:v,sign:(methodLabel(v)||"?")[0].toUpperCase(),fill:METHOD_TINT[v]||"#4b5a78"}),coinMark=n=>({coin:saidCoin(n)||String(n||"?").toUpperCase().split(/\s+/)[0].slice(0,10)});
 const feeWord=(t,d)=>{const r=t.card&&t.card.rate!=null?t.card.rate:null;return d.gift||d.fee==null?"":r!=null&&d.fee<=d.amount*r/100+0.005?`after the ${r}% fee`:`after the ${fmtUSD(d.fee)} fee`;};
 // The two sides of a ticket, as the picture shows them (one side for orders that are agreed in the ticket)
 function headSides(t){
@@ -12749,7 +12749,7 @@ function methodPicker(interaction,ticket,options){
     embeds:[kEmbed("Ticket").setTitle(`Which Method Will You Use?`)
       .setDescription(`${kHero(dealOf(ticket).hero)}\nThe client accepts more than one method. Pick the one you'll handle — it becomes the method for this exchange.`)],
     components:[new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("sel_claimmethod").setPlaceholder("Choose your method...")
-      .addOptions(options.map(v=>new StringSelectMenuOptionBuilder().setLabel(methodLabel(v)).setValue(v))))],
+      .addOptions(payMenu(options.map(value=>({value,label:methodLabel(value)})))))],
     flags:64});
 }
 // ---- The client widens their ticket: "Add Method" ----
@@ -12760,7 +12760,7 @@ function addMethodMenu(ticket){
   const cur=ticketMethods(ticket),room=MAX_TICKET_METHODS-cur.length;
   const opts=METHODS.filter(m=>!isSoloMethod(m.value)&&!cur.includes(m.value));
   const menu=new StringSelectMenuBuilder().setCustomId("sel_addmethod").setPlaceholder(room===1?"Choose a method to add...":`Add up to ${room} more...`).setMinValues(1).setMaxValues(Math.min(room,opts.length))
-    .addOptions(opts.map(m=>new StringSelectMenuOptionBuilder().setLabel(m.label).setValue(m.value).setDescription(`Also accept ${m.label}`)));
+    .addOptions(payMenu(opts));
   return {room,menu};
 }
 async function addMethodPrompt(interaction){
@@ -14685,7 +14685,8 @@ const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.Gui
 //   · when Discord refuses a panel, the same card goes out the old way at once; five refusals in a row switch panels off until the next start
 // An embed can carry hints for it in `kx`: {panel, alt (what the picture says), more (more pictures)}. They never reach Discord.
 // A line holding only V2_SPLIT in a description: what comes before it stands beside the small picture, the rest below it.
-const V2_FLAG=1<<15,V2_SPLIT="\u2063";
+// A line holding only V2_PIC: there the picture `kx.pic` stands between the words (the old way shows `kx.picAlt` instead, in words).
+const V2_FLAG=1<<15,V2_SPLIT="\u2063",V2_PIC="\u2064";
 const V2={on:process.env.CARDS_PANEL!=="off",bad:0,out:0,back:0,tree:new Map(),ix:new Map(),tok:new Map()};
 const _v2RE={send:/^\/channels\/(\d+)\/messages$/,edit:/^\/channels\/(\d+)\/messages\/(\d+)$/,cb:/^\/interactions\/(\d+)\/([^/?]+)\/callback/,wh:/^\/webhooks\/\d+\/([^/?]+)\/messages\/([^/?]+)/,more:/^\/webhooks\/\d+\/([^/?]+)(?:\?.*)?$/};
 const v2Put=(map,k,v,max)=>{map.delete(k);map.set(k,v);if(map.size>max)map.delete(map.keys().next().value);};
@@ -14703,7 +14704,7 @@ function v2Card(e,rows){
     L.push("",g.map(f=>`**${f.name}**  ${f.value}`).join(g.some(f=>String(f.value).includes("\n"))?"\n":"  ·  "));
   }
   const text=L.join("\n").trim(),th=e.thumbnail&&e.thumbnail.url,cut=text.indexOf(`\n${V2_SPLIT}\n`),[a,b]=cut>=0?[text.slice(0,cut).trim(),text.slice(cut+V2_SPLIT.length+2).trim()]:[text,""];
-  if(th)C.push({type:9,components:[{type:10,content:a||"\u200b"}],accessory:{type:11,media:{url:String(th)}}});else if(a)C.push({type:10,content:a});
+  if(th)C.push({type:9,components:[{type:10,content:a||"\u200b"}],accessory:{type:11,media:{url:String(th)}}});else if(a)(k.pic?a.split(`\n${V2_PIC}\n`):[a]).forEach((t,i)=>{if(i)C.push({type:12,items:[{media:{url:String(k.pic)}}]});if(t.trim())C.push({type:10,content:t.trim()});});
   if(b)C.push({type:10,content:b});
   C.push(...rows);
   const foot=v2Foot(e.footer&&e.footer.text);if(foot)C.push({type:10,content:`-# ${foot}`});
@@ -14720,7 +14721,7 @@ function v2Loose(tree,files){
   for(const f of files||[]){const n=f&&f.name;if(!n||all.includes(`"attachment://${n}"`))continue;tree.push(/\.(?:png|jpe?g|webp|gif)$/i.test(n)?{type:12,items:[{media:{url:`attachment://${n}`}}]}:{type:13,file:{url:`attachment://${n}`}});}
   return tree;
 }
-const v2Clean=b=>Array.isArray(b.embeds)&&b.embeds.some(e=>e&&e.kx)?{...b,embeds:b.embeds.map(e=>{if(!e||!e.kx)return e;const c={...e};delete c.kx;return c;})}:b;      // (our own hints never go to Discord)
+const v2Clean=b=>Array.isArray(b.embeds)&&b.embeds.some(e=>e&&e.kx)?{...b,embeds:b.embeds.map(e=>{if(!e||!e.kx)return e;const c={...e};delete c.kx;if(c.description&&c.description.includes(V2_PIC))c.description=c.description.replace(V2_PIC,()=>e.kx.picAlt||"").replace(/\n{3,}/g,"\n\n");return c;})}:b;      // (our own hints never go to Discord)
 // On a panel every name in the text would ping, also the ones inside the card (in an embed they never did). So only who is named above the card is called, and only if that was allowed.
 function v2Pings(b){
   const c=String(b.content||""),am=b.allowed_mentions||null,P=am&&Array.isArray(am.parse)?am.parse:null,ids=re=>[...new Set([...c.matchAll(re)].map(x=>x[1]))],may=(k,l)=>!am||(P&&P.includes(k))?l:(Array.isArray(am[k])?l.filter(x=>am[k].includes(x)):[]);
@@ -14853,10 +14854,21 @@ async function altSweep(guild){
   console.log(`[alt] badge taken off ${R.off} of ${R.seen} posted pictures${R.bad?`, ${R.bad} could not be changed`:""}${R.off?` · ${Object.entries(R.where).map(([k,v])=>`${k} ${v}`).join(", ").slice(0,900)}`:""}`);
   return R;
 }
+// ── v75h: an icon that is gone never stops a menu ──
+// Discord refuses a whole message when one of its buttons or options has an emoji that doesn't exist any more. Then the same thing goes out once more without icons.
+const _emoBad=e=>!!e&&e.status===400&&/INVALID_EMOJI|invalid emoji/i.test(`${e.message||""} ${JSON.stringify(e.rawError||"")}`);
+function emoFree(v){
+  if(Array.isArray(v))return v.map(emoFree);if(!v||typeof v!=="object"||Buffer.isBuffer(v))return v;
+  const o={};for(const [k,x] of Object.entries(v))if(!(k==="emoji"&&x&&x.id))o[k]=emoFree(x);return o;
+}
 const v2Refused=e=>!!e&&(e.status===400||e.code===50035||e.code===50006);
 function v2Install(rest){
   if(!rest||typeof rest.request!=="function"||rest._v2)return false;
-  const ask=rest.request.bind(rest);rest._v2=true;rest._ask=ask;
+  const raw=rest.request.bind(rest),ask=async o=>{
+    try{return await raw(o);}
+    catch(err){if(!_emoBad(err)||!o||!o.body)throw err;console.warn(`[icons] Discord doesn't know an icon any more, sent without: ${String(err.message).slice(0,200)}`);return raw({...o,body:emoFree(o.body)});}
+  };
+  rest._v2=true;rest._ask=ask;
   rest.request=async o=>{
     {const b=altFree(o&&o.body);if(o&&b!==o.body)o={...o,body:b};}      // v75c: no ALT badges
     let w=null;try{w=v2Plan(o);}catch(err){console.warn("[panel] left as it was:",err&&err.message);}
@@ -15541,65 +15553,58 @@ async function registerCommands(){
   }
 }
 
-// ── v75c: the payment icons ──
-// PayPal, Cash App, Zelle... with this server's own pictures: the server emoji that carries the name of the method, else the icon of the exchanger role for it. Each one is copied once into the
-// bot's own emojis (kp_...), so the panel stays whole when somebody tidies up the server's. Bank and gift cards have a plain symbol of their own (assets/pay). What has no picture is named in the
-// small line under the icons; an emoji with its name on the server moves it up to the others at the next start.
-const PAY_ORDER=["paypal","cashapp","zelle","venmo","applepay","interac","revolut","skrill","upi","bank","iban","giftcard","googlepay","chime","wire"],PAY_OWN=["bank","giftcard"],PAY_NAME={bank:"Bank",giftcard:"Gift Cards",iban:"IBAN",wire:"wire transfer"};
-const PAY_WORDS={paypal:["paypal","pp"],cashapp:["cashapp","cash"],interac:["interac","etransfer"],applepay:["applepay","apay"],googlepay:["googlepay","gpay"],bank:["banktransfer","bank"],giftcard:["giftcard","giftcards","gift"]};
-const PAY_EMO={},_payEmo={busy:null,last:null};
-// The emoji of a list that fits a method best: its exact name first, then a name that starts or ends with it, then one that has it inside
-function payEmoFind(key,list){
-  let best=null;
-  for(const e of list||[]){
-    const n=String((e&&e.name)||"").toLowerCase().replace(/[^a-z0-9]/g,"");if(!n||e.available===false)continue;
-    (PAY_WORDS[key]||[key]).forEach((a,i)=>{const s=n===a?100-i*5:a.length>4&&(n.startsWith(a)||n.endsWith(a))?70-(n.length-a.length):a.length>4&&n.includes(a)?50-(n.length-a.length):0;if(s>0&&(!best||s>best.s))best={s,e};});
-  }
-  return best&&best.e;
-}
-function payIconSync(guild){
+// ── v75h: the payment icons ──
+// PayPal, Cash App, Zelle... as tiles of one size (assets/pay, made from this server's own emojis; what has none got a plain symbol). Each one is uploaded once as an emoji of the bot (kp_..._t1)
+// for menus and buttons. The exchange panel shows them as one picture, because words next to icons never line up in columns.
+const PAY_TILES=["paypal","cashapp","zelle","venmo","applepay","interac","revolut","skrill","upi","bank","iban","giftcard","googlepay","chime","wire","buyforyou","custom"],PAY_NAME={bank:"Bank",giftcard:"Gift Cards"};
+const PAY_GRID="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/pay/methods-1.webp",PAY_IN_GRID=PAY_TILES.slice(0,12);
+const PAY_EMO={},_payEmo={busy:null,again:0};
+const payTile=v=>path.join(__dirname,"assets","pay",`${v}.png`);
+function payIconSync(){
   if(_payEmo.busy)return _payEmo.busy;
   return _payEmo.busy=(async()=>{
-    const said=[],none=[];
+    const made=[],none=[];
     try{
       const appId=(client.application&&client.application.id)||(client.user&&client.user.id),res=await client.rest.get(`/applications/${appId}/emojis`),have=new Map((Array.isArray(res)?res:((res&&res.items)||[])).map(x=>[x.name,x]));
-      const own=await client.rest.get(`/guilds/${guild.id}/emojis`).catch(()=>null),list=Array.isArray(own)?own:[...guild.emojis.cache.values()];
-      for(const key of PAY_ORDER){
-        const e=payEmoFind(key,list),role=guild.roles.cache.get(CONFIG.ROLES[key]),src=e?{tag:String(e.id).slice(-6),url:`https://cdn.discordapp.com/emojis/${e.id}.${e.animated?"gif":"png"}?size=128`,type:e.animated?"gif":"png",from:`emoji ${e.name}`}
-          :role&&role.icon?{tag:String(role.icon).replace(/[^A-Za-z0-9]/g,"").slice(-6),url:`https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.png?size=128`,type:"png",from:`icon of the role ${role.name}`}
-          :PAY_OWN.includes(key)?{tag:"own1",file:path.join(__dirname,"assets","pay",key+".png"),type:"png",from:"its own symbol"}:null;
-        if(!src){none.push(key);continue;}
-        const name=`kp_${key}_${src.tag}`;let em=have.get(name);
-        if(!em)try{
-          const r=src.file?null:await fetch(src.url),b=src.file?fs.readFileSync(src.file):r&&r.ok?Buffer.from(await r.arrayBuffer()):null;if(!b||!b.length||b.length>MM_EMO_MAX_BYTES)throw new Error(`no picture (HTTP ${r&&r.status})`);
-          em=await client.rest.post(`/applications/${appId}/emojis`,{body:{name,image:`data:image/${src.type};base64,${b.toString("base64")}`}});
-        }catch(err){said.push(`${key}: copy failed (${String(err&&err.message||err).slice(0,80)})`);if(e)em={id:e.id,name:e.name,animated:e.animated};}
-        if(em&&em.id){PAY_EMO[key]={id:String(em.id),name:em.name||name,animated:!!em.animated};said.push(`${key} from ${src.from}`);}else none.push(key);
+      for(const key of PAY_TILES){
+        const name=`kp_${key}_t1`;let em=have.get(name);
+        if(!em&&!fs.existsSync(payTile(key))){none.push(key);continue;}
+        if(!em)try{em=await client.rest.post(`/applications/${appId}/emojis`,{body:{name,image:`data:image/png;base64,${fs.readFileSync(payTile(key)).toString("base64")}`}});made.push(key);}
+          catch(err){none.push(`${key} (${String(err&&err.message||err).slice(0,80)})`);continue;}
+        if(em&&em.id)PAY_EMO[key]={id:String(em.id),name:em.name||name};
       }
-      _payEmo.last={said,none,names:list.map(x=>x.name)};
-      console.log(`[icons] payment icons: ${Object.keys(PAY_EMO).length} of ${PAY_ORDER.length} · ${said.join(" · ")}${none.length?` · no picture for ${none.join(", ")} · the server's emojis: ${list.map(x=>x.name).join(" ").slice(0,1500)}`:""}`);
+      console.log(`[icons] payment icons: ${Object.keys(PAY_EMO).length} of ${PAY_TILES.length} ready${made.length?` · new: ${made.join(", ")}`:""}${none.length?` · without: ${none.join(", ")}`:""}`);
     }catch(err){console.log("[icons] payment icons:",String(err&&err.message||err).slice(0,200));}
     return Object.keys(PAY_EMO).length;
-  })().finally(()=>{_payEmo.busy=null;});
+  })().finally(()=>{_payEmo.busy=null;if(!PAY_IN_GRID.every(k=>PAY_EMO[k])&&_payEmo.again++<6){const t=setTimeout(()=>payIconSync().catch(()=>{}),5*60*1000);if(t.unref)t.unref();}});
 }
-// The methods in rows of three, icon and name (a name never leaves its icon at the end of a line), and the ones without a picture in one small line. No icons at all: the plain list.
+// In a menu the methods stand in the order of that picture (METHODS keeps its own order: buttons that are out there count by it)
+const payMenu=l=>[...l].sort((a,b)=>PAY_TILES.indexOf(a.value)-PAY_TILES.indexOf(b.value)).map(m=>payOption(m.value,m.label));
+const payIcon=v=>PAY_EMO[v]?`<:${PAY_EMO[v].name}:${PAY_EMO[v].id}> `:"";
+// One payment method in a menu: its icon and its name
+function payOption(v,label){const o=new StringSelectMenuOptionBuilder().setLabel(label||methodLabel(v)).setValue(v);if(PAY_EMO[v])o.setEmoji(PAY_EMO[v]);return o;}
+// The methods in words, for when a panel can't be shown: rows of icon and name, or a plain list
 function payLines(){
-  const nb=x=>x.replace(/ /g,"\u00A0"),name=k=>PAY_NAME[k]||methodLabel(k),all=PAY_ORDER.filter(k=>PAY_EMO[k]),has=all.length>3&&all.length%3===1?all.slice(0,-1):all,rest=PAY_ORDER.filter(k=>!has.includes(k)),L=[];      // (one that would stand alone in the last row goes to the small line)
-  if(!has.length)return kSmall("PayPal, Cash App, Zelle, Interac, Venmo, Apple Pay, Google Pay, Revolut, bank, gift cards and more");
-  for(let i=0;i<has.length;i+=3)L.push(has.slice(i,i+3).map(k=>{const e=PAY_EMO[k];return `<${e.animated?"a":""}:${e.name}:${e.id}>\u00A0${nb(name(k))}`;}).join("\u2003"));
-  return [...L,"",kSmall(rest.length?`Also ${rest.map(name).join(", ")} and more`:"And more")].join("\n");
+  const nb=x=>x.replace(/ /g,"\u00A0"),name=k=>PAY_NAME[k]||methodLabel(k),has=PAY_IN_GRID.filter(k=>PAY_EMO[k]),L=[];
+  if(has.length<PAY_IN_GRID.length)return "PayPal, Cash App, Zelle, Venmo, Apple Pay, Interac, Revolut, Skrill, UPI, bank, IBAN and gift cards";
+  for(let i=0;i<has.length;i+=3)L.push(has.slice(i,i+3).map(k=>`<:${PAY_EMO[k].name}:${PAY_EMO[k].id}>\u00A0${nb(name(k))}`).join("\u2003"));
+  return L.join("\n");
 }
 // v75: slim: the banner, one line on what it is, one on how it works, the facts in small print, the buttons · v75c: with a free line between its parts
 const MAIN_TITLE="Exchange with Konvert",BANNER_SLIM="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-slim.webp?v=1";
 function mainEmbed(){
   const money=v=>fmtUSD(v).replace(/\.00$/,"");
-  return kPanel(kEmbed().setAuthor(null).setTitle(MAIN_TITLE)
+  const e=kPanel(kEmbed().setAuthor(null).setTitle(MAIN_TITLE)
     .setDescription([
-      "Crypto to cash and back in minutes. Press **Exchange Now**, and an exchanger takes your private ticket. The built-in middleman can hold the crypto, so nobody goes first.",
+      kSmall("Crypto to cash and back in minutes"),
+      "","Press **Exchange Now** and an exchanger takes your private ticket. The middleman can hold the crypto, so nobody goes first.",
       "","**Staff never DM first.** A DM is a scam.",
-      "",payLines(),
+      V2_PIC,
+      kSmall("Also Google Pay, Chime, wire transfer and more"),
       kSmall(`Fee 5% to 10%, minimum ${money(CONFIG.MIN_FEE)}  \u00B7  exchanges from ${money(CONFIG.MIN_AMOUNT)}`),
     ].join("\n")).setImage(BANNER_SLIM),"Konvert, Exchange and Autoswap. $800,000+ managed");
+  e.data.kx={...e.data.kx,pic:PAY_GRID,picAlt:`\n${payLines()}\n`};
+  return e;
 }
 // The backup server (Konvert 2). BACKUP_INVITE_URL can change the link without touching the code; /postbackup link:... overrides it for one post.
 const BACKUP_INVITE="https://discord.gg/aD5hGD5UX8";
@@ -15627,8 +15632,8 @@ async function healExchangePanel(guild){
   if(!ch||!ch.messages||typeof ch.isTextBased!=="function"||!ch.isTextBased())return false;
   let msgs;
   try{msgs=await ch.messages.fetch({limit:50});}catch{return false;}
-  await payIconSync(guild).catch(()=>{});
-  const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b]+/g,""),lines=s=>String(s||"").trim().split("\n").length;
+  if(!PAY_IN_GRID.every(k=>PAY_EMO[k]))await payIconSync().catch(()=>{});      // (only the old way needs them in the words)
+  const want=mainEmbed(),flat=s=>String(s||"").replace(/[\s\u200b\u2064]+/g,""),lines=s=>String(s||"").split("\n").filter(l=>l!==V2_PIC).join("\n").trim().split("\n").length;
   let live=null;const dead=[];
   for(const m of msgs.values()){
     const e=postCard(m);
@@ -15648,8 +15653,9 @@ async function healExchangePanel(guild){
     if(!live)return did;
   }
   if(!live)return false;
-  const e=postCard(live),w=want.toJSON(),pic=u=>String(u||"").split("?")[0].split("/").pop();
-  if(flat(e.description).includes(flat(w.description))&&lines(e.description)>=lines(w.description)&&!altIn(live)&&pic(e.image&&e.image.url)===pic(w.image.url))return did;       // already current (v75: the words and the picture)
+  const e=postCard(live),w=want.toJSON(),pic=u=>String(u||"").split("?")[0].split("/").pop(),pics=(m,x)=>{const L=[];if(v2IsPanel(m))v2Walk(_altTree(m),c=>{if(c.type===12)for(const i of c.items||[])L.push(pic(i&&i.media&&i.media.url));});else if(x.image)L.push(pic(x.image.url));return L.join();};
+  const said=v2IsPanel(live)?w.description:v2Clean({embeds:[w]}).embeds[0].description;
+  if(flat(e.description).includes(flat(said))&&lines(e.description)>=lines(said)&&!altIn(live)&&pics(live,e)===[w.image.url,...(v2IsPanel(live)||V2.on?[w.kx&&w.kx.pic]:[])].filter(Boolean).map(pic).join())return did;       // already current (v75: the words and the picture)
   try{await live.edit({embeds:[want],components:mainButtons()});console.log("[panel] redrew the Exchange panel in its current form");return true;}
   catch(err){console.log("[panel] could not redraw the Exchange panel:",err.message);return did;}
 }
@@ -15840,8 +15846,8 @@ function methodPickRows(){
   const std=METHODS.filter(m=>!isSoloMethod(m.value));
   const menu=new StringSelectMenuBuilder().setCustomId("select_method").setPlaceholder(TICKET_ONE?"Choose your payment method...":"Choose a method (select more to speed it up)...")
     .setMinValues(1).setMaxValues(TICKET_ONE?1:Math.min(MAX_TICKET_METHODS,std.length))
-    .addOptions(std.map(m=>new StringSelectMenuOptionBuilder().setLabel(m.label).setValue(m.value).setDescription(`Exchange crypto with ${m.label}`)));
-  const solo=SOLO_METHODS.map(getMethod).filter(Boolean).map(m=>kBtn(`btn_pick__${m.value}`,m.label,ButtonStyle.Secondary));
+    .addOptions(payMenu(std));
+  const solo=SOLO_METHODS.map(getMethod).filter(Boolean).map(m=>kBtn(`btn_pick__${m.value}`,m.label,ButtonStyle.Secondary,PAY_EMO[m.value]));
   return [new ActionRowBuilder().addComponents(menu),new ActionRowBuilder().addComponents(...solo)];
 }
 // Step 2's two direction buttons for the methods picked. One method keeps the ids and labels it always had; several carry their methods in the id.
@@ -15863,7 +15869,7 @@ function moreRows(cur){
   const room=MAX_TICKET_METHODS-cur.length,opts=METHODS.filter(m=>!isSoloMethod(m.value)&&!cur.includes(m.value));
   const menu=new StringSelectMenuBuilder().setCustomId(`sel_more__${methodTag(cur)}`).setPlaceholder(room===1?"Add one more method...":`Add up to ${room} more methods...`)
     .setMinValues(1).setMaxValues(Math.min(room,opts.length))
-    .addOptions(opts.map(m=>new StringSelectMenuOptionBuilder().setLabel(m.label).setValue(m.value).setDescription(`Also accept ${m.label}`)));
+    .addOptions(payMenu(opts));
   return [new ActionRowBuilder().addComponents(menu),new ActionRowBuilder().addComponents(kBtn(`btn_nomore__${methodTag(cur)}`,`Keep ${methodsLabel(cur)} Only`,ButtonStyle.Secondary))];
 }
 function moreEmbed(cur){
@@ -15890,7 +15896,7 @@ function step2Embed(method,opts){
   if(method==="crypto")return card("Crypto To Crypto","Pick the coin you send and the coin you want.");
   if(method==="buyforyou")return card("Buy For You","We buy it for you. Say what it is, with the link and the price, in your ticket. How do you pay?");
   if(method==="custom")return card("Custom Exchange","Something unique? Explain it in your ticket, and a helper takes it from there.");
-  return card(`${m.label}: Which Way?`,!TICKET_ONE&&!isSoloMethod(method)&&!(opts&&opts.noTip)?`Only ${m.label} exchangers are called. Add more methods and any of them can claim your ticket.`:"");
+  return card(`${payIcon(method)}${m.label}: Which Way?`,!TICKET_ONE&&!isSoloMethod(method)&&!(opts&&opts.noTip)?`Only ${m.label} exchangers are called. Add more methods and any of them can claim your ticket.`:"");
 }
 // v75: the last step shows the deal the way the ticket will: what you send, what you get. Nothing is sent or opened before the button.
 async function confirmCard(guild,rec,note){
@@ -16875,7 +16881,7 @@ async function rankPayload(guild,user,{self=false}={}){
 const HIST_N=6;
 async function historyPayload(guild,user){
   const f=await clientFacts(guild,user);if(!f.mine.length)return statsPayload(guild,user,{self:true});
-  const items=f.mine.slice(0,HIST_N).map(t=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{sign:String(s.paid||"?")[0].toUpperCase()},title:`${s.paid} \u2192 ${s.got}`,sub:t.completedAt?picDay(Number(t.completedAt)):"Earlier",right:fmtUSD(bizAmt(t))};});
+  const items=f.mine.slice(0,HIST_N).map(t=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{pay:(METHODS.find(m=>m.label===s.paid)||{}).value,sign:String(s.paid||"?")[0].toUpperCase()},title:`${s.paid} \u2192 ${s.got}`,sub:t.completedAt?picDay(Number(t.completedAt)):"Earlier",right:fmtUSD(bizAmt(t))};});
   const note=f.mine.length>HIST_N?`The latest ${HIST_N} of ${f.mine.length}`:null;
   return pic({seal:user.id,head:clientHead(f),note,blocks:[{t:"hero",label:"EXCHANGED",value:f.volume,right:{label:"EXCHANGES",value:_int(f.count)}},{t:"rows",items}]},
     {file:"exchanges",area:"My Exchanges",title:`${f.volume} in ${_exN(f.count)}`,text:[...items.map(x=>`**${x.title}**  \u00B7  ${x.right}  \u00B7  ${x.sub}`),note?kNote(note):""].filter(Boolean).join("\n")});
@@ -16944,7 +16950,7 @@ const METHOD_TINT={paypal:"#0070e0",cashapp:"#00c244",zelle:"#6d1ed4",interac:"#
 // /estimate: one exchange worked out
 async function quotePayload(guild,user,{m,amount,coin,direction}){
   const vol=getUserVolume(user.id),vip=isVipVolume(vol),fee=calcFee(amount,direction,vip),rate=feeRate(amount,direction,vip),price=await getPrice(coin),d=dealOf({method:m.value,direction,coin,amountUSD:amount,feeUSD:fee}),net=Math.max(0,amount-fee),send=direction==="send";
-  const cash={mark:{sign:m.label[0].toUpperCase(),fill:METHOD_TINT[m.value]||"#4b5a78"}},cr=n=>price?_coinNum(n/price):null;
+  const cash={mark:payMark(m.value)},cr=n=>price?_coinNum(n/price):null;
   const give=send?{label:"YOU SEND",...cash,value:fmtUSD(amount),sub:m.label}:{label:"YOU SEND",mark:{coin},value:cr(amount)||fmtUSD(amount),sub:cr(amount)?`${coin}, about ${fmtUSD(amount)}`:coin};
   const get=send?{label:"YOU RECEIVE",mark:{coin},value:cr(net)||fmtUSD(net),sub:cr(net)?`${coin}, about ${fmtUSD(net)}`:coin}:{label:"YOU RECEIVE",...cash,value:fmtUSD(net),sub:m.label};
   const items=[["Konvert fee",amount*rate/100<CONFIG.MIN_FEE?`${_usd2(CONFIG.MIN_FEE)}, the smallest there is`:`${_pctText(rate)}  \u00B7  ${_usd2(fee)}`],["Price of "+coin,price?`$${_px(price)}`:null],["Your tier",tierWord(getTier(vol))+(vip?", 0.75% off":"")]].filter(x=>x[1]);
@@ -17000,7 +17006,7 @@ async function receiptPayload(guild,list,query){
     const [id,t]=list[0],items=[["Deal",deal(t)],["Client",await who(t.userId,"Client")],["Exchanger",await who(t.completedBy,"Exchanger")],["Completed",at(t)],["Fee",fmtUSD(ticketFee(t)||0)]];
     return pic({head:{title:"RECEIPT",pill:kv(id)},blocks:[{t:"hero",label:"EXCHANGED",value:fmtUSD(bizAmt(t))},{t:"ledger",items}]},{file:"receipt",area:"Receipt",title:kv(id),text:`**${fmtUSD(bizAmt(t))}**\n${items.map(([l,v])=>`${l}: ${v}`).join("\n")}`,content});
   }
-  const items=await Promise.all(list.map(async([id,t])=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{sign:String(s.paid||"?")[0].toUpperCase()},title:deal(t),sub:`${kv(id)}  \u00B7  ${t.completedAt?picDay(Number(t.completedAt)):"\u2014"}  \u00B7  ${await who(t.completedBy,"Exchanger")}`,right:fmtUSD(bizAmt(t)),rsub:`${fmtUSD(ticketFee(t)||0)} fee`};}));
+  const items=await Promise.all(list.map(async([id,t])=>{const s=sidesOf(t);return {mark:s.coin?{coin:s.coin}:{pay:(METHODS.find(m=>m.label===s.paid)||{}).value,sign:String(s.paid||"?")[0].toUpperCase()},title:deal(t),sub:`${kv(id)}  \u00B7  ${t.completedAt?picDay(Number(t.completedAt)):"\u2014"}  \u00B7  ${await who(t.completedBy,"Exchanger")}`,right:fmtUSD(bizAmt(t)),rsub:`${fmtUSD(ticketFee(t)||0)} fee`};}));
   return pic({head:{title:"RECEIPTS",pill:`LATEST ${items.length}`},blocks:[{t:"rows",items}]},{file:"receipts",area:"Receipts",title:`${items.length} exchanges`,text:items.map(x=>`**${x.title}**  \u00B7  ${x.right}  \u00B7  ${x.sub}`).join("\n"),content});
 }
 async function passesPayload(guild){
@@ -20539,16 +20545,14 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     try{syncMethodRoles(guild);}catch(err){console.error("[roles]",err&&err.message);}      // v75f: who is called for which payment method
     setTimeout(()=>recallOpen(guild).catch(e=>console.error("[roles] call again:",e.message)),26*1000);
-    setTimeout(async()=>{      // (once: the server's own payment pictures, to build even tiles from them)
+    setTimeout(async()=>{      // (once: the Chime picture, to make its tile)
       try{
-        const own=await client.rest.get(`/guilds/${guild.id}/emojis`),list=Array.isArray(own)?own:[];
-        for(const key of [...PAY_ORDER,"gcash","alipay","paysafe","payoneer"]){
-          const e=payEmoFind(key,list);if(!e)continue;const r=await fetch(`https://cdn.discordapp.com/emojis/${e.id}.png?size=128&quality=lossless`);if(!r.ok)continue;
-          const b=Buffer.from(await r.arrayBuffer()).toString("base64"),n=Math.ceil(b.length/6000);for(let i=0;i<n;i++)console.log(`[icondump] ${key} ${i+1}/${n} ${b.slice(i*6000,(i+1)*6000)}`);
-        }
+        const r=guild.roles.cache.get(CONFIG.ROLES.chime);if(!r||!r.icon||fs.existsSync(payTile("chime")))return;const p=await fetch(`https://cdn.discordapp.com/role-icons/${r.id}/${r.icon}.png?size=128`);if(!p.ok)return;
+        const b=Buffer.from(await p.arrayBuffer()).toString("base64"),n=Math.ceil(b.length/6000);for(let i=0;i<n;i++)console.log(`[icondump] chime ${i+1}/${n} ${b.slice(i*6000,(i+1)*6000)}`);
       }catch(err){console.log("[icondump]",err&&err.message);}
     },15*1000);
     setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
+    setTimeout(()=>payIconSync().catch(()=>{}),1500);
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
     setTimeout(async()=>{const t=Date.now(),b=await art("badge",{id:KONVERT_SEAL,name:"Konvert",kind:"staff",facts:[]}).catch(()=>null);console.log(b?`[art] the picture studio is on (first picture in ${Date.now()-t} ms)`:"[art] the picture studio could not draw: cards and badges go out as text");},4000);      // v64: one picture, so the log says whether drawing works here

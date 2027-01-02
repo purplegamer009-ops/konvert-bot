@@ -469,6 +469,7 @@ module.exports=function studio(lib,dir){
   // What stands in front of a line: a coin, a currency, a face, a number
   async function mark(x,m,cx,cy,r){
     if(m.coin)return disc(x,m.coin,cx,cy,r);
+    if(m.pay&&/^[a-z]+$/.test(m.pay)){const im=await load(`pay/${m.pay}.png`).catch(()=>null);if(im){const k=r*1.84;x.drawImage(small(im,k,k),cx-k/2,cy-k/2,k,k);return;}}      // v75h: the payment method's own tile
     if(m.fiat){const g=x.createLinearGradient(cx-r,cy-r,cx+r,cy+r);g.addColorStop(0,"#38d996");g.addColorStop(1,"#0c7a4d");x.fillStyle=g;x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();x.strokeStyle="rgba(255,255,255,0.35)";x.lineWidth=Math.max(1.5,r*0.05);x.beginPath();x.arc(cx,cy,r-x.lineWidth/2,0,TAU);x.stroke();const s=FIAT_SIGN[m.fiat]||m.fiat,T=fit(x,s,r*(s.length>2?0.66:s.length>1?0.86:1.16),10,"KxInter700",0,r*1.56);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.36,WHITE,"center");return;}
     if(m.name!==undefined)return face(x,m.face||null,m.name,cx,cy,r-6,m.ring||"rgba(255,255,255,0.35)");
     if(m.sign){x.fillStyle=m.fill||"rgba(255,255,255,0.10)";x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();const T=fit(x,m.sign,r*0.86,10,"KxInter700",0,r*1.5);text(x,T.t,T.px,"KxInter700",0,cx,cy+T.px*0.36,m.ink||WHITE,"center");}
