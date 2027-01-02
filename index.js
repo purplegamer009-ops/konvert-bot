@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75i";
+const BOT_VERSION="v75j";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -117,16 +117,17 @@ const oauth2Client = new google.auth.OAuth2(
 oauth2Client.setCredentials({ refresh_token: process.env.YOUTUBE_REFRESH_TOKEN });
 const youtube = google.youtube({ version: "v3", auth: oauth2Client });
 
-// The banner on every card and post ($800,000+ managed). It is a file in this repository (assets/konvert-banner-hd.png, v72: the same design redrawn sharp, 2508 x 1412) served by GitHub, so it can't go
+// The banner on every card and post ($800,000+ managed). It is a file in this repository (assets/konvert-banner-live.webp, v75j: the design of konvert-banner-hd.png, and it moves: the light runs round the
+// $800,000+ frame and along both arcs, 1280 x 720, a loop of 3.6 seconds whose first moment is the still picture) served by GitHub, so it can't go
 // missing the way a picture on someone else's image host can. A different picture needs a new file name (Discord remembers a picture by its address).
 // KONVERT_BANNER_URL points the bot somewhere else. The older BOT_BANNER setting is ignored on purpose: it was the previous banner.
-const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-hd.png?v=1";
+const BANNER_URL="https://raw.githubusercontent.com/purplegamer009-ops/konvert-bot/main/assets/konvert-banner-live.webp?v=1";
 const _bannerEnv=String(process.env.KONVERT_BANNER_URL||"").trim();
 const BANNER=/^https:\/\/\S+$/i.test(_bannerEnv)?_bannerEnv:BANNER_URL;
 // Pictures earlier versions used as the banner: a post that still shows one of them is switched to the new banner when the bot starts (see healBanners).
-// "konvert-banner.png" is the $600,000+ banner of v16-v37, "konvert-banner-700k.png" the one of v38-v65, "konvert-banner-800k.png" the softer one of v66-v71. All three files now hold the sharp $800,000+ picture too, so a
+// "konvert-banner.png" is the $600,000+ banner of v16-v37, "konvert-banner-700k.png" the one of v38-v65, "konvert-banner-800k.png" the softer one of v66-v71, "konvert-banner-hd.png" the still one of v72-v75i. The first three files now hold the sharp $800,000+ picture too, so a
 // post this bot can't edit shows the new one as soon as Discord refreshes its copy. None of these may be a part of BANNER's address, or every new post would count as old.
-const OLD_BANNERS=["i.imgur.com/EdIbiik","konvert-bot/main/assets/konvert-banner.png","konvert-bot/main/assets/konvert-banner-700k.png","konvert-bot/main/assets/konvert-banner-800k.png",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
+const OLD_BANNERS=["i.imgur.com/EdIbiik","konvert-bot/main/assets/konvert-banner.png","konvert-bot/main/assets/konvert-banner-700k.png","konvert-bot/main/assets/konvert-banner-800k.png","konvert-bot/main/assets/konvert-banner-hd.png",...(/^https?:\/\//i.test(String(process.env.BOT_BANNER||"").trim())?[String(process.env.BOT_BANNER).trim()]:[])];
 const IMG = {
   LOGO:process.env.BOT_LOGO||"https://i.imgur.com/dXKH5Fv.png",
   BANNER,
@@ -11078,25 +11079,39 @@ async function healBanners(guild){
   console.log("[banner] refreshing the banner on older posts (this can take a few minutes)");
   const isOld=u=>!!u&&OLD_BANNERS.some(o=>String(u).includes(o));
   const tickets=Object.keys(_mem.tickets||{}).length>0?_mem.tickets:load("tickets");
-  let fixed=0;
-  for(const ch of [...guild.channels.cache.values()]){
-    if(!ch||ch.type!==ChannelType.GuildText||!ch.messages||typeof ch.messages.fetch!=="function")continue;
+  let fixed=0,bad=0;const where={},G=new Map([[guild.id,guild]]);
+  for(const g of client.guilds&&client.guilds.cache?client.guilds.cache.values():[])G.set(g.id,g);      // (the backup server too)
+  for(const ch of [...G.values()].flatMap(g=>[...g.channels.cache.values()])){
+    if(!ch||![ChannelType.GuildText,ChannelType.GuildAnnouncement].includes(ch.type)||!ch.messages||typeof ch.messages.fetch!=="function")continue;
     if(tickets[ch.id]||(CONFIG.TICKET_CATEGORY&&ch.parentId===CONFIG.TICKET_CATEGORY))continue;      // tickets are short-lived and already drawn with the new banner
     if(ch.viewable===false)continue;
-    const msgs=await ch.messages.fetch({limit:100}).catch(()=>null);
-    if(!msgs)continue;
-    for(const m of msgs.values()){
-      if(!m.author||m.author.id!==client.user.id||!m.embeds||!m.embeds.some(e=>e&&e.image&&isOld(e.image.url)))continue;
-      const embeds=m.embeds.map(e=>{const b=EmbedBuilder.from(e);if(e.image&&isOld(e.image.url))b.setImage(IMG.BANNER);return b;});
-      if(await m.edit({embeds}).then(()=>true).catch(()=>false)){fixed++;if(fixed%25===0)console.log(`[banner] ${fixed} older posts refreshed so far`);}
-      await _mmSleep(HEAL_PAUSE_MS);
+    let before=null;
+    for(let page=0;page<3;page++){
+      const msgs=await ch.messages.fetch({limit:100,...(before?{before}:{})}).catch(()=>null);
+      if(!msgs||!msgs.size)break;
+      for(const m of msgs.values()){
+        before=!before||BigInt(m.id)<BigInt(before)?m.id:before;
+        if(!m.author||m.author.id!==client.user.id||!m.embeds||!m.embeds.some(e=>e&&e.image&&isOld(e.image.url)))continue;
+        const embeds=m.embeds.map(e=>{const b=EmbedBuilder.from(e);if(e.image&&isOld(e.image.url))b.setImage(IMG.BANNER);return b;});
+        if(await m.edit({embeds}).then(()=>true).catch(()=>false)){fixed++;where[ch.name]=(where[ch.name]||0)+1;if(fixed===1)await bannerSeen(ch.id,m.id);if(fixed%25===0)console.log(`[banner] ${fixed} older posts refreshed so far`);}else bad++;
+        await _mmSleep(HEAL_PAUSE_MS);
+      }
+      if(msgs.size<100)break;
     }
   }
   await dbSet("konvert_banner_healed",{url:IMG.BANNER,at:Date.now(),fixed}).catch(()=>{});
-  console.log(`[banner] ${fixed} older post${fixed===1?"":"s"} now show the new banner`);
+  console.log(`[banner] ${fixed} older post${fixed===1?"":"s"} now show${fixed===1?"s":""} the new banner${bad?`, ${bad} could not be changed`:""}${fixed?` · ${Object.entries(where).map(([k,v])=>`#${k} ${v}`).join(", ").slice(0,900)}`:""}`);
   return fixed;
 }
 let HEAL_PAUSE_MS=1200;
+// v75j: does it move there? Discord says so itself as soon as it has its own copy of the picture (flag 32 on the picture)
+async function bannerSeen(channelId,id){
+  try{
+    await _mmSleep(HEAL_PAUSE_MS*5);
+    const m=await client.rest.get(`/channels/${channelId}/messages/${id}`),i=m&&m.embeds&&m.embeds[0]&&m.embeds[0].image;
+    if(i)console.log(`[banner] Discord's copy: ${i.width} x ${i.height}, ${i.content_type||"no type given"}, ${(Number(i.flags)||0)&32?"moving":`not marked as moving (flags ${i.flags})`}`);
+  }catch(err){console.log("[banner] Discord's copy:",String(err&&err.message||err).slice(0,120));}
+}
 
 
 // ── Ticket claim system ──────────────────────────────────────
