@@ -47,7 +47,7 @@ const { Pool } = require("pg");
 
 // Which build is running. Shown at the bottom of /ping and printed in the logs, so a deploy that did not go through is easy to spot.
 // BOT_BUILD is the first 7 characters of the commit Railway built (it matches the commit on GitHub); it is blank when run anywhere else.
-const BOT_VERSION="v75f";
+const BOT_VERSION="v75g";
 const BOT_BUILD=String(process.env.RAILWAY_GIT_COMMIT_SHA||"").slice(0,7);
 const BUILD_TEXT=BOT_BUILD?`${BOT_VERSION}  ·  ${BOT_BUILD}`:BOT_VERSION;
 
@@ -11755,6 +11755,7 @@ async function claimTicket(interaction,opts={}){
   }
   _mem.tickets=tickets;save("tickets",tickets);
   await retireNudge(ch,ticket);                          // the ten-minute "add a method" prompt has done its job
+  callGone(ch,ticket).catch(()=>{});                     // v75g: and so has the call to the exchangers
   const head=(chosen?syncTicketMethod(ch,ticket):refreshPanel(ch,ticket)).catch(e=>console.error("[claim] first card:",e&&e.message));      // (channel name, topic and the first card say who has it. Drawn on the side: the live card doesn't wait for it)
   if(needsMm&&!MM_AUTO){                                            // (the client has to confirm the middleman first: off since v20, kept for when it is switched on)
     const sent=await ch.send({content:`<@${interaction.user.id}> <@${ticket.userId}>`,embeds:[buildClaimEmbed(ticket,"mmPending")],components:[mmConfirmRow()],allowedMentions:{users:[...new Set([interaction.user.id,ticket.userId])]}}).catch(()=>null);
@@ -12239,7 +12240,7 @@ async function claimHandoff(interaction,ticket,tickets,owner){
     if(!CONFIG.OWNER_IDS.includes(uid)&&!(ticket.addedUsers&&ticket.addedUsers[uid]))await ch.permissionOverwrites.delete(uid).catch(()=>{});
     return interaction.followUp({content:"The middleman deal on this ticket just changed. Press **Claim Ticket** again.",flags:64}).catch(()=>{});
   }
-  delete ticket.mmHandoff;delete ticket.headNote;delete ticket.turn;
+  delete ticket.mmHandoff;delete ticket.headNote;delete ticket.turn;callGone(ch,ticket).catch(()=>{});
   _mem.tickets=tickets;save("tickets",tickets);
   await retireNudge(ch,ticket);
   const head=refreshPanel(ch,ticket);
@@ -12342,18 +12343,39 @@ async function afterContinue(interaction){
   log(ch.guild,`CONTINUE: #${ch.name} | ${uid===t.userId?"client":"by "+uid} | released <@${prev}> (can't claim it again)`);
 }
 
+// ── v75g: calling the exchangers ──
+// Roles are called in a short message of its own, in plain text. Inside a panel the phone app writes "@unknown-role" instead of the role, and the notification says nothing about the deal. This one
+// starts with the deal, so that is what an exchanger reads on the lock screen. It goes as soon as somebody claims the ticket.   t.callId = that message
+async function callExchangers(ch,t,{call=[],all=null,say="New ticket"}={}){
+  const g=ch&&ch.guild,has=r=>!!(g&&g.roles&&g.roles.cache.has(r)),P=[...new Set(call)].filter(has),L=[...new Set([...P,...(all||[])])].filter(has);
+  const names=l=>l.map(r=>(g.roles.cache.get(r)||{}).name||r).join(", ");
+  if(!P.length){console.log(`[ticket] #${ch&&ch.name}: nobody to call (${(call||[]).join(", ")||"no role"})`);return null;}
+  const msg=await mmSend(ch,{content:`${say}: **${dealOf(t).hero}**\n${L.map(r=>`<@&${r}>`).join(" ")}`,allowedMentions:{roles:P}},"call");
+  if(!msg)return null;
+  const old=t.callId;mmSaveTicket(ch.id,x=>{x.callId=msg.id;});
+  if(old&&old!==msg.id){const m=await ch.messages.fetch(old).catch(()=>null);if(m)await m.delete().catch(()=>{});}
+  console.log(`[ticket] #${ch.name}: called ${names(P)} · Discord confirms ${msg.mentions&&msg.mentions.roles?msg.mentions.roles.size:0} of ${P.length}`);
+  const x=mmTicketOf(ch.id);if(x&&x.claimedBy&&!x.openToAll)await callGone(ch,x);      // (somebody was faster than this message)
+  return msg;
+}
+async function callGone(ch,t){
+  const id=t&&t.callId;if(!id)return;
+  mmSaveTicket(ch.id,x=>{delete x.callId;});
+  const m=await ch.messages.fetch(id).catch(()=>null);if(m)await m.delete().catch(()=>{});
+}
 // A fresh panel for a ticket that needs an exchanger: an embed plus the buttons for its current state. It pings the roles that can take the
 // ticket and becomes the ticket's panel, so later claims / completions keep its buttons up to date.
-async function postOpenPanel(channel,ticket,{title,lead,known,only,pingClient=true}){
+async function postOpenPanel(channel,ticket,{title,lead,known,only,pingClient=true,say}){
   const roles=only?_rolesThatSee(channel,only,known):ticketPingRoles(channel,ticket,known);       // `only` = just these roles (a method was added: only its exchangers need to hear)
   ticket.headNote={title,lead};
   const {key:_k,...p}=await headPayload(channel.guild,ticket),old=ticket.panelMessageId;
-  const content=[...(pingClient?[`<@${ticket.userId}>`]:[]),...roles.map(r=>`<@&${r}>`)].join(" ");
+  const content=pingClient?`<@${ticket.userId}>`:"";
   warnUnpingable(channel.guild,roles);
-  const sent=await channel.send({...(content?{content}:{}),...p,allowedMentions:{roles,users:pingClient?[ticket.userId]:[]}}).catch(e=>{console.error("[panel] couldn't post:",e.message);return null;});
+  const sent=await channel.send({...(content?{content}:{}),...p,allowedMentions:{users:pingClient?[ticket.userId]:[]}}).catch(e=>{console.error("[panel] couldn't post:",e.message);return null;});
   if(sent){                                                           // v75: one first card per ticket: the one before it goes
     ticket.panelMessageId=sent.id;ticket.cardMessageId=sent.id;save("tickets",_mem.tickets);
     if(old&&old!==sent.id){const m=await channel.messages.fetch(old).catch(()=>null);if(m)await m.delete().catch(()=>{});}
+    await callExchangers(channel,ticket,{call:roles,all:only?ticketPingRoles(channel,ticket,known):null,say:say||title}).catch(err=>console.error("[ticket] call:",err&&err.message));      // v75g
   }
   return sent;
 }
@@ -12794,7 +12816,7 @@ async function addMethods(interaction){
   await syncTicketMethod(ch,ticket);
   const names=joinOr(fin.map(methodLabel));
   const oldPanel=await findPanelMessage(ch,ticket);
-  const fresh=await postOpenPanel(ch,ticket,{title:`Methods Added`,lead:`<@${ticket.userId}> also takes **${names}** now, so more exchangers can claim it.`,known:granted,only:rolesForMethods(fin),pingClient:false});
+  const fresh=await postOpenPanel(ch,ticket,{title:`Methods Added`,lead:`<@${ticket.userId}> also takes **${names}** now, so more exchangers can claim it.`,known:granted,only:rolesForMethods(fin),pingClient:false,say:`Takes ${names} too`});
   if(fresh){if(oldPanel&&oldPanel.id!==fresh.id)await oldPanel.delete().catch(()=>{});}
   else await refreshPanel(ch,ticket);
   const hint=!!(ticket.nudgeMessageId&&interaction.message&&ticket.nudgeMessageId===interaction.message.id);
@@ -16262,17 +16284,17 @@ async function createTicket(interaction,method,direction,amountUSD,coin,walletIn
   if((method==="custom"||method==="buyforyou")&&CONFIG.HELPER_ROLE&&!pingIds.includes(CONFIG.HELPER_ROLE))pingIds.push(CONFIG.HELPER_ROLE);      // v75f: they take these orders, so they are called too
   if(CONFIG.STAFF_ROLE&&!pingIds.includes(CONFIG.STAFF_ROLE))pingIds.push(CONFIG.STAFF_ROLE);
   await _ready;
-  // v75: one message: the first card calls the client and the exchangers. The ticket is on record before it goes out, so the first exchanger to press Claim always finds it.
+  // v75: the first card calls the client, a short line under it the exchangers (v75g). The ticket is on record before it goes out, so the first exchanger to press Claim always finds it.
   const t0=Object.keys(_mem.tickets||{}).length>0?{..._mem.tickets}:load("tickets");t0[ch.id]=rec;_mem.tickets=t0;save("tickets",t0);
   const {key:_k,...head}=await headPayload(guild,rec);
-  const _panel=await mmSend(ch,{...head,content:[`<@${user.id}>`,pingIds.map(r=>`<@&${r}>`).join(" ")].filter(Boolean).join("  \u00B7  "),allowedMentions:{users:[user.id],roles:pingIds}},"first card");
+  const _panel=await mmSend(ch,{...head,content:`<@${user.id}>`,allowedMentions:{users:[user.id]}},"first card");
   if(!_panel){                                                        // (it could not be posted, twice: no half a ticket is left behind)
     delete t0[ch.id];_mem.tickets=t0;save("tickets",t0);await ch.delete().catch(()=>{});
     await interaction.editReply({content:"I couldn't open the ticket just now. Please try again in a moment.",embeds:[],components:[]}).catch(()=>{});return null;
   }
   rec.panelMessageId=_panel.id;rec.cardMessageId=_panel.id;save("tickets",_mem.tickets);
   warnUnpingable(guild,pingIds);
-  {const _heard=_panel.mentions&&_panel.mentions.roles?_panel.mentions.roles.size:0;console.log(`[ticket] #${ch.name} opened (${accepted.join(", ")}): called ${pingIds.map(r=>(guild.roles.cache.get(r)||{}).name||r).join(", ")||"nobody"} · Discord confirms ${_heard} of ${pingIds.length}`);}      // v75f
+  await callExchangers(ch,rec,{call:pingIds}).catch(err=>console.error("[ticket] call:",err&&err.message));      // v75g
   const _noRole=accepted.filter(v=>!isSoloMethod(v)&&v!=="crypto"&&!(CONFIG.ROLES&&CONFIG.ROLES[v])).map(methodLabel);          // methods nobody can be pinged for (their ROLE_* setting is empty)
   log(guild,`TICKET: #${ch.name} | ${user.tag} | ${d.hero}${multi.length?` | pinged ${mRoleIds.length} method role(s)`:""}${_noRole.length?` | no exchanger role set for ${_noRole.join(", ")}`:""}`);
   return ch;
@@ -20517,13 +20539,15 @@ client.once(Events.ClientReady,async()=>{
     setTimeout(()=>healBackupPosts(guild).catch(e=>console.log("[backup] heal:",e.message)),12*1000);
     try{syncMethodRoles(guild);}catch(err){console.error("[roles]",err&&err.message);}      // v75f: who is called for which payment method
     setTimeout(()=>recallOpen(guild).catch(e=>console.error("[roles] call again:",e.message)),26*1000);
-    setTimeout(async()=>{      // (what Discord made of the first card of the tickets that are open now: were the roles in it really called?)
-      for(const [cid,t] of Object.entries(_mem.tickets||{}).filter(([,t])=>t&&t.status==="open"&&t.panelMessageId).slice(-12)){
-        const ch=guild.channels.cache.get(cid);if(!ch)continue;const m=await client.rest.get(`/channels/${cid}/messages/${t.panelMessageId}`).catch(()=>null);if(!m)continue;
-        const ids=[...JSON.stringify([m.content,m.components]).matchAll(/<@&(\d+)>/g)].map(x=>x[1]);
-        console.log(`[ticket] #${ch.name} (${ticketMethods(t).join(", ")}${t.claimedBy?", claimed":""}) · ${(Number(m.flags)||0)&32768?"panel":"classic"} · roles in it: ${ids.map(i=>(guild.roles.cache.get(i)||{}).name||i+" DOES NOT EXIST").join(", ")||"none"} · Discord called ${(m.mention_roles||[]).length} · roles that see it: ${[...ch.permissionOverwrites.cache.values()].filter(o=>o.type===0&&o.id!==guild.id&&o.allow.has(PermissionFlagsBits.ViewChannel)).map(o=>(guild.roles.cache.get(o.id)||{}).name||o.id).join(", ")}`);
-      }
-    },12*1000);
+    setTimeout(async()=>{      // (once: the server's own payment pictures, to build even tiles from them)
+      try{
+        const own=await client.rest.get(`/guilds/${guild.id}/emojis`),list=Array.isArray(own)?own:[];
+        for(const key of [...PAY_ORDER,"gcash","alipay","paysafe","payoneer"]){
+          const e=payEmoFind(key,list);if(!e)continue;const r=await fetch(`https://cdn.discordapp.com/emojis/${e.id}.png?size=128&quality=lossless`);if(!r.ok)continue;
+          const b=Buffer.from(await r.arrayBuffer()).toString("base64"),n=Math.ceil(b.length/6000);for(let i=0;i<n;i++)console.log(`[icondump] ${key} ${i+1}/${n} ${b.slice(i*6000,(i+1)*6000)}`);
+        }
+      }catch(err){console.log("[icondump]",err&&err.message);}
+    },15*1000);
     setTimeout(()=>turnFixAll(guild).catch(e=>console.error("[turn] correction:",e.message)),24*1000);      // v75b (after the old version is gone)
     setTimeout(()=>healExchangePanel(guild).catch(e=>console.log("[panel] heal:",e.message)),14*1000);
     setTimeout(()=>healPublicPosts(guild).catch(e=>console.log("[posts] heal:",e.message)),40*1000);      // v59
